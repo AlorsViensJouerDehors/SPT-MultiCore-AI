@@ -42,7 +42,14 @@ internal enum ProfileSlot
     Body_TriggerSearcher,
     Body_Audio,
 
-    // World / Black-Box Unmasking Subsystems (Diagnostic Detailed only; NOT added to ManagedAiTotal)
+    // World / 0-AI Base Floor Unmasking Subsystems (Diagnostic Detailed only; NOT added to ManagedAiTotal)
+    World_MainPlayer,
+    World_GameWorld,
+    World_GPUCulling,
+    World_Lighting,
+    World_SkyWeather,
+    World_CameraOptic,
+    World_PostFx,
     World_SpatialAudio,
     World_BetterAudio,
     World_ObservedCulling,
@@ -121,7 +128,14 @@ internal static class ProfileSlotRegistry
         new(ProfileSlot.Body_TriggerSearcher, "Player(AI).UpdateTriggerColliderSearcher", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Body_Audio, "Player(AI).AudioUpdates", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
 
-        // World / Black-Box Unmasking Subsystems
+        // World / 0-AI Base Floor Unmasking Subsystems
+        new(ProfileSlot.World_MainPlayer, "MainPlayer(!AI).Update+Late+Fixed", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_GameWorld, "GameWorld.Update", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_GPUCulling, "GPUCullingManager.LateUpdate", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_Lighting, "Lighting(Volumetric+Ambient+Area/Tube)", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_SkyWeather, "Sky+Weather(TOD_Sky+TODSimple+Weather)", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_CameraOptic, "Camera+Optic(PlayerCam+OpticUpd)", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_PostFx, "PrismEffects.OnRenderImage", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
         new(ProfileSlot.World_SpatialAudio, "SpatialAudioSystem.Update+Late", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
         new(ProfileSlot.World_BetterAudio, "BetterAudio.Update+Late", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
         new(ProfileSlot.World_ObservedCulling, "ObservedCullingManager.Update", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),

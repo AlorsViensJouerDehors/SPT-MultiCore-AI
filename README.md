@@ -10,8 +10,9 @@
 | :--- | :---: | :--- | :--- |
 | **M0 基线与双探针** | ✅ `v0.1.0-m0` | `40.7 ~ 41.4 FPS`（`24.13 ~ 24.60 ms`, 1% Low `28.3~34.3`） | 建立闭环分层 Profiler 账本；证实 90.2% AI 开销位于肉体与原生 C++ 黑盒；`Probe-A` 批处理射线实测 **`9.97x` 加速**（100% 精度） |
 | **M1 双视锥并行 LOD + 动画瘦身** | ✅ `v0.2.0-m1` | **`73.8 FPS`**（稳态 `78.7~83.2 FPS`, 1% Low `53.1~65.3`, `13.56 ms`） | 净回收 `-10.57 ms`（`+78.3%` FPS）；原生黑盒 `9.21 → 2.88 ms`；`Player.LateUpdate` `3.93 → 0.65 ms` |
-| **M2 同相大脑/位移错峰 + 异步视觉射线** | ✅ `v0.3.0-m2` | **`89.6 FPS`**（**1% Low `76.6 FPS`**, **`11.17 ms`**, P99 **`12.62 ms`**；高倍镜 PiP 实战 `71.8 / 59.5 FPS`） | **累计回收 `-12.96 ms`（`+116.4%` FPS，1% Low `+170.7%`，砍掉 77.5% 的 30-AI 总增耗）**；托管 AI `7.52 → 1.76 ms`；原生黑盒 `9.21 → 2.01 ms`；`AsyncVis` 实战命中 **`96.0%`**；切 `HookTier=Off` 预计直探 **`96 ~ 100+ FPS`** |
-| **M3 0-AI 场景基础与散落物资优化** | 🔜 下一阶段 | 目标再回收 `1.5 ~ 3.0 ms` → **`110 ~ 125+ FPS`（彻底喂饱 GPU）** | 剖析 0-AI `7.40 ms` 地图底噪，专题优化散落物资（`LootItem` / `ObservedLootItem`）阴影/渲染/碰撞体及非 AI 主线程热点 |
+| **M2 同相大脑/位移错峰 + 异步视觉射线** | ✅ `v0.3.0-m2`（实验归档） | 峰值 `89.6 FPS`（`11.17 ms`），但 M3-Pre 实战复盘证实 `UpdateManual` 跳帧导致 `45m+` AI 1/4 速慢动作呆滞 | **已完成复盘纠偏**：默认关闭中近距大脑/躯体跳帧与低命中率 M2c，默认回退至零呆滞的 **`M1c_FullM1`**（100% 满帧大脑 + 无损 `-10.6 ms` 骨骼/动画 LOD），并移除 `MyAILimit` |
+| **M3 0-AI 场景基础与散落物资优化** | 🚧 M3-Pre 已归档 | 0-AI 室外 `122~151 FPS`，但商场室内即使 0 活跃 AI 也跌至 `80 FPS (12 ms)`；目标通过 M3a/M3b 回收 `2.0 ~ 4.0 ms` | 已完成立交桥全量体检（`docs/07`），锁死四大场景屎山：相机 `1000m` 全层不剔除、`641/641` 未剔除散落物资、`5.3万~9万` 阴影投射体 + `1,468` 灯光 + `744` 体积光、`364` 未休眠刚体 |
+| **M4 原生 C++/Rust 外科手术层（按需）** | 🗓️ 远期拓展 | 仅在原生 CPU 火焰图捕获每帧数千～上万次调用的超热原生函数时启用 | 通过 WPR/PerfView 或 VTune 动态采样精确定位 `GameAssembly.dll` / 引擎热点，按需挂载轻量级 Rust 原生 DLL（Inline Hook，零托管过桥开销）精准切除超热屎山 |
 
 ---
 
@@ -45,3 +46,4 @@ dotnet build d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\SPT-MultiCore-AI.sln -
 - [04_M1_Empirical_Report.md](docs/04_M1_Empirical_Report.md) — M1 实机复盘（`41.4 → 73.8 FPS`）与重校准 M2 / M3 路线图
 - [05_M2_Pre_Reverse_Engineering.md](docs/05_M2_Pre_Reverse_Engineering.md) — M2-Pre 原生反汇编与 `ICF = 1` 核验报告
 - [06_M2_Empirical_Report.md](docs/06_M2_Empirical_Report.md) — M2 实机复盘（`41.4 → 89.6 FPS` / 1% Low `76.6 FPS`）与 M2.1 迭代实录
+- [07_M3_Pre_World_And_Loot_Audit.md](docs/07_M3_Pre_World_And_Loot_Audit.md) — M3-Pre 立交桥 0-AI / 散落物资全量体检、AI 呆滞复盘与 M3a/M3b/M4 蓝图

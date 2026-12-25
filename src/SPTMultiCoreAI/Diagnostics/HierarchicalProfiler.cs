@@ -356,6 +356,13 @@ internal static class HierarchicalProfiler
         snap.BodyUnattributedMs = Math.Max(0.0, snap.BodyRootMs - directBodyChildren);
 
         snap.WorldSubsystemsTotalMs =
+            snap.SlotAvgMs[(int)ProfileSlot.World_MainPlayer] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_GameWorld] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_GPUCulling] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_Lighting] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_SkyWeather] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_CameraOptic] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_PostFx] +
             snap.SlotAvgMs[(int)ProfileSlot.World_SpatialAudio] +
             snap.SlotAvgMs[(int)ProfileSlot.World_BetterAudio] +
             snap.SlotAvgMs[(int)ProfileSlot.World_ObservedCulling] +
@@ -414,7 +421,7 @@ internal static class HierarchicalProfiler
             $"Brain:{s.BrainRootMs:F2}ms (Task:{s.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager]:F2}, Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}, Core:{s.SlotAvgMs[(int)ProfileSlot.Brain_AICoreController]:F2}) | " +
             $"Body:{s.BodyRootMs:F2}ms (Late:{s.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2} [Vis:{s.SlotAvgMs[(int)ProfileSlot.Body_VisualPass]:F2}, DlyMv:{s.SlotAvgMs[(int)ProfileSlot.Body_DelayedMove]:F2}], " +
             $"ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}) | " +
-            $"World:{s.WorldSubsystemsTotalMs:F2}ms (SpAud:{s.SlotAvgMs[(int)ProfileSlot.World_SpatialAudio]:F2}, Cull:{s.SlotAvgMs[(int)ProfileSlot.World_ObservedCulling]:F2}) | " +
+            $"World:{s.WorldSubsystemsTotalMs:F2}ms (MainP:{s.SlotAvgMs[(int)ProfileSlot.World_MainPlayer]:F2}, GPUCull:{s.SlotAvgMs[(int)ProfileSlot.World_GPUCulling]:F2}, Light:{s.SlotAvgMs[(int)ProfileSlot.World_Lighting]:F2}, Sky:{s.SlotAvgMs[(int)ProfileSlot.World_SkyWeather]:F2}, Cam:{s.SlotAvgMs[(int)ProfileSlot.World_CameraOptic]:F2}, Post:{s.SlotAvgMs[(int)ProfileSlot.World_PostFx]:F2}) | " +
             $"ManagedAI:{s.ManagedAiTotalMs:F2}ms | BlackBox:{s.EstimatedNativeBlackBoxMs:F2}ms | Calls/f:{s.TotalHookCallsPerFrame:F0}");
     }
 }

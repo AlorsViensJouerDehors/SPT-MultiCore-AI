@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Reflection;
 using Audio.SpatialSystem;
 using EFT;
+using EFT.CameraControl;
 using EFT.NextObservedPlayer;
+using EFT.Weather;
 using HarmonyLib;
+using Il2CppSystems.Effects;
 using SPTMultiCoreAI.Core;
 
 namespace SPTMultiCoreAI.Diagnostics;
@@ -110,7 +113,40 @@ internal static class ProfilerPatches
             PatchSingle(harmony, typeof(Player), "UpdateStepSourceRolloff", AnyInstance,
                 nameof(Body_Audio_Prefix), nameof(Body_Audio_Postfix));
 
-            // === DETAILED: World / Black-Box Unmasking Subsystems (Diagnostic) ===
+            // === DETAILED: World / 0-AI Base Floor Unmasking Subsystems (Diagnostic, all ICF=1) ===
+            PatchSingle(harmony, typeof(GameWorld), "Update", AnyInstance,
+                nameof(World_GameWorld_Prefix), nameof(World_GameWorld_Postfix));
+            PatchSingle(harmony, typeof(GPUCullingManager), "LateUpdate", AnyInstance,
+                nameof(World_GPUCulling_Prefix), nameof(World_GPUCulling_Postfix));
+            PatchSingle(harmony, typeof(VolumetricLightRenderer), "Update", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(VolumetricLightRenderer), "OnPreRender", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(AmbientLight), "Update", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(AmbientLight), "LateUpdate", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(AreaLightRenderer), "Update", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(TubeLightRenderer), "Update", AnyInstance,
+                nameof(World_Lighting_Prefix), nameof(World_Lighting_Postfix));
+            PatchSingle(harmony, typeof(TOD_Sky), "LateUpdate", AnyInstance,
+                nameof(World_SkyWeather_Prefix), nameof(World_SkyWeather_Postfix));
+            PatchSingle(harmony, typeof(TODSkySimple), "Update", AnyInstance,
+                nameof(World_SkyWeather_Prefix), nameof(World_SkyWeather_Postfix));
+            PatchSingle(harmony, typeof(WeatherControllerMono), "LateUpdate", AnyInstance,
+                nameof(World_SkyWeather_Prefix), nameof(World_SkyWeather_Postfix));
+            PatchSingle(harmony, typeof(PlayerCameraController), "Update", AnyInstance,
+                nameof(World_CameraOptic_Prefix), nameof(World_CameraOptic_Postfix));
+            PatchSingle(harmony, typeof(PlayerCameraController), "LateUpdate", AnyInstance,
+                nameof(World_CameraOptic_Prefix), nameof(World_CameraOptic_Postfix));
+            PatchSingle(harmony, typeof(OpticComponentUpdater), "LateUpdate", AnyInstance,
+                nameof(World_CameraOptic_Prefix), nameof(World_CameraOptic_Postfix));
+            PatchSingle(harmony, typeof(OpticCameraUpdaterRs), "LateUpdate", AnyInstance,
+                nameof(World_CameraOptic_Prefix), nameof(World_CameraOptic_Postfix));
+            PatchSingle(harmony, typeof(PrismEffects), "OnRenderImage", AnyInstance,
+                nameof(World_PostFx_Prefix), nameof(World_PostFx_Postfix));
+
             PatchSingle(harmony, typeof(SpatialAudioSystem), "Update", AnyInstance,
                 nameof(World_SpatialAudio_Prefix), nameof(World_SpatialAudio_Postfix));
             PatchSingle(harmony, typeof(SpatialAudioSystem), "LateUpdate", AnyInstance,
@@ -261,19 +297,37 @@ internal static class ProfilerPatches
     private static void Brain_CalcGoal_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Brain_CalcGoal, isRoot: false, isBrain: true, __state);
 
-    // ==================== BODY ROOTS (AI-ONLY + STATIC IK BATCH) ====================
+    // ==================== BODY ROOTS (AI-ONLY + MAIN PLAYER 0-AI TIMING + STATIC IK BATCH) ====================
 
-    private static void Body_UpdateTick_Prefix(Player __instance, out long __state) =>
-        __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false) : 0L;
-    private static void Body_UpdateTick_Postfix(long __state) =>
-        HierarchicalProfiler.End(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false, __state);
+    private static void Body_UpdateTick_Prefix(Player __instance, out long __state)
+    {
+        if (RaidContext.IsAiPlayerFast(__instance))
+            __state = HierarchicalProfiler.Begin(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false);
+        else if (__instance != null && __instance.Pointer == RaidContext.MainPlayerPtr)
+            __state = -HierarchicalProfiler.Begin(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false);
+        else
+            __state = 0L;
+    }
+    private static void Body_UpdateTick_Postfix(long __state)
+    {
+        if (__state > 0L) HierarchicalProfiler.End(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false, __state);
+        else if (__state < 0L) HierarchicalProfiler.End(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false, -__state);
+    }
 
-    private static void Body_FixedUpdate_Prefix(Player __instance, out long __state) =>
-        __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false) : 0L;
-    private static void Body_FixedUpdate_Postfix(long __state) =>
-        HierarchicalProfiler.End(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false, __state);
+    private static void Body_FixedUpdate_Prefix(Player __instance, out long __state)
+    {
+        if (RaidContext.IsAiPlayerFast(__instance))
+            __state = HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false);
+        else if (__instance != null && __instance.Pointer == RaidContext.MainPlayerPtr)
+            __state = -HierarchicalProfiler.Begin(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false);
+        else
+            __state = 0L;
+    }
+    private static void Body_FixedUpdate_Postfix(long __state)
+    {
+        if (__state > 0L) HierarchicalProfiler.End(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false, __state);
+        else if (__state < 0L) HierarchicalProfiler.End(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false, -__state);
+    }
 
     private static void Body_FixedUpdateTick_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
@@ -281,11 +335,20 @@ internal static class ProfilerPatches
     private static void Body_FixedUpdateTick_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_FixedUpdateTick, isRoot: true, isBrain: false, __state);
 
-    private static void Body_LateUpdate_Prefix(Player __instance, out long __state) =>
-        __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false) : 0L;
-    private static void Body_LateUpdate_Postfix(long __state) =>
-        HierarchicalProfiler.End(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false, __state);
+    private static void Body_LateUpdate_Prefix(Player __instance, out long __state)
+    {
+        if (RaidContext.IsAiPlayerFast(__instance))
+            __state = HierarchicalProfiler.Begin(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false);
+        else if (__instance != null && __instance.Pointer == RaidContext.MainPlayerPtr)
+            __state = -HierarchicalProfiler.Begin(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false);
+        else
+            __state = 0L;
+    }
+    private static void Body_LateUpdate_Postfix(long __state)
+    {
+        if (__state > 0L) HierarchicalProfiler.End(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false, __state);
+        else if (__state < 0L) HierarchicalProfiler.End(ProfileSlot.World_MainPlayer, isRoot: false, isBrain: false, -__state);
+    }
 
     private static void Body_LocalSceneIk_Prefix(out long __state) =>
         __state = HierarchicalProfiler.Begin(ProfileSlot.Body_LocalSceneIkBatch, isRoot: true, isBrain: false);
@@ -370,7 +433,37 @@ internal static class ProfilerPatches
     private static void Body_Audio_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_Audio, isRoot: false, isBrain: false, __state);
 
-    // ==================== WORLD / BLACK-BOX UNMASKING SUBSYSTEMS ====================
+    // ==================== WORLD / 0-AI BASE FLOOR UNMASKING SUBSYSTEMS ====================
+
+    private static void World_GameWorld_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_GameWorld, isRoot: false, isBrain: false);
+    private static void World_GameWorld_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_GameWorld, isRoot: false, isBrain: false, __state);
+
+    private static void World_GPUCulling_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_GPUCulling, isRoot: false, isBrain: false);
+    private static void World_GPUCulling_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_GPUCulling, isRoot: false, isBrain: false, __state);
+
+    private static void World_Lighting_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_Lighting, isRoot: false, isBrain: false);
+    private static void World_Lighting_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_Lighting, isRoot: false, isBrain: false, __state);
+
+    private static void World_SkyWeather_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_SkyWeather, isRoot: false, isBrain: false);
+    private static void World_SkyWeather_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_SkyWeather, isRoot: false, isBrain: false, __state);
+
+    private static void World_CameraOptic_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_CameraOptic, isRoot: false, isBrain: false);
+    private static void World_CameraOptic_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_CameraOptic, isRoot: false, isBrain: false, __state);
+
+    private static void World_PostFx_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_PostFx, isRoot: false, isBrain: false);
+    private static void World_PostFx_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_PostFx, isRoot: false, isBrain: false, __state);
 
     private static void World_SpatialAudio_Prefix(out long __state) =>
         __state = HierarchicalProfiler.Begin(ProfileSlot.World_SpatialAudio, isRoot: false, isBrain: false);

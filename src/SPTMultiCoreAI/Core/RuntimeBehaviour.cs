@@ -11,6 +11,8 @@ public class RuntimeBehaviour : MonoBehaviour
 {
     private long _lastFrameTimestamp;
     private bool _auditCompletedThisRaid;
+    private bool _worldAuditCompletedThisRaid;
+    private float _raidEnterRealtime;
 
     private void Awake()
     {
@@ -34,6 +36,8 @@ public class RuntimeBehaviour : MonoBehaviour
     private void HandleRaidEnter()
     {
         _auditCompletedThisRaid = false;
+        _worldAuditCompletedThisRaid = false;
+        _raidEnterRealtime = Time.realtimeSinceStartup;
         AsyncVisionBatcher.AbortAndDispose("OnRaidEnter");
         AsyncVisionBatcher.ResetStats();
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
@@ -45,6 +49,7 @@ public class RuntimeBehaviour : MonoBehaviour
     private void HandleRaidExit()
     {
         _auditCompletedThisRaid = false;
+        _worldAuditCompletedThisRaid = false;
         AsyncVisionBatcher.AbortAndDispose("OnRaidExit");
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
         ProbeARaycastBatch.AbortAndDispose("OnRaidExit");
@@ -92,6 +97,15 @@ public class RuntimeBehaviour : MonoBehaviour
             EngineAudit.RunAndSave("Auto");
         }
 
+        // Auto WorldAudit (M3-Pre): runs once per raid after 6s (works in BOTH 0-AI and 30-AI raids!)
+        if (!_worldAuditCompletedThisRaid &&
+            ModConfig.AutoRunEngineAudit.Value &&
+            (Time.realtimeSinceStartup - _raidEnterRealtime) >= 6.0f)
+        {
+            _worldAuditCompletedThisRaid = true;
+            WorldAudit.RunAndSave("Auto");
+        }
+
         ProbeARaycastBatch.Tick();
         ProbeBNavWorld.Tick();
 
@@ -121,6 +135,7 @@ public class RuntimeBehaviour : MonoBehaviour
                 if (Input.GetKeyDown(ModConfig.EngineAuditKey.Value))
                 {
                     EngineAudit.RunAndSave("Manual");
+                    WorldAudit.RunAndSave("Manual");
                     return;
                 }
 

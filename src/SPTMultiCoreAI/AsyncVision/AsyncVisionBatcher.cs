@@ -200,6 +200,12 @@ internal static class AsyncVisionBatcher
         int minRays = Math.Clamp(ModConfig.M2cMinRaysToSchedule.Value, 1, 16);
         if (_enqueueCount < minRays)
         {
+            // Evict unscheduled single/tiny-batch keys from cache so solo-bot peeks NEVER stall
+            // on a stale occluded result; next LookSensor query runs 1 instant sync Linecast (~2 us).
+            for (int i = 0; i < _enqueueCount; i++)
+            {
+                _cache.Remove(_enqueueMeta[i].VisionPtrKey);
+            }
             _enqueueCount = 0;
             _enqueuedThisFrame.Clear();
             LastBatchSize = 0;
@@ -330,8 +336,12 @@ internal static class AsyncVisionBatcher
         }
 
         float now = Time.realtimeSinceStartup;
-        float maxAge = ModConfig.M2cMaxCacheAgeSec.Value;
-        float maxDrift = ModConfig.M2cMaxEndpointDriftMeters.Value;
+        float maxAge = cached.Hit
+            ? Math.Min(ModConfig.M2cMaxCacheAgeSec.Value, ModConfig.M2cMaxOccludedCacheAgeSec.Value)
+            : ModConfig.M2cMaxCacheAgeSec.Value;
+        float maxDrift = cached.Hit
+            ? Math.Min(ModConfig.M2cMaxEndpointDriftMeters.Value, ModConfig.M2cMaxOccludedDriftMeters.Value)
+            : ModConfig.M2cMaxEndpointDriftMeters.Value;
         float maxDriftSqr = maxDrift * maxDrift;
 
         if (cached.LayerMask != maskVal ||

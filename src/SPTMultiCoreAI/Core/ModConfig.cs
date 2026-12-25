@@ -120,6 +120,8 @@ internal static class ModConfig
     internal static ConfigEntry<float> M2cMinAsyncDistance;
     internal static ConfigEntry<float> M2cMaxCacheAgeSec;
     internal static ConfigEntry<float> M2cMaxEndpointDriftMeters;
+    internal static ConfigEntry<float> M2cMaxOccludedCacheAgeSec;
+    internal static ConfigEntry<float> M2cMaxOccludedDriftMeters;
     internal static ConfigEntry<int> M2cMinRaysToSchedule;
     internal static ConfigEntry<int> M2cMinCommandsPerJob;
 
@@ -182,8 +184,8 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.M2c_FullM2,
-            "优化阶段档位（局内按 Insert 步进单变量 A/B：Off -> M1c_FullM1 -> M2a_BrainThrottle -> M2b_SimBodyThrottle -> M2c_FullM2；切回 Off 即时无损还原）");
+            M1StagePreset.M1c_FullM1,
+            "优化阶段档位（默认 M1c_FullM1：零呆滞满血 AI 大脑 + 无损 16 核与双视锥躯体/动画 LOD；局内按 Insert 步进 A/B，切回 Off 即时无损还原）");
 
         ReportOutputDir = config.Bind(
             "1. General",
@@ -478,12 +480,12 @@ internal static class ModConfig
             3.5f,
             new ConfigDescription("受击（ApplyShot）后强制保持 T0 全保真的时间 (s)", new AcceptableValueRange<float>(1.0f, 15.0f)));
 
-        // === 9. M2a/M2b: Synchronized T3 Brain & Delta-Accumulated Body Throttling ===
+        // === 9. M2a/M2b: Experimental T3 Brain & Body Throttling (Default OFF to preserve 100% AI reactivity) ===
         M2aEnable = config.Bind(
             "9. M2a/b (Sim & Brain Throttle)",
             "M2aEnable",
-            true,
-            "启用 M2a 模块（当 M1Stage >= M2a_BrainThrottle 时生效：T3 远距非交战 AI 错峰执行 BotOwner.UpdateManual 与 AICoreAgent 决策树，遇敌/受击/听觉 0 帧唤醒）");
+            false,
+            "【实验项，默认关闭以保持 100% AI 满血智商与反应】启用 M2a 模块（T3 远距非交战 AI 错峰跳过 BotOwner.UpdateManual 与 AICoreAgent；实测仅省 ~0.6ms 但会导致 45m+ AI 转身/记忆变慢）");
 
         M2aThrottleCoreAgent = config.Bind(
             "9. M2a/b (Sim & Brain Throttle)",
@@ -494,8 +496,8 @@ internal static class ModConfig
         M2bEnable = config.Bind(
             "9. M2a/b (Sim & Brain Throttle)",
             "M2bEnable",
-            true,
-            "启用 M2b 模块（当 M1Stage >= M2b_SimBodyThrottle 时生效：同相跳过 T3 非交战 AI 的 LocalPlayer.ManualUpdate 并累时传回 deltaTime，同时切断 LateUpdate 延迟位移与千余碰撞体 PhysX 标脏）");
+            false,
+            "【实验项，默认关闭】启用 M2b 模块（与 M2a 同相跳过 LocalPlayer.ManualUpdate 并累时传回 deltaTime）");
 
         M2bThrottleArmsUpdate = config.Bind(
             "9. M2a/b (Sim & Brain Throttle)",
@@ -539,30 +541,42 @@ internal static class ModConfig
             0.12f,
             new ConfigDescription("累时步进传入 ManualUpdate/ArmsUpdate 的最大单步 deltaTime 安全上限 (s)，防止大步穿模", new AcceptableValueRange<float>(0.05f, 0.25f)));
 
-        // === 10. M2c: Probe-A Async Vision Raycast Batcher ===
+        // === 10. M2c: Probe-A Async Combat Vision Raycast Batcher (Experimental, Default OFF) ===
         M2cEnable = config.Bind(
             "10. M2c (Async Vision Raycasts)",
             "M2cEnable",
-            true,
-            "启用 M2c 模块（当 M1Stage >= M2c_FullM2 时生效：基于 Probe-A RaycastCommand.ScheduleBatch 异步批处理 >=15m 视觉射线，削平多人混战 P99/1% Low 尖刺）");
+            false,
+            "【实验项，默认关闭】启用 M2c 异步视觉射线批处理（严格探头防滞阈值下实测命中率仅 3.4%，日常保持原版瞬时同步 Linecast 以确保零探头延迟）");
 
         M2cMinAsyncDistance = config.Bind(
             "10. M2c (Async Vision Raycasts)",
             "MinAsyncDistance",
-            15f,
-            new ConfigDescription("低于此距离 (m) 的近战视觉射线无条件走原版瞬时同步 Linecast", new AcceptableValueRange<float>(5f, 80f)));
+            22f,
+            new ConfigDescription("低于此距离 (m) 的近战/走廊视觉射线无条件走原版瞬时同步 Linecast", new AcceptableValueRange<float>(5f, 80f)));
 
         M2cMaxCacheAgeSec = config.Bind(
             "10. M2c (Async Vision Raycasts)",
             "MaxCacheAgeSec",
-            0.45f,
-            new ConfigDescription("异步视觉射线结果最大有效年龄 (s)（匹配 LookSensor ~0.30-0.45s 复查周期，配合严格位移漂移阈值保护移动目标）", new AcceptableValueRange<float>(0.05f, 0.80f)));
+            0.40f,
+            new ConfigDescription("无遮挡异步视觉射线结果最大有效年龄 (s)", new AcceptableValueRange<float>(0.05f, 0.80f)));
 
         M2cMaxEndpointDriftMeters = config.Bind(
             "10. M2c (Async Vision Raycasts)",
             "MaxEndpointDriftMeters",
-            0.85f,
-            new ConfigDescription("射线起点或目标点相对异步结果位移超过此阈值 (m) 时立刻回退原版同步检测", new AcceptableValueRange<float>(0.25f, 3.0f)));
+            0.65f,
+            new ConfigDescription("无遮挡射线起点或目标点相对异步结果位移超过此阈值 (m) 时立刻回退原版同步检测", new AcceptableValueRange<float>(0.20f, 3.0f)));
+
+        M2cMaxOccludedCacheAgeSec = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MaxOccludedCacheAgeSec",
+            0.20f,
+            new ConfigDescription("被墙体/掩体遮挡结果的严格最大有效年龄 (s)，防止掩体后探头出现半秒反应延迟", new AcceptableValueRange<float>(0.05f, 0.50f)));
+
+        M2cMaxOccludedDriftMeters = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MaxOccludedDriftMeters",
+            0.28f,
+            new ConfigDescription("被墙体/掩体遮挡结果的严格位移漂移阈值 (m)：Q/E 探头或横移 >0.28m 即 0 帧回退原版瞬时 Linecast", new AcceptableValueRange<float>(0.10f, 1.0f)));
 
         M2cMinRaysToSchedule = config.Bind(
             "10. M2c (Async Vision Raycasts)",

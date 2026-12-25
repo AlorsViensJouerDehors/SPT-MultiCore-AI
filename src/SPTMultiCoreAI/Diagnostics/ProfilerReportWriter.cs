@@ -69,7 +69,7 @@ internal static class ProfilerReportWriter
         sb.AppendLine($"- **M2c AsyncVision**: `Queries={AsyncVisionBatcher.TotalQueries}` | `CacheHits={AsyncVisionBatcher.TotalCacheHits}` (`{AsyncVisionBatcher.CacheHitRatePct:F1}%`) | `SyncFallbacks={AsyncVisionBatcher.TotalSyncFallbacks}` | `Batches={AsyncVisionBatcher.TotalBatchesScheduled}`");
         sb.AppendLine($"- **HookTier**: `{s.HookTier}` (`{s.AttachedHooks}/{s.AttemptedHooks}` profiler hooks) | **Total Hook Calls/Frame**: `{s.TotalHookCallsPerFrame:F1}`");
         sb.AppendLine($"- **AI Avg Counts**: `Alive={s.AvgAliveAi:F1}` | `Combat={s.AvgCombatAi:F1}` | `StandByPaused={s.AvgPausedAi:F1}` | `CulledHidden={s.AvgCulledAi:F1}`");
-        sb.AppendLine($"- **EngineAudit**: `{EngineAudit.LastShortStatus}` | **MyAILimit Detected**: `{Plugin.MyAILimitDetected}`");
+        sb.AppendLine($"- **EngineAudit**: `{EngineAudit.LastShortStatus}` | **WorldAudit**: `{WorldAudit.LastShortStatus}` | **MyAILimit Detected**: `{Plugin.MyAILimitDetected}`");
         sb.AppendLine();
 
         sb.AppendLine("## 1. Frame Time & Closed-Loop Ledger");
@@ -84,7 +84,7 @@ internal static class ProfilerReportWriter
         sb.AppendLine($"| **Tracked AI Body Roots (Non-Overlap)** | `{s.BodyRootMs:F2} ms` ({Pct(s.BodyRootMs, s.AvgFrameMs)}) | AI `Player` lifecycle + `LocalSceneIkBatch` |");
         sb.AppendLine($"| **Tracked Managed AI Total (Non-Overlap)** | **`{s.ManagedAiTotalMs:F2} ms`** ({Pct(s.ManagedAiTotalMs, s.AvgFrameMs)}) | Strict call-depth non-overlapping sum |");
         sb.AppendLine($"| **Estimated Native C++ Black-Box** | **`{s.EstimatedNativeBlackBoxMs:F2} ms`** ({Pct(s.EstimatedNativeBlackBoxMs, s.AvgFrameMs)}) | PhysX / Animator / Render / Unhooked World overhead |");
-        sb.AppendLine($"| **Diagnostic World Subsystems (Info)** | `{s.WorldSubsystemsTotalMs:F2} ms` ({Pct(s.WorldSubsystemsTotalMs, s.AvgFrameMs)}) | SpatialAudio + BetterAudio + ObservedCulling + PlayerSpirit |");
+        sb.AppendLine($"| **Diagnostic World Subsystems (Info)** | `{s.WorldSubsystemsTotalMs:F2} ms` ({Pct(s.WorldSubsystemsTotalMs, s.AvgFrameMs)}) | MainPlayer + GameWorld + GPUCull + Lighting + Sky/Weather + Cam/Optic + PostFx + Audio + Culling |");
         sb.AppendLine();
 
         sb.AppendLine("## 2. Hierarchical Method Breakdown (Inclusive per Slot)");
@@ -128,7 +128,7 @@ internal static class ProfilerReportWriter
         try
         {
             string dir = EnsureOutputDirectory();
-            string csvPath = Path.Combine(dir, "profiler_history_m2.csv");
+            string csvPath = Path.Combine(dir, "profiler_history_m3.csv");
             bool writeHeader = !File.Exists(csvPath);
 
             var sb = new StringBuilder(640);

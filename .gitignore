@@ -1,0 +1,30 @@
+# .NET / C# build outputs
+bin/
+obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+*.dll
+*.pdb
+*.exe
+
+# IDE & Editors
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+
+# Logs & temporary captures
+*.log
+logs/
+captures/
+*.csv
+*.json.bak
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store

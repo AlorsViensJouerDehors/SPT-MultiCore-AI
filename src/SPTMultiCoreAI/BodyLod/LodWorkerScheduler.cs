@@ -28,6 +28,7 @@ internal struct AiLodEvalInput
     public byte PrevTier;
     public float LastPromoteTime;
     public float ForceWakeUntil;
+    public float ForceHearWakeUntil;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -42,6 +43,8 @@ internal struct AiLodEvalOutput
     public byte PromotedThisFrame;
     public byte RunAnimTick;
     public byte RunVisualPass;
+    public byte EligibleForM2SimThrottle;
+    public byte RunSimTick;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -57,6 +60,8 @@ internal struct LodEvalParams
     public int T2AnimStride;
     public int T3AnimStride;
     public int T3VisualPassStride;
+    public int M2SimStride;
+    public float M2MinThrottleDist;
     public float MainSphereRadius;
     public float OpticSphereRadius;
 }
@@ -147,6 +152,7 @@ internal static class LodWorkerScheduler
         int t2Stride = p.T2AnimStride < 1 ? 1 : p.T2AnimStride;
         int animStride = p.T3AnimStride < 2 ? 2 : p.T3AnimStride;
         int visStride = p.T3VisualPassStride < 2 ? 2 : p.T3VisualPassStride;
+        int simStride = p.M2SimStride < 2 ? 2 : p.M2SimStride;
 
         for (int i = start; i < end; i++)
         {
@@ -193,19 +199,41 @@ internal static class LodWorkerScheduler
             if (finalTier == (byte)BodyLodTier.T3_OffscreenOrOccluded)
             {
                 int phase = cam.FrameNumber + inp.StableSlot;
-                outp.RunAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
-                outp.RunVisualPass = (phase % visStride) == 0 ? (byte)1 : (byte)0;
+                byte runAnim = (phase % animStride) == 0 ? (byte)1 : (byte)0;
+                byte runVis = (phase % visStride) == 0 ? (byte)1 : (byte)0;
+                outp.RunAnimTick = runAnim;
+                outp.RunVisualPass = runVis;
+
+                // M2 synchronized simulation throttle eligibility:
+                // Strictly T3 + beyond M2MinThrottleDist + non-combat + alive + not stationary + not hit/hear woken
+                bool eligibleSim =
+                    dist >= p.M2MinThrottleDist &&
+                    inp.IsCombat == 0 &&
+                    inp.IsStationary == 0 &&
+                    inp.IsDead == 0 &&
+                    inp.ForceWakeUntil <= cam.RealtimeNow &&
+                    inp.ForceHearWakeUntil <= cam.RealtimeNow;
+
+                outp.EligibleForM2SimThrottle = eligibleSim ? (byte)1 : (byte)0;
+                // Always run sim tick whenever anim or visual pass ticks so transforms/poses stay synchronized
+                outp.RunSimTick = (!eligibleSim || (phase % simStride) == 0 || runAnim != 0 || runVis != 0)
+                    ? (byte)1 : (byte)0;
             }
             else if (finalTier == (byte)BodyLodTier.T2_FarVisible && t2Stride > 1)
             {
                 int phase = cam.FrameNumber + inp.StableSlot;
-                outp.RunAnimTick = (phase % t2Stride) == 0 ? (byte)1 : (byte)0;
-                outp.RunVisualPass = 1;
+                byte runT2 = (phase % t2Stride) == 0 ? (byte)1 : (byte)0;
+                outp.RunAnimTick = runT2;
+                outp.RunVisualPass = runT2;
+                outp.EligibleForM2SimThrottle = 0;
+                outp.RunSimTick = 1;
             }
             else
             {
                 outp.RunAnimTick = 1;
                 outp.RunVisualPass = 1;
+                outp.EligibleForM2SimThrottle = 0;
+                outp.RunSimTick = 1;
             }
         }
     }

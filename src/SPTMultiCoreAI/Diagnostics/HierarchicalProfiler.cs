@@ -31,6 +31,7 @@ internal sealed class ProfilerSnapshot
     public double EstimatedNativeBlackBoxMs;
     public double BrainUnattributedMs;
     public double BodyUnattributedMs;
+    public double WorldSubsystemsTotalMs;
 
     // Per-slot averages
     public double[] SlotAvgMs;
@@ -338,11 +339,13 @@ internal static class HierarchicalProfiler
         double directBrainChildren =
             snap.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager] +
             snap.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual] +
+            snap.SlotAvgMs[(int)ProfileSlot.Brain_AICoreController] +
             snap.SlotAvgMs[(int)ProfileSlot.Brain_Connections];
         snap.BrainUnattributedMs = Math.Max(0.0, snap.BrainRootMs - directBrainChildren);
 
         double directBodyChildren =
             snap.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_DelayedMove] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_VisualPass] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_PropUpdate] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_IkFullBodyStage] +
@@ -351,6 +354,12 @@ internal static class HierarchicalProfiler
             snap.SlotAvgMs[(int)ProfileSlot.Body_Audio] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_LocalSceneIkBatch];
         snap.BodyUnattributedMs = Math.Max(0.0, snap.BodyRootMs - directBodyChildren);
+
+        snap.WorldSubsystemsTotalMs =
+            snap.SlotAvgMs[(int)ProfileSlot.World_SpatialAudio] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_BetterAudio] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_ObservedCulling] +
+            snap.SlotAvgMs[(int)ProfileSlot.World_PlayerSpirit];
 
         snap.AvgAliveAi = _windowAliveAiSum * invN;
         snap.AvgCombatAi = _windowCombatAiSum * invN;
@@ -400,12 +409,12 @@ internal static class HierarchicalProfiler
     private static void LogCompactWindowSummary(ProfilerSnapshot s)
     {
         Plugin.LogSource.LogInfo(
-            $"[Profiler {s.SampleFrames}f | {s.M1StageTag} | {s.SceneName} | AI:{s.AvgAliveAi:F1} (Cbt:{s.AvgCombatAi:F1},Pau:{s.AvgPausedAi:F1},Cul:{s.AvgCulledAi:F1},LOD:{s.AvgT0:F0}/{s.AvgT1:F0}/{s.AvgT2:F0}/{s.AvgT3:F0})] " +
+            $"[Profiler {s.SampleFrames}f | {s.M1StageTag} | {s.SceneName} | AI:{s.AvgAliveAi:F1} (Cbt:{s.AvgCombatAi:F1},LOD:{s.AvgT0:F0}/{s.AvgT1:F0}/{s.AvgT2:F0}/{s.AvgT3:F0})] " +
             $"FPS:{s.AvgFps:F1} (1%Low:{s.OnePercentLowFps:F1}) | Frame:{s.AvgFrameMs:F2}ms (P95:{s.P95FrameMs:F2}ms) | " +
-            $"Brain:{s.BrainRootMs:F2}ms (Task:{s.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager]:F2}, Look:{s.SlotAvgMs[(int)ProfileSlot.Brain_LookSensor]:F2}, " +
-            $"Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}) | " +
-            $"Body:{s.BodyRootMs:F2}ms (Late:{s.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2} [Vis:{s.SlotAvgMs[(int)ProfileSlot.Body_VisualPass]:F2}, Prop:{s.SlotAvgMs[(int)ProfileSlot.Body_PropUpdate]:F2}, FullIK:{s.SlotAvgMs[(int)ProfileSlot.Body_IkFullBodyStage]:F2}, Fov:{s.SlotAvgMs[(int)ProfileSlot.Body_FovBatch]:F2}], " +
-            $"ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Trig:{s.SlotAvgMs[(int)ProfileSlot.Body_TriggerSearcher]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}) | " +
-            $"ManagedAI:{s.ManagedAiTotalMs:F2}ms | EstNativeBlackBox:{s.EstimatedNativeBlackBoxMs:F2}ms (Base:{s.BaselineNoAiMs:F1}ms) | Calls/f:{s.TotalHookCallsPerFrame:F0}");
+            $"Brain:{s.BrainRootMs:F2}ms (Task:{s.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager]:F2}, Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}, Core:{s.SlotAvgMs[(int)ProfileSlot.Brain_AICoreController]:F2}) | " +
+            $"Body:{s.BodyRootMs:F2}ms (Late:{s.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2} [Vis:{s.SlotAvgMs[(int)ProfileSlot.Body_VisualPass]:F2}, DlyMv:{s.SlotAvgMs[(int)ProfileSlot.Body_DelayedMove]:F2}], " +
+            $"ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}) | " +
+            $"World:{s.WorldSubsystemsTotalMs:F2}ms (SpAud:{s.SlotAvgMs[(int)ProfileSlot.World_SpatialAudio]:F2}, Cull:{s.SlotAvgMs[(int)ProfileSlot.World_ObservedCulling]:F2}) | " +
+            $"ManagedAI:{s.ManagedAiTotalMs:F2}ms | BlackBox:{s.EstimatedNativeBlackBoxMs:F2}ms | Calls/f:{s.TotalHookCallsPerFrame:F0}");
     }
 }

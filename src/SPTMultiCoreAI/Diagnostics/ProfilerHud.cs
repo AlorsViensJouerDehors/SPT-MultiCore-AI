@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
 using UnityEngine;
@@ -55,7 +56,7 @@ internal static class ProfilerHud
             bool hasToast = !string.IsNullOrEmpty(_toastMessage) && now < _toastExpireRealtime;
             float x = ModConfig.HudX.Value;
             float y = ModConfig.HudY.Value;
-            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 570f : 535f;
+            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 600f : 565f;
             float lineH = 17f;
             float h = 28f + _bodyLineCount * lineH + (hasToast ? 22f : 6f);
 
@@ -80,14 +81,14 @@ internal static class ProfilerHud
 
     private static void RebuildLines()
     {
-        string stateTag = ModConfig.RuntimeActive.Value ? $"M1:{ModConfig.M1Stage.Value}" : "PAUSED";
+        string stateTag = ModConfig.RuntimeActive.Value ? $"Stage:{ModConfig.M1Stage.Value}" : "PAUSED";
         _headerLine = $"[SPT-MultiCore-AI v{Plugin.PluginVersion}] {stateTag} | Prof:{ModConfig.HookTier.Value} | Ins:Stage F6:HUD F7:Pause F8:Dump";
 
         var snap = HierarchicalProfiler.GetLatestOrCurrentSnapshot();
         double liveMs = HierarchicalProfiler.LiveSmoothFrameMs;
         double liveFps = liveMs > 0.05 ? 1000.0 / liveMs : 0.0;
 
-        var sb = new StringBuilder(1536);
+        var sb = new StringBuilder(2048);
         int lines = 0;
 
         if (snap != null && snap.SampleFrames > 0)
@@ -99,9 +100,9 @@ internal static class ProfilerHud
             lines++;
             sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Cbt={RaidContext.CombatAiCount} | Cul={RaidContext.CulledHiddenAiCount} | {AffinityTuner.StatusShort}");
             lines++;
-            sb.AppendLine($"LOD(T0/T1/T2/T3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | ForceHid={BodyLodController.CountCullingForcedHidden} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (W:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes})");
+            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | SimThr={BodyLodController.CountM2SimThrottled} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (O:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes}/S:{BodyLodController.CountHearWakes})");
             lines++;
-            sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2}ms | Body={snap.BodyRootMs:F2}ms | MgdAI={snap.ManagedAiTotalMs:F2}ms | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms");
+            sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms | AsyncVis={AsyncVisionBatcher.TotalCacheHits}/{AsyncVisionBatcher.TotalQueries} ({AsyncVisionBatcher.CacheHitRatePct:F0}%)");
             lines++;
 
             if (ModConfig.HudMode.Value == HudDisplayMode.Detailed)
@@ -110,23 +111,26 @@ internal static class ProfilerHud
                 lines++;
                 AppendSlotLine(sb, snap, ProfileSlot.Brain_AITaskManager, "AITaskManager", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Brain_LookSensor, "  LookSensor", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.Brain_VisionCast, "    VisionCast(DoCast)", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Brain_UpdateManual, "BotOwner.UpdateManual", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.Brain_AICoreController, "AICoreController.Upd", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Brain_PathFindFull, "  PathFindFull", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Brain_Connections, "BotsConnections", ref lines);
 
                 sb.AppendLine($"-- AI Body ({snap.BodyRootMs:F2}ms) --  Roots: Upd={snap.SlotAvgMs[(int)ProfileSlot.Body_UpdateTick]:F2} Late={snap.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2}ms");
                 lines++;
-                AppendSlotLine(sb, snap, ProfileSlot.Body_VisualPass, "Player.VisualPass", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_PropUpdate, "Player.PropUpdate", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_IkFullBodyStage, "IkBatch.FullBodyStage", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_LocalSceneIkBatch, "LocalSceneIkBatch(stat)", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_FovBatch, "LocalSceneFovBatch", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Body_ManualUpdate, "LocalPlayer.ManualUpd", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_TriggerSearcher, "  TriggerSearcher", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.Body_DelayedMove, "MovementCtx.DelayedMv", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.Body_VisualPass, "Player.VisualPass", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Body_ArmsUpdate, "ArmsUpdate+Late", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_BodyUpdate, "  BodyUpdate", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.Body_TriggerSearcher, "  TriggerSearcher", ref lines);
                 AppendSlotLine(sb, snap, ProfileSlot.Body_HealthUpdate, "  HealthUpdate", ref lines);
-                AppendSlotLine(sb, snap, ProfileSlot.Body_Audio, "AudioUpdates", ref lines);
+
+                sb.AppendLine($"-- World Unmask ({snap.WorldSubsystemsTotalMs:F2}ms) --");
+                lines++;
+                AppendSlotLine(sb, snap, ProfileSlot.World_SpatialAudio, "SpatialAudio.Upd+Late", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.World_BetterAudio, "BetterAudio.Upd+Late", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.World_ObservedCulling, "ObservedCulling.Upd", ref lines);
+                AppendSlotLine(sb, snap, ProfileSlot.World_PlayerSpirit, "PlayerSpiritBase.Upd", ref lines);
             }
         }
         else
@@ -135,7 +139,7 @@ internal static class ProfilerHud
             lines++;
             sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Cbt={RaidContext.CombatAiCount} | {AffinityTuner.StatusShort}");
             lines++;
-            sb.AppendLine($"LOD(T0/T1/T2/T3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | ForceHid={BodyLodController.CountCullingForcedHidden}");
+            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | SimThr={BodyLodController.CountM2SimThrottled}");
             lines++;
         }
 

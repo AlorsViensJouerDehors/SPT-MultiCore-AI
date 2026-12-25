@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using Audio.SpatialSystem;
 using EFT;
 using EFT.NextObservedPlayer;
 using HarmonyLib;
@@ -60,6 +61,10 @@ internal static class ProfilerPatches
                 nameof(Brain_ShootCast_Prefix), nameof(Brain_ShootCast_Postfix));
             PatchSingle(harmony, typeof(BotOwner), "UpdateManual", AnyInstance,
                 nameof(Brain_UpdateManual_Prefix), nameof(Brain_UpdateManual_Postfix));
+            // Priority.First/Last so Brain_AICoreController measures BOTH vanilla and M2a filtered loop
+            PatchSingle(harmony, typeof(AICoreController), "Update", AnyInstance,
+                nameof(Brain_AICoreController_Prefix), nameof(Brain_AICoreController_Postfix),
+                prefixPriority: Priority.First, postfixPriority: Priority.Last);
             PatchSingle(harmony, typeof(CoverPointMaster), "GetCoverPointMain", AnyInstance,
                 nameof(Brain_CoverSearch_Prefix), nameof(Brain_CoverSearch_Postfix));
             PatchAllOverloads(harmony, typeof(BotPathFinderCorePoints), "CalculatePathFull", AnyStatic,
@@ -74,6 +79,8 @@ internal static class ProfilerPatches
             // === DETAILED: Body Children ===
             PatchSingle(harmony, typeof(LocalPlayer), "ManualUpdate", AnyInstance,
                 nameof(Body_ManualUpdate_Prefix), nameof(Body_ManualUpdate_Postfix));
+            PatchSingle(harmony, typeof(MovementContext), "DirectApplyMotion", AnyInstance,
+                nameof(Body_DelayedMove_Prefix), nameof(Body_DelayedMove_Postfix));
             PatchSingle(harmony, typeof(Player), "ComplexUpdate", AnyInstance,
                 nameof(Body_ComplexUpdate_Prefix), nameof(Body_ComplexUpdate_Postfix));
             PatchSingle(harmony, typeof(Player), "VisualPass", AnyInstance,
@@ -102,6 +109,20 @@ internal static class ProfilerPatches
                 nameof(Body_Audio_Prefix), nameof(Body_Audio_Postfix));
             PatchSingle(harmony, typeof(Player), "UpdateStepSourceRolloff", AnyInstance,
                 nameof(Body_Audio_Prefix), nameof(Body_Audio_Postfix));
+
+            // === DETAILED: World / Black-Box Unmasking Subsystems (Diagnostic) ===
+            PatchSingle(harmony, typeof(SpatialAudioSystem), "Update", AnyInstance,
+                nameof(World_SpatialAudio_Prefix), nameof(World_SpatialAudio_Postfix));
+            PatchSingle(harmony, typeof(SpatialAudioSystem), "LateUpdate", AnyInstance,
+                nameof(World_SpatialAudio_Prefix), nameof(World_SpatialAudio_Postfix));
+            PatchSingle(harmony, typeof(BetterAudio), "Update", AnyInstance,
+                nameof(World_BetterAudio_Prefix), nameof(World_BetterAudio_Postfix));
+            PatchSingle(harmony, typeof(BetterAudio), "LateUpdate", AnyInstance,
+                nameof(World_BetterAudio_Prefix), nameof(World_BetterAudio_Postfix));
+            PatchSingle(harmony, typeof(ObservedCullingManager), "Update", AnyInstance,
+                nameof(World_ObservedCulling_Prefix), nameof(World_ObservedCulling_Postfix));
+            PatchSingle(harmony, typeof(PlayerSpiritBase), "Update", AnyInstance,
+                nameof(World_PlayerSpirit_Prefix), nameof(World_PlayerSpirit_Postfix));
         }
 
         if (FailedHooks.Count > 0)
@@ -110,7 +131,15 @@ internal static class ProfilerPatches
         }
     }
 
-    private static void PatchSingle(Harmony harmony, Type targetType, string methodName, BindingFlags flags, string prefixName, string postfixName)
+    private static void PatchSingle(
+        Harmony harmony,
+        Type targetType,
+        string methodName,
+        BindingFlags flags,
+        string prefixName,
+        string postfixName,
+        int prefixPriority = Priority.Normal,
+        int postfixPriority = Priority.Normal)
     {
         TotalAttemptedCount++;
         string label = $"{targetType.Name}.{methodName}";
@@ -125,7 +154,10 @@ internal static class ProfilerPatches
 
             var pre = typeof(ProfilerPatches).GetMethod(prefixName, BindingFlags.Static | BindingFlags.NonPublic);
             var post = typeof(ProfilerPatches).GetMethod(postfixName, BindingFlags.Static | BindingFlags.NonPublic);
-            harmony.Patch(target, prefix: new HarmonyMethod(pre), postfix: new HarmonyMethod(post));
+            harmony.Patch(
+                target,
+                prefix: new HarmonyMethod(pre) { priority = prefixPriority },
+                postfix: new HarmonyMethod(post) { priority = postfixPriority });
             AttachedCount++;
         }
         catch (Exception ex)
@@ -184,8 +216,8 @@ internal static class ProfilerPatches
     private static void Brain_LookSensor_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Brain_LookSensor, isRoot: false, isBrain: true, __state);
 
-    private static void Brain_VisionCast_Prefix(out long __state) =>
-        __state = HierarchicalProfiler.Begin(ProfileSlot.Brain_VisionCast, isRoot: false, isBrain: true);
+    private static void Brain_VisionCast_Prefix(bool __runOriginal, out long __state) =>
+        __state = __runOriginal ? HierarchicalProfiler.Begin(ProfileSlot.Brain_VisionCast, isRoot: false, isBrain: true) : 0L;
     private static void Brain_VisionCast_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Brain_VisionCast, isRoot: false, isBrain: true, __state);
 
@@ -194,10 +226,15 @@ internal static class ProfilerPatches
     private static void Brain_ShootCast_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Brain_ShootCast, isRoot: false, isBrain: true, __state);
 
-    private static void Brain_UpdateManual_Prefix(out long __state) =>
-        __state = HierarchicalProfiler.Begin(ProfileSlot.Brain_UpdateManual, isRoot: false, isBrain: true);
+    private static void Brain_UpdateManual_Prefix(bool __runOriginal, out long __state) =>
+        __state = __runOriginal ? HierarchicalProfiler.Begin(ProfileSlot.Brain_UpdateManual, isRoot: false, isBrain: true) : 0L;
     private static void Brain_UpdateManual_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Brain_UpdateManual, isRoot: false, isBrain: true, __state);
+
+    private static void Brain_AICoreController_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.Brain_AICoreController, isRoot: false, isBrain: true);
+    private static void Brain_AICoreController_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Brain_AICoreController, isRoot: false, isBrain: true, __state);
 
     private static void Brain_CoverSearch_Prefix(out long __state) =>
         __state = HierarchicalProfiler.Begin(ProfileSlot.Brain_CoverSearch, isRoot: false, isBrain: true);
@@ -257,11 +294,17 @@ internal static class ProfilerPatches
 
     // ==================== BODY CHILDREN (AI-ONLY) ====================
 
-    private static void Body_ManualUpdate_Prefix(LocalPlayer __instance, out long __state) =>
-        __state = RaidContext.IsAiPlayerFast(__instance)
+    private static void Body_ManualUpdate_Prefix(LocalPlayer __instance, bool __runOriginal, out long __state) =>
+        __state = (__runOriginal && RaidContext.IsAiPlayerFast(__instance))
             ? HierarchicalProfiler.Begin(ProfileSlot.Body_ManualUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_ManualUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_ManualUpdate, isRoot: false, isBrain: false, __state);
+
+    private static void Body_DelayedMove_Prefix(MovementContext __instance, out long __state) =>
+        __state = (__instance != null && RaidContext.IsAiPlayerFast(__instance._player))
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_DelayedMove, isRoot: false, isBrain: false) : 0L;
+    private static void Body_DelayedMove_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Body_DelayedMove, isRoot: false, isBrain: false, __state);
 
     private static void Body_ComplexUpdate_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
@@ -303,8 +346,8 @@ internal static class ProfilerPatches
     private static void Body_BodyUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_BodyUpdate, isRoot: false, isBrain: false, __state);
 
-    private static void Body_Arms_Prefix(Player __instance, out long __state) =>
-        __state = RaidContext.IsAiPlayerFast(__instance)
+    private static void Body_Arms_Prefix(Player __instance, bool __runOriginal, out long __state) =>
+        __state = (__runOriginal && RaidContext.IsAiPlayerFast(__instance))
             ? HierarchicalProfiler.Begin(ProfileSlot.Body_ArmsUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_Arms_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_ArmsUpdate, isRoot: false, isBrain: false, __state);
@@ -326,4 +369,26 @@ internal static class ProfilerPatches
             ? HierarchicalProfiler.Begin(ProfileSlot.Body_Audio, isRoot: false, isBrain: false) : 0L;
     private static void Body_Audio_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_Audio, isRoot: false, isBrain: false, __state);
+
+    // ==================== WORLD / BLACK-BOX UNMASKING SUBSYSTEMS ====================
+
+    private static void World_SpatialAudio_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_SpatialAudio, isRoot: false, isBrain: false);
+    private static void World_SpatialAudio_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_SpatialAudio, isRoot: false, isBrain: false, __state);
+
+    private static void World_BetterAudio_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_BetterAudio, isRoot: false, isBrain: false);
+    private static void World_BetterAudio_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_BetterAudio, isRoot: false, isBrain: false, __state);
+
+    private static void World_ObservedCulling_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_ObservedCulling, isRoot: false, isBrain: false);
+    private static void World_ObservedCulling_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_ObservedCulling, isRoot: false, isBrain: false, __state);
+
+    private static void World_PlayerSpirit_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.World_PlayerSpirit, isRoot: false, isBrain: false);
+    private static void World_PlayerSpirit_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.World_PlayerSpirit, isRoot: false, isBrain: false, __state);
 }

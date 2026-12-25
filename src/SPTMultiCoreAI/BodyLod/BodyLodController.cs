@@ -33,6 +33,10 @@ internal static class BodyLodController
 
         public Player Player;
         public LocalPlayer LocalPlayer;
+        public BotOwner BotOwner;
+        public SimpleCharacterController SimpleCC;
+        public long BotPtrKey;
+        public long AgentPtrKey;
         public IAnimator BodyAnimator;
         public IAnimator ArmsAnimator;
         public bool BodyIsUnityWrapper;
@@ -41,6 +45,9 @@ internal static class BodyLodController
         // Captured vanilla originals for lossless restore
         public Player.EAnimatorMask OrigEnabledAnimators;
         public bool OrigTriggerEnabled;
+        public float OrigFixedDeltaDistance;
+        public bool OrigResolveDepenetrationBug;
+        public bool HasCapturedCcOriginals;
         public bool HasCapturedOriginals;
 
         // Live LOD state
@@ -51,21 +58,32 @@ internal static class BodyLodController
         public bool IsOffscreenBoth;
         public float LastPromoteTime;
         public float ForceWakeUntil;
+        public float ForceHearWakeUntil;
 
         // Per-frame flags driven by LodWorkerScheduler
         public bool RunAnimTickThisFrame;
         public bool RunVisualPassThisFrame;
+        public bool EligibleForM2Sim;
+        public bool RunSimTickThisFrame;
 
         // Applied control mirrors (avoid redundant native calls)
         public bool TriggerDisabledByUs;
         public bool AnimatorsDisabledByUs;
         public bool CullingForcedByUs;
+        public bool CcStepScaledByUs;
+        public int LastAppliedCcStride;
         public BasePlayerCulling.EMode LastForcedCullingMode;
         public float PendingAnimDt;
+        public float PendingMoveDt;
+        public float PendingArmsDt;
     }
+
+    private static bool _loggedSampleCcDefaults;
 
     private static readonly AiBodyState[] _slots = new AiBodyState[Capacity];
     private static readonly Dictionary<long, int> _ptrToSlot = new(Capacity);
+    private static readonly Dictionary<long, int> _botPtrToSlot = new(Capacity);
+    private static readonly Dictionary<long, int> _agentPtrToSlot = new(Capacity);
     private static readonly int[] _frameSlotOrder = new int[Capacity];
 
     private static int _frameCounter;
@@ -79,9 +97,14 @@ internal static class BodyLodController
     internal static int CountT3 { get; private set; }
     internal static int CountOpticWakes { get; private set; }
     internal static int CountHitWakes { get; private set; }
+    internal static int CountHearWakes { get; private set; }
     internal static int CountAnimThrottled { get; private set; }
+    internal static int CountM2SimThrottled { get; private set; }
     internal static int CountCullingForcedHidden { get; private set; }
     internal static int CountVisualPassSkippedThisFrame { get; private set; }
+    internal static int CountBotManualSkippedThisFrame { get; private set; }
+    internal static int CountAgentSkippedThisFrame { get; private set; }
+    internal static int CountManualUpdateSkippedThisFrame { get; private set; }
     internal static bool IsOpticActiveNow { get; private set; }
 
     static BodyLodController()
@@ -100,29 +123,46 @@ internal static class BodyLodController
         }
 
         _ptrToSlot.Clear();
+        _botPtrToSlot.Clear();
+        _agentPtrToSlot.Clear();
         for (int i = 0; i < Capacity; i++)
         {
             var s = _slots[i];
             s.Occupied = false;
             s.PtrKey = 0;
+            s.BotPtrKey = 0;
+            s.AgentPtrKey = 0;
             s.Player = null;
             s.LocalPlayer = null;
+            s.BotOwner = null;
+            s.SimpleCC = null;
             s.BodyAnimator = null;
             s.ArmsAnimator = null;
             s.HasCapturedOriginals = false;
+            s.HasCapturedCcOriginals = false;
             s.TriggerDisabledByUs = false;
             s.AnimatorsDisabledByUs = false;
             s.CullingForcedByUs = false;
+            s.CcStepScaledByUs = false;
+            s.EligibleForM2Sim = false;
+            s.RunSimTickThisFrame = true;
+            s.ForceHearWakeUntil = 0f;
             s.PendingAnimDt = 0f;
+            s.PendingMoveDt = 0f;
+            s.PendingArmsDt = 0f;
         }
 
         DualFrustumExtractor.Reset();
         _wasM1bActive = false;
+        _loggedSampleCcDefaults = false;
         _frameCounter = 0;
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
-        CountOpticWakes = CountHitWakes = 0;
-        CountAnimThrottled = CountCullingForcedHidden = 0;
+        CountOpticWakes = CountHitWakes = CountHearWakes = 0;
+        CountAnimThrottled = CountM2SimThrottled = CountCullingForcedHidden = 0;
         CountVisualPassSkippedThisFrame = 0;
+        CountBotManualSkippedThisFrame = 0;
+        CountAgentSkippedThisFrame = 0;
+        CountManualUpdateSkippedThisFrame = 0;
         IsOpticActiveNow = false;
     }
 
@@ -146,6 +186,7 @@ internal static class BodyLodController
 
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
         CountAnimThrottled = 0;
+        CountM2SimThrottled = 0;
         CountCullingForcedHidden = 0;
         if (restored > 0)
         {
@@ -159,6 +200,9 @@ internal static class BodyLodController
     internal static void BeginFrameUpdate()
     {
         CountVisualPassSkippedThisFrame = 0;
+        CountBotManualSkippedThisFrame = 0;
+        CountAgentSkippedThisFrame = 0;
+        CountManualUpdateSkippedThisFrame = 0;
 
         if (!RaidContext.IsInRaid)
         {
@@ -222,6 +266,7 @@ internal static class BodyLodController
             var bot = p.AIData?.BotOwner;
             if (bot != null)
             {
+                EnsureBotAndAgentRegistration(st, bot);
                 var mem = bot.Memory;
                 if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
                 {
@@ -260,6 +305,7 @@ internal static class BodyLodController
             inp.PrevTier = (byte)st.Tier;
             inp.LastPromoteTime = st.LastPromoteTime;
             inp.ForceWakeUntil = st.ForceWakeUntil;
+            inp.ForceHearWakeUntil = st.ForceHearWakeUntil;
 
             _frameSlotOrder[evalCount] = st.StableSlot;
             evalCount++;
@@ -279,6 +325,8 @@ internal static class BodyLodController
             T2AnimStride = Math.Max(1, ModConfig.M1bT2AnimatorStrideFrames.Value),
             T3AnimStride = Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value),
             T3VisualPassStride = Math.Max(2, ModConfig.M1cT3VisualPassStrideFrames.Value),
+            M2SimStride = Math.Max(2, ModConfig.M2SimStrideFrames.Value),
+            M2MinThrottleDist = ModConfig.M2MinThrottleDistance.Value,
             MainSphereRadius = 2.6f,
             OpticSphereRadius = 3.8f
         };
@@ -303,6 +351,7 @@ internal static class BodyLodController
 
         int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         int animThrottled = 0;
+        int simThrottled = 0;
         int forcedHidden = 0;
         bool needPhysicsSyncForOpticWake = false;
 
@@ -310,6 +359,7 @@ internal static class BodyLodController
         bool disableFarTrigger = ModConfig.M1bDisableFarTriggerSearcher.Value;
         T3AnimatorThrottleMode animMode = ModConfig.M1bT3AnimatorMode.Value;
         bool syncCulling = ModConfig.M1bSyncOfflineCulling.Value;
+        bool m2aActive = ModConfig.IsM2aBrainActive;
 
         for (int i = 0; i < count; i++)
         {
@@ -327,10 +377,14 @@ internal static class BodyLodController
             st.IsOffscreenBoth = outp.IsOffscreenBothFrustums != 0;
             st.RunAnimTickThisFrame = outp.RunAnimTick != 0;
             st.RunVisualPassThisFrame = outp.RunVisualPass != 0;
+            st.EligibleForM2Sim = m2aActive && outp.EligibleForM2SimThrottle != 0;
+            st.RunSimTickThisFrame = !st.EligibleForM2Sim || outp.RunSimTick != 0;
+            if (st.EligibleForM2Sim) simThrottled++;
 
             if (outp.PromotedThisFrame != 0)
             {
                 st.LastPromoteTime = now;
+                st.RunSimTickThisFrame = true;
                 if (st.InOpticFrustum && prevTier == BodyLodTier.T3_OffscreenOrOccluded)
                 {
                     CountOpticWakes++;
@@ -360,6 +414,7 @@ internal static class BodyLodController
         CountT2 = c2;
         CountT3 = c3;
         CountAnimThrottled = animThrottled;
+        CountM2SimThrottled = simThrottled;
         CountCullingForcedHidden = forcedHidden;
 
         // Periodically evict stale slots (dead / despawned AI)
@@ -493,6 +548,44 @@ internal static class BodyLodController
                 st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
             }
         }
+
+        // 5. M2b SimpleCharacterController substep alignment (prevents 3-4x SingleMove explosion on accumulated dt!)
+        bool wantCcScale =
+            ModConfig.IsM2bSimBodyActive &&
+            st.EligibleForM2Sim &&
+            (ModConfig.M2bScaleT3CharControllerStep.Value || ModConfig.M2bDisableT3DepenetrationWorkaround.Value);
+
+        if (wantCcScale)
+        {
+            EnsureSimpleCc(st);
+            int curStride = Math.Max(2, ModConfig.M2SimStrideFrames.Value);
+            if (st.SimpleCC != null && st.HasCapturedCcOriginals && (!st.CcStepScaledByUs || st.LastAppliedCcStride != curStride))
+            {
+                try
+                {
+                    if (ModConfig.M2bScaleT3CharControllerStep.Value && st.OrigFixedDeltaDistance > 0.001f)
+                    {
+                        float scaled = Math.Min(st.OrigFixedDeltaDistance * curStride, 0.28f);
+                        st.SimpleCC._fixedDeltaDistance = Math.Max(scaled, st.OrigFixedDeltaDistance);
+                    }
+                    else
+                    {
+                        st.SimpleCC._fixedDeltaDistance = st.OrigFixedDeltaDistance;
+                    }
+
+                    st.SimpleCC._resolveHuunityDepenetrationBug =
+                        ModConfig.M2bDisableT3DepenetrationWorkaround.Value ? false : st.OrigResolveDepenetrationBug;
+
+                    st.CcStepScaledByUs = true;
+                    st.LastAppliedCcStride = curStride;
+                }
+                catch { }
+            }
+        }
+        else if (st.CcStepScaledByUs)
+        {
+            RestoreSimpleCc(st);
+        }
     }
 
     // ==================== M1c HOOK QUERIES & WAKEUP GUARDS (ZERO-NATIVE FAST PATH) ====================
@@ -507,7 +600,10 @@ internal static class BodyLodController
             return false;
 
         var st = _slots[slotIdx];
-        if (!st.Occupied || st.Tier != BodyLodTier.T3_OffscreenOrOccluded || st.RunVisualPassThisFrame)
+        if (!st.Occupied || st.RunVisualPassThisFrame)
+            return false;
+
+        if (st.Tier != BodyLodTier.T3_OffscreenOrOccluded && st.Tier != BodyLodTier.T2_FarVisible)
             return false;
 
         CountVisualPassSkippedThisFrame++;
@@ -562,15 +658,178 @@ internal static class BodyLodController
         st.ForceWakeUntil = now + ModConfig.M1cHitWakeDurationSec.Value;
         st.LastPromoteTime = now;
 
-        bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs;
+        bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs || st.EligibleForM2Sim;
         st.Tier = BodyLodTier.T0_Full;
         st.RunAnimTickThisFrame = true;
         st.RunVisualPassThisFrame = true;
+        st.EligibleForM2Sim = false;
+        st.RunSimTickThisFrame = true;
 
         if (wasThrottled)
         {
             CountHitWakes++;
             RestorePlayerToVanilla(st, flushAnimator: true);
+        }
+    }
+
+    // ==================== M2a / M2b SIMULATION THROTTLE & GUARD 5 (HEARING WAKEUP) ====================
+
+    internal static bool ShouldSkipBotUpdateManual(BotOwner bot)
+    {
+        if (!ModConfig.IsM2aBrainActive || bot == null)
+            return false;
+
+        long botKey = bot.Pointer.ToInt64();
+        if (!_botPtrToSlot.TryGetValue(botKey, out int slotIdx))
+            return false;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied || !st.EligibleForM2Sim || st.RunSimTickThisFrame)
+            return false;
+
+        // Zero-frame mid-frame combat guard (e.g. LookSensor spotted an enemy earlier in this same frame!)
+        var mem = bot.Memory;
+        if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
+        {
+            st.EligibleForM2Sim = false;
+            st.RunSimTickThisFrame = true;
+            return false;
+        }
+
+        CountBotManualSkippedThisFrame++;
+        return true;
+    }
+
+    internal static bool ShouldSkipCoreAgent(AICoreAgentBase agent)
+    {
+        if (!ModConfig.IsM2aBrainActive || agent == null)
+            return false;
+
+        long agentKey = agent.Pointer.ToInt64();
+        if (!_agentPtrToSlot.TryGetValue(agentKey, out int slotIdx))
+            return false;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied || !st.EligibleForM2Sim || st.RunSimTickThisFrame)
+            return false;
+
+        // Mid-frame combat guard
+        var mem = st.BotOwner?.Memory;
+        if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
+        {
+            st.EligibleForM2Sim = false;
+            st.RunSimTickThisFrame = true;
+            return false;
+        }
+
+        CountAgentSkippedThisFrame++;
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronized deltaTime-accumulated M2b throttle for LocalPlayer.ManualUpdate.
+    /// Returns false to skip original (accumulating deltaTime); returns true to execute original with folded deltaTime.
+    /// </summary>
+    internal static bool PrepareManualUpdate(LocalPlayer lp, ref float deltaTime)
+    {
+        if (lp == null)
+            return true;
+
+        long key = lp.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx))
+            return true;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied)
+            return true;
+
+        bool canSkip = ModConfig.IsM2bSimBodyActive && st.EligibleForM2Sim && !st.RunSimTickThisFrame;
+        if (canSkip)
+        {
+            // Mid-frame combat guard
+            var mem = st.BotOwner?.Memory;
+            if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
+            {
+                st.EligibleForM2Sim = false;
+                st.RunSimTickThisFrame = true;
+                canSkip = false;
+            }
+        }
+
+        if (canSkip)
+        {
+            st.PendingMoveDt += deltaTime;
+            CountManualUpdateSkippedThisFrame++;
+            return false;
+        }
+
+        if (st.PendingMoveDt > 0.0001f)
+        {
+            float maxDt = ModConfig.M2MaxAccumulatedDtSec.Value;
+            deltaTime = Math.Min(deltaTime + st.PendingMoveDt, maxDt);
+            st.PendingMoveDt = 0f;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronized deltaTime-accumulated M2b throttle for Player.ArmsUpdate.
+    /// Returns false to skip original (accumulating deltaTime); returns true to execute original with folded deltaTime.
+    /// </summary>
+    internal static bool PrepareArmsUpdate(Player player, ref float deltaTime)
+    {
+        if (player == null)
+            return true;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx))
+            return true;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied)
+            return true;
+
+        bool canSkip = ModConfig.IsM2bSimBodyActive && ModConfig.M2bThrottleArmsUpdate.Value &&
+                       st.EligibleForM2Sim && !st.RunSimTickThisFrame;
+        if (canSkip)
+        {
+            st.PendingArmsDt += deltaTime;
+            return false;
+        }
+
+        if (st.PendingArmsDt > 0.0001f)
+        {
+            float maxDt = ModConfig.M2MaxAccumulatedDtSec.Value;
+            deltaTime = Math.Min(deltaTime + st.PendingArmsDt, maxDt);
+            st.PendingArmsDt = 0f;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Guard 5: Called from BotHearingSensor.SoundHeared Prefix ONLY when wasHeard == true.
+    /// Wakes the bot's brain & body simulation with zero-frame latency so it reacts to footsteps/gunshots immediately.
+    /// </summary>
+    internal static void OnHearingWakeup(BotOwner bot)
+    {
+        if (bot == null || !RaidContext.IsInRaid) return;
+
+        long botKey = bot.Pointer.ToInt64();
+        if (!_botPtrToSlot.TryGetValue(botKey, out int slotIdx)) return;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied) return;
+
+        float now = Time.realtimeSinceStartup;
+        st.ForceHearWakeUntil = now + ModConfig.M2HearWakeDurationSec.Value;
+        if (st.EligibleForM2Sim)
+        {
+            st.EligibleForM2Sim = false;
+            st.RunSimTickThisFrame = true;
+            if (st.CcStepScaledByUs) RestoreSimpleCc(st);
+            CountHearWakes++;
         }
     }
 
@@ -596,13 +855,7 @@ internal static class BodyLodController
             // ignore during teardown
         }
 
-        st.Occupied = false;
-        st.PtrKey = 0;
-        st.Player = null;
-        st.LocalPlayer = null;
-        st.BodyAnimator = null;
-        st.ArmsAnimator = null;
-        _ptrToSlot.Remove(key);
+        UnregisterSlot(st);
     }
 
     // ==================== LOW-LEVEL STATE HELPERS ====================
@@ -623,29 +876,99 @@ internal static class BodyLodController
                 var st = _slots[i];
                 st.Occupied = true;
                 st.PtrKey = ptrKey;
+                st.BotPtrKey = 0;
+                st.AgentPtrKey = 0;
                 st.Player = player;
                 st.LocalPlayer = player.TryCast<LocalPlayer>();
+                st.BotOwner = null;
+                st.SimpleCC = null;
                 st.BodyAnimator = null;
                 st.ArmsAnimator = null;
                 st.BodyIsUnityWrapper = false;
                 st.ArmsIsUnityWrapper = false;
                 st.HasCapturedOriginals = false;
+                st.HasCapturedCcOriginals = false;
                 st.Tier = BodyLodTier.T0_Full;
                 st.LastPromoteTime = Time.realtimeSinceStartup;
                 st.ForceWakeUntil = 0f;
+                st.ForceHearWakeUntil = 0f;
                 st.RunAnimTickThisFrame = true;
                 st.RunVisualPassThisFrame = true;
+                st.EligibleForM2Sim = false;
+                st.RunSimTickThisFrame = true;
                 st.TriggerDisabledByUs = false;
                 st.AnimatorsDisabledByUs = false;
                 st.CullingForcedByUs = false;
+                st.CcStepScaledByUs = false;
                 st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
                 st.PendingAnimDt = 0f;
+                st.PendingMoveDt = 0f;
+                st.PendingArmsDt = 0f;
                 _ptrToSlot[ptrKey] = i;
                 return st;
             }
         }
 
         return null;
+    }
+
+    private static void EnsureBotAndAgentRegistration(AiBodyState st, BotOwner bot)
+    {
+        long botPtr = bot.Pointer.ToInt64();
+        if (botPtr != 0 && st.BotPtrKey != botPtr)
+        {
+            if (st.BotPtrKey != 0) _botPtrToSlot.Remove(st.BotPtrKey);
+            st.BotOwner = bot;
+            st.BotPtrKey = botPtr;
+            _botPtrToSlot[botPtr] = st.StableSlot;
+        }
+
+        if (st.AgentPtrKey == 0)
+        {
+            try
+            {
+                var agent = bot.Brain?.Agent;
+                if (agent != null)
+                {
+                    long agentPtr = agent.Pointer.ToInt64();
+                    if (agentPtr != 0)
+                    {
+                        st.AgentPtrKey = agentPtr;
+                        _agentPtrToSlot[agentPtr] = st.StableSlot;
+                    }
+                }
+            }
+            catch
+            {
+                // Brain.Agent may not be initialized on the very first spawn frame
+            }
+        }
+    }
+
+    private static void UnregisterSlot(AiBodyState st)
+    {
+        if (st.PtrKey != 0) _ptrToSlot.Remove(st.PtrKey);
+        if (st.BotPtrKey != 0) _botPtrToSlot.Remove(st.BotPtrKey);
+        if (st.AgentPtrKey != 0) _agentPtrToSlot.Remove(st.AgentPtrKey);
+
+        st.Occupied = false;
+        st.PtrKey = 0;
+        st.BotPtrKey = 0;
+        st.AgentPtrKey = 0;
+        st.Player = null;
+        st.LocalPlayer = null;
+        st.BotOwner = null;
+        st.SimpleCC = null;
+        st.BodyAnimator = null;
+        st.ArmsAnimator = null;
+        st.HasCapturedOriginals = false;
+        st.HasCapturedCcOriginals = false;
+        st.CcStepScaledByUs = false;
+        st.EligibleForM2Sim = false;
+        st.RunSimTickThisFrame = true;
+        st.PendingAnimDt = 0f;
+        st.PendingMoveDt = 0f;
+        st.PendingArmsDt = 0f;
     }
 
     private static void CaptureOriginals(AiBodyState st)
@@ -858,6 +1181,54 @@ internal static class BodyLodController
             st.CullingForcedByUs = false;
             st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
         }
+
+        if (st.CcStepScaledByUs)
+        {
+            RestoreSimpleCc(st);
+        }
+
+        st.EligibleForM2Sim = false;
+        st.RunSimTickThisFrame = true;
+        st.PendingMoveDt = 0f;
+        st.PendingArmsDt = 0f;
+    }
+
+    private static void EnsureSimpleCc(AiBodyState st)
+    {
+        if (st.HasCapturedCcOriginals || st.Player == null) return;
+        try
+        {
+            var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>();
+            if (cc != null)
+            {
+                st.SimpleCC = cc;
+                st.OrigFixedDeltaDistance = cc._fixedDeltaDistance;
+                st.OrigResolveDepenetrationBug = cc._resolveHuunityDepenetrationBug;
+                st.HasCapturedCcOriginals = true;
+                if (!_loggedSampleCcDefaults)
+                {
+                    _loggedSampleCcDefaults = true;
+                    Plugin.LogSource.LogInfo(
+                        $"[M2b SimpleCC] Captured vanilla AI SimpleCharacterController defaults: _fixedDeltaDistance={st.OrigFixedDeltaDistance:F4}m, _resolveHuunityDepenetrationBug={st.OrigResolveDepenetrationBug}");
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void RestoreSimpleCc(AiBodyState st)
+    {
+        if (!st.CcStepScaledByUs) return;
+        try
+        {
+            if (st.SimpleCC != null && st.HasCapturedCcOriginals)
+            {
+                st.SimpleCC._fixedDeltaDistance = st.OrigFixedDeltaDistance;
+                st.SimpleCC._resolveHuunityDepenetrationBug = st.OrigResolveDepenetrationBug;
+            }
+        }
+        catch { }
+        st.CcStepScaledByUs = false;
     }
 
     private static void PruneStaleSlots()
@@ -868,14 +1239,7 @@ internal static class BodyLodController
             var st = _slots[i];
             if (st.Occupied && st.LastSeenFrame < cutoff)
             {
-                _ptrToSlot.Remove(st.PtrKey);
-                st.Occupied = false;
-                st.PtrKey = 0;
-                st.Player = null;
-                st.LocalPlayer = null;
-                st.BodyAnimator = null;
-                st.ArmsAnimator = null;
-                st.HasCapturedOriginals = false;
+                UnregisterSlot(st);
             }
         }
     }

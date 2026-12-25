@@ -24,7 +24,10 @@ public enum M1StagePreset
     Off = 0,
     M1a_Affinity = 1,
     M1b_BodyLod = 2,
-    M1c_FullM1 = 3
+    M1c_FullM1 = 3,
+    M2a_BrainThrottle = 4,
+    M2b_SimBodyThrottle = 5,
+    M2c_FullM2 = 6
 }
 
 public enum T3AnimatorThrottleMode
@@ -100,6 +103,26 @@ internal static class ModConfig
     internal static ConfigEntry<int> M1cT3VisualPassStrideFrames;
     internal static ConfigEntry<float> M1cHitWakeDurationSec;
 
+    // 9. M2a/M2b: Synchronized T3 Non-Combat Brain & Delta-Accumulated Body Simulation Throttling
+    internal static ConfigEntry<bool> M2aEnable;
+    internal static ConfigEntry<bool> M2aThrottleCoreAgent;
+    internal static ConfigEntry<bool> M2bEnable;
+    internal static ConfigEntry<bool> M2bThrottleArmsUpdate;
+    internal static ConfigEntry<bool> M2bScaleT3CharControllerStep;
+    internal static ConfigEntry<bool> M2bDisableT3DepenetrationWorkaround;
+    internal static ConfigEntry<int> M2SimStrideFrames;
+    internal static ConfigEntry<float> M2MinThrottleDistance;
+    internal static ConfigEntry<float> M2HearWakeDurationSec;
+    internal static ConfigEntry<float> M2MaxAccumulatedDtSec;
+
+    // 10. M2c: Probe-A Async Combat Vision Raycast Batcher (RaycastCommand.ScheduleBatch)
+    internal static ConfigEntry<bool> M2cEnable;
+    internal static ConfigEntry<float> M2cMinAsyncDistance;
+    internal static ConfigEntry<float> M2cMaxCacheAgeSec;
+    internal static ConfigEntry<float> M2cMaxEndpointDriftMeters;
+    internal static ConfigEntry<int> M2cMinRaysToSchedule;
+    internal static ConfigEntry<int> M2cMinCommandsPerJob;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1a_Affinity && M1aEnable.Value;
@@ -110,6 +133,15 @@ internal static class ModConfig
     internal static bool IsM1cActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1cEnable.Value;
 
+    internal static bool IsM2aBrainActive =>
+        IsM1cActive && M1Stage.Value >= M1StagePreset.M2a_BrainThrottle && M2aEnable.Value;
+
+    internal static bool IsM2bSimBodyActive =>
+        IsM2aBrainActive && M1Stage.Value >= M1StagePreset.M2b_SimBodyThrottle && M2bEnable.Value;
+
+    internal static bool IsM2cAsyncVisionActive =>
+        IsM1cActive && M1Stage.Value >= M1StagePreset.M2c_FullM2 && M2cEnable.Value;
+
     internal static string ActiveM1SummaryTag()
     {
         if (!RuntimeActive.Value || M1Stage.Value == M1StagePreset.Off)
@@ -118,7 +150,13 @@ internal static class ModConfig
         }
 
         string tag = M1Stage.Value.ToString();
-        if (IsM1bActive)
+        if (IsM2aBrainActive)
+        {
+            tag += $"_S{M2SimStrideFrames.Value}";
+            if (IsM2bSimBodyActive) tag += "_BodyDt";
+            if (IsM2cAsyncVisionActive) tag += "_AsyncVis";
+        }
+        else if (IsM1bActive)
         {
             tag += $"_Anim{M1bT3AnimatorMode.Value}_Cull{(M1bSyncOfflineCulling.Value ? 1 : 0)}";
         }
@@ -144,8 +182,8 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.M1c_FullM1,
-            "M1 优化阶段档位（局内按 Insert 实时步进单变量 A/B：Off -> M1a_Affinity -> M1b_BodyLod -> M1c_FullM1；切回 Off 即时还原原版状态）");
+            M1StagePreset.M2c_FullM2,
+            "优化阶段档位（局内按 Insert 步进单变量 A/B：Off -> M1c_FullM1 -> M2a_BrainThrottle -> M2b_SimBodyThrottle -> M2c_FullM2；切回 Off 即时无损还原）");
 
         ReportOutputDir = config.Bind(
             "1. General",
@@ -439,5 +477,103 @@ internal static class ModConfig
             "HitWakeDurationSec",
             3.5f,
             new ConfigDescription("受击（ApplyShot）后强制保持 T0 全保真的时间 (s)", new AcceptableValueRange<float>(1.0f, 15.0f)));
+
+        // === 9. M2a/M2b: Synchronized T3 Brain & Delta-Accumulated Body Throttling ===
+        M2aEnable = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2aEnable",
+            true,
+            "启用 M2a 模块（当 M1Stage >= M2a_BrainThrottle 时生效：T3 远距非交战 AI 错峰执行 BotOwner.UpdateManual 与 AICoreAgent 决策树，遇敌/受击/听觉 0 帧唤醒）");
+
+        M2aThrottleCoreAgent = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2aThrottleCoreAgent",
+            true,
+            "在 AICoreController.Update 中对处于跳过帧的 T3 远距非交战 AI 同步跳过决策树（直切 0.43ms Brain.Unattributed）");
+
+        M2bEnable = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2bEnable",
+            true,
+            "启用 M2b 模块（当 M1Stage >= M2b_SimBodyThrottle 时生效：同相跳过 T3 非交战 AI 的 LocalPlayer.ManualUpdate 并累时传回 deltaTime，同时切断 LateUpdate 延迟位移与千余碰撞体 PhysX 标脏）");
+
+        M2bThrottleArmsUpdate = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2bThrottleArmsUpdate",
+            true,
+            "与 LocalPlayer.ManualUpdate 同相累时步进 T3 非交战 AI 的 Player.ArmsUpdate(deltaTime)");
+
+        M2bScaleT3CharControllerStep = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2bScaleT3CharControllerStep",
+            true,
+            "在 M2b 累时步进期间，按步长同比放大 T3 远距 AI 的 SimpleCharacterController._fixedDeltaDistance（钳制 <= 0.28m，小于胶囊半径），防止单步越线触发 3~4 次 SingleMove 子步回退；唤醒/关停即时还原原值");
+
+        M2bDisableT3DepenetrationWorkaround = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "M2bDisableT3DepenetrationWorkaround",
+            true,
+            "对 M2b 降频中的 T3 远距非交战 AI 暂闭 SimpleCharacterController._resolveHuunityDepenetrationBug 额外射线回退，唤醒/关停即时还原原值");
+
+        M2SimStrideFrames = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "SimStrideFrames",
+            4,
+            new ConfigDescription("T3 远距非交战 AI 大脑与位移同相错峰步长（4=整除 T3AnimStride=8，在 80-90 FPS 下保持 ~20-23Hz 流畅巡逻且零互质冗余帧）", new AcceptableValueRange<int>(2, 8)));
+
+        M2MinThrottleDistance = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "MinThrottleDistance",
+            45f,
+            new ConfigDescription("允许进入 M2 模拟降频的最小距离 (m)；小于此距离即使在墙后也保持 100% 满帧模拟", new AcceptableValueRange<float>(20f, 150f)));
+
+        M2HearWakeDurationSec = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "HearWakeDurationSec",
+            3.0f,
+            new ConfigDescription("听觉唤醒（BotHearingSensor.SoundHeared wasHeard=true）后强制满帧响应的时间 (s)", new AcceptableValueRange<float>(0.5f, 10.0f)));
+
+        M2MaxAccumulatedDtSec = config.Bind(
+            "9. M2a/b (Sim & Brain Throttle)",
+            "MaxAccumulatedDtSec",
+            0.12f,
+            new ConfigDescription("累时步进传入 ManualUpdate/ArmsUpdate 的最大单步 deltaTime 安全上限 (s)，防止大步穿模", new AcceptableValueRange<float>(0.05f, 0.25f)));
+
+        // === 10. M2c: Probe-A Async Vision Raycast Batcher ===
+        M2cEnable = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "M2cEnable",
+            true,
+            "启用 M2c 模块（当 M1Stage >= M2c_FullM2 时生效：基于 Probe-A RaycastCommand.ScheduleBatch 异步批处理 >=15m 视觉射线，削平多人混战 P99/1% Low 尖刺）");
+
+        M2cMinAsyncDistance = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MinAsyncDistance",
+            15f,
+            new ConfigDescription("低于此距离 (m) 的近战视觉射线无条件走原版瞬时同步 Linecast", new AcceptableValueRange<float>(5f, 80f)));
+
+        M2cMaxCacheAgeSec = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MaxCacheAgeSec",
+            0.45f,
+            new ConfigDescription("异步视觉射线结果最大有效年龄 (s)（匹配 LookSensor ~0.30-0.45s 复查周期，配合严格位移漂移阈值保护移动目标）", new AcceptableValueRange<float>(0.05f, 0.80f)));
+
+        M2cMaxEndpointDriftMeters = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MaxEndpointDriftMeters",
+            0.85f,
+            new ConfigDescription("射线起点或目标点相对异步结果位移超过此阈值 (m) 时立刻回退原版同步检测", new AcceptableValueRange<float>(0.25f, 3.0f)));
+
+        M2cMinRaysToSchedule = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MinRaysToSchedule",
+            2,
+            new ConfigDescription("单帧至少积攒多少条 >=15m 视觉射线才提交 RaycastCommand.ScheduleBatch（避免 0~1 条射线低负载帧的额外调度开销）", new AcceptableValueRange<int>(1, 16)));
+
+        M2cMinCommandsPerJob = config.Bind(
+            "10. M2c (Async Vision Raycasts)",
+            "MinCommandsPerJob",
+            4,
+            new ConfigDescription("RaycastCommand.ScheduleBatch minCommandsPerJob 粒度", new AcceptableValueRange<int>(1, 32)));
     }
 }

@@ -13,6 +13,7 @@ internal enum ProfileSlot
     Brain_VisionCast,
     Brain_ShootCast,
     Brain_UpdateManual,
+    Brain_AICoreController,
     Brain_CoverSearch,
     Brain_PathFindFull,
     Brain_PathFindNav,
@@ -28,6 +29,7 @@ internal enum ProfileSlot
 
     // Body Children (AI-only + static LateUpdate batch stages)
     Body_ManualUpdate,
+    Body_DelayedMove,
     Body_ComplexUpdate,
     Body_VisualPass,
     Body_PropUpdate,
@@ -40,6 +42,12 @@ internal enum ProfileSlot
     Body_TriggerSearcher,
     Body_Audio,
 
+    // World / Black-Box Unmasking Subsystems (Diagnostic Detailed only; NOT added to ManagedAiTotal)
+    World_SpatialAudio,
+    World_BetterAudio,
+    World_ObservedCulling,
+    World_PlayerSpirit,
+
     Count
 }
 
@@ -48,7 +56,8 @@ internal enum SlotCategory
     BrainRoot,
     BrainChild,
     BodyRoot,
-    BodyChild
+    BodyChild,
+    WorldSubsystem
 }
 
 internal readonly struct ProfileSlotInfo
@@ -83,6 +92,7 @@ internal static class ProfileSlotRegistry
         new(ProfileSlot.Brain_VisionCast, "EnemyPartVision.DoCastAndCacheObstacles", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 3),
         new(ProfileSlot.Brain_ShootCast, "EnemyPartVision.CheckCanShoot", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 3),
         new(ProfileSlot.Brain_UpdateManual, "BotOwner.UpdateManual", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Brain_AICoreController, "AICoreController.Update", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 1),
         new(ProfileSlot.Brain_CoverSearch, "CoverPointMaster.GetCoverPointMain", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Brain_PathFindFull, "BotPathFinderCorePoints.CalculatePathFull", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Brain_PathFindNav, "BotPathFinderCorePoints.FindPath", SlotCategory.BrainChild, ProfilerHookTier.Detailed, 3),
@@ -98,6 +108,7 @@ internal static class ProfileSlotRegistry
 
         // Body Children
         new(ProfileSlot.Body_ManualUpdate, "LocalPlayer(AI).ManualUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_DelayedMove, "MovementContext(AI).DirectApplyMotion", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
         new(ProfileSlot.Body_ComplexUpdate, "Player(AI).ComplexUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
         new(ProfileSlot.Body_VisualPass, "Player(AI).VisualPass", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
         new(ProfileSlot.Body_PropUpdate, "Player(AI).PropUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
@@ -109,5 +120,11 @@ internal static class ProfileSlotRegistry
         new(ProfileSlot.Body_HealthUpdate, "Player(AI).HealthControllerUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Body_TriggerSearcher, "Player(AI).UpdateTriggerColliderSearcher", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Body_Audio, "Player(AI).AudioUpdates", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+
+        // World / Black-Box Unmasking Subsystems
+        new(ProfileSlot.World_SpatialAudio, "SpatialAudioSystem.Update+Late", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_BetterAudio, "BetterAudio.Update+Late", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_ObservedCulling, "ObservedCullingManager.Update", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
+        new(ProfileSlot.World_PlayerSpirit, "PlayerSpiritBase.Update", SlotCategory.WorldSubsystem, ProfilerHookTier.Detailed, 0),
     };
 }

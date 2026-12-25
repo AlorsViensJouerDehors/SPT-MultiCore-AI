@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using UnityEngine;
@@ -22,6 +23,7 @@ public class RuntimeBehaviour : MonoBehaviour
     {
         RaidContext.OnRaidEnter -= HandleRaidEnter;
         RaidContext.OnRaidExit -= HandleRaidExit;
+        AsyncVisionBatcher.AbortAndDispose("RuntimeBehaviour.OnDestroy");
         BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
         AffinityTuner.ShutdownAndRestore();
         ProbeARaycastBatch.AbortAndDispose("RuntimeBehaviour.OnDestroy");
@@ -32,15 +34,18 @@ public class RuntimeBehaviour : MonoBehaviour
     private void HandleRaidEnter()
     {
         _auditCompletedThisRaid = false;
+        AsyncVisionBatcher.AbortAndDispose("OnRaidEnter");
+        AsyncVisionBatcher.ResetStats();
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
         AffinityTuner.ApplyCurrentPolicy("OnRaidEnter");
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
-        ProfilerHud.NotifyToast($"Raid started | M1Stage={ModConfig.M1Stage.Value} (Press {ModConfig.CycleM1StageKey.Value} to step M1a->M1b->M1c)", 8.0f);
+        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} (Press {ModConfig.CycleM1StageKey.Value} to step Off->M1c->M2a->M2b->M2c)", 8.0f);
     }
 
     private void HandleRaidExit()
     {
         _auditCompletedThisRaid = false;
+        AsyncVisionBatcher.AbortAndDispose("OnRaidExit");
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
         ProbeARaycastBatch.AbortAndDispose("OnRaidExit");
         ProbeBNavWorld.AbortAndDispose("OnRaidExit");
@@ -71,6 +76,9 @@ public class RuntimeBehaviour : MonoBehaviour
             return;
         }
 
+        // Complete M2c async vision raycasts dispatched during previous LateUpdate (overlapped with GPU/render)
+        AsyncVisionBatcher.CompletePendingBatch();
+
         // Phase 1: Snapshot AI & Dual-Frustum and dispatch .NET 10 background LOD worker early
         BodyLodController.BeginFrameUpdate();
 
@@ -89,6 +97,17 @@ public class RuntimeBehaviour : MonoBehaviour
 
         // Phase 2: Join .NET 10 worker and apply lightweight main-thread Body LOD state transitions
         BodyLodController.EndFrameApply();
+    }
+
+    private void LateUpdate()
+    {
+        if (!RaidContext.IsInRaid)
+        {
+            return;
+        }
+
+        // Dispatch M2c vision raycasts enqueued during this frame's BotsController/LookSensor onto Unity C++ Worker threads
+        AsyncVisionBatcher.SchedulePendingBatch();
     }
 
     private void HandleHotkeys()
@@ -128,17 +147,21 @@ public class RuntimeBehaviour : MonoBehaviour
 
             if (Input.GetKeyDown(ModConfig.CycleM1StageKey.Value))
             {
+                // M2 A/B test ring: Off -> M1c_FullM1 -> M2a_BrainThrottle -> M2b_SimBodyThrottle -> M2c_FullM2 -> Off
                 M1StagePreset next = ModConfig.M1Stage.Value switch
                 {
-                    M1StagePreset.Off => M1StagePreset.M1a_Affinity,
-                    M1StagePreset.M1a_Affinity => M1StagePreset.M1b_BodyLod,
+                    M1StagePreset.Off => M1StagePreset.M1c_FullM1,
+                    M1StagePreset.M1a_Affinity => M1StagePreset.M1c_FullM1,
                     M1StagePreset.M1b_BodyLod => M1StagePreset.M1c_FullM1,
+                    M1StagePreset.M1c_FullM1 => M1StagePreset.M2a_BrainThrottle,
+                    M1StagePreset.M2a_BrainThrottle => M1StagePreset.M2b_SimBodyThrottle,
+                    M1StagePreset.M2b_SimBodyThrottle => M1StagePreset.M2c_FullM2,
                     _ => M1StagePreset.Off
                 };
                 ModConfig.M1Stage.Value = next;
-                // SettingChanged handler triggers AffinityTuner, restores vanilla if Off/M1a, and resets Profiler window
-                ProfilerHud.NotifyToast($"M1 Stage -> {next} ({AffinityTuner.StatusShort}) | Window reset");
-                Plugin.LogSource.LogInfo($"[M1 Stage] Switched -> {next} ({ModConfig.ActiveM1SummaryTag()})");
+                // SettingChanged handler triggers AffinityTuner, restores vanilla if Off, disposes AsyncVision if needed, and resets Profiler window
+                ProfilerHud.NotifyToast($"Stage -> {next} ({AffinityTuner.StatusShort}) | Window reset");
+                Plugin.LogSource.LogInfo($"[Stage] Switched -> {next} ({ModConfig.ActiveM1SummaryTag()})");
             }
 
             if (Input.GetKeyDown(ModConfig.CycleHudKey.Value))

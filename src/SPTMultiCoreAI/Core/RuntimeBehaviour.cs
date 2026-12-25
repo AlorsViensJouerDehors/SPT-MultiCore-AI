@@ -43,7 +43,7 @@ public class RuntimeBehaviour : MonoBehaviour
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
         AffinityTuner.ApplyCurrentPolicy("OnRaidEnter");
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
-        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} (Press {ModConfig.CycleM1StageKey.Value} to step Off->M1c->M2a->M2b->M2c)", 8.0f);
+        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} (Press {ModConfig.CycleM1StageKey.Value} to toggle Off <-> M1c_FullM1)", 8.0f);
     }
 
     private void HandleRaidExit()
@@ -162,17 +162,28 @@ public class RuntimeBehaviour : MonoBehaviour
 
             if (Input.GetKeyDown(ModConfig.CycleM1StageKey.Value))
             {
-                // M2 A/B test ring: Off -> M1c_FullM1 -> M2a_BrainThrottle -> M2b_SimBodyThrottle -> M2c_FullM2 -> Off
-                M1StagePreset next = ModConfig.M1Stage.Value switch
+                bool anyM2Enabled = ModConfig.M2aEnable.Value || ModConfig.M2bEnable.Value || ModConfig.M2cEnable.Value;
+                M1StagePreset next;
+                if (!anyM2Enabled)
                 {
-                    M1StagePreset.Off => M1StagePreset.M1c_FullM1,
-                    M1StagePreset.M1a_Affinity => M1StagePreset.M1c_FullM1,
-                    M1StagePreset.M1b_BodyLod => M1StagePreset.M1c_FullM1,
-                    M1StagePreset.M1c_FullM1 => M1StagePreset.M2a_BrainThrottle,
-                    M1StagePreset.M2a_BrainThrottle => M1StagePreset.M2b_SimBodyThrottle,
-                    M1StagePreset.M2b_SimBodyThrottle => M1StagePreset.M2c_FullM2,
-                    _ => M1StagePreset.Off
-                };
+                    // Clean production A/B toggle: Off <-> M1c_FullM1 (full-rate AI brain + lossless 16-core & body/animator LOD)
+                    next = ModConfig.M1Stage.Value == M1StagePreset.Off
+                        ? M1StagePreset.M1c_FullM1
+                        : M1StagePreset.Off;
+                }
+                else
+                {
+                    next = ModConfig.M1Stage.Value switch
+                    {
+                        M1StagePreset.Off => M1StagePreset.M1c_FullM1,
+                        M1StagePreset.M1a_Affinity => M1StagePreset.M1c_FullM1,
+                        M1StagePreset.M1b_BodyLod => M1StagePreset.M1c_FullM1,
+                        M1StagePreset.M1c_FullM1 => M1StagePreset.M2a_BrainThrottle,
+                        M1StagePreset.M2a_BrainThrottle => M1StagePreset.M2b_SimBodyThrottle,
+                        M1StagePreset.M2b_SimBodyThrottle => M1StagePreset.M2c_FullM2,
+                        _ => M1StagePreset.Off
+                    };
+                }
                 ModConfig.M1Stage.Value = next;
                 // SettingChanged handler triggers AffinityTuner, restores vanilla if Off, disposes AsyncVision if needed, and resets Profiler window
                 ProfilerHud.NotifyToast($"Stage -> {next} ({AffinityTuner.StatusShort}) | Window reset");

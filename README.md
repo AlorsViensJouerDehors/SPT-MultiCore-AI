@@ -4,15 +4,15 @@
 
 ---
 
-## 核心实测成果（Interchange 29–30 全活跃 AI，`MyAILimit = OFF`）
+## 核心实测成果与里程碑状态（Interchange 27–30 全活跃 AI）
 
-| 里程碑 | 状态 | 立交桥 30 AI 实测表现（`Detailed` Profiler 钩子全开） | 核心收益 |
+| 里程碑 | 状态 | 立交桥 27–30 AI 实测表现（`Detailed` 剖析模式） | 核心结论与工程决策 |
 | :--- | :---: | :--- | :--- |
-| **M0 基线与双探针** | ✅ `v0.1.0-m0` | `40.7 ~ 41.4 FPS`（`24.13 ~ 24.60 ms`, 1% Low `28.3~34.3`） | 建立闭环分层 Profiler 账本；证实 90.2% AI 开销位于肉体与原生 C++ 黑盒；`Probe-A` 批处理射线实测 **`9.97x` 加速**（100% 精度） |
-| **M1 双视锥并行 LOD + 动画瘦身** | ✅ `v0.2.0-m1` | **`73.8 FPS`**（稳态 `78.7~83.2 FPS`, 1% Low `53.1~65.3`, `13.56 ms`） | 净回收 `-10.57 ms`（`+78.3%` FPS）；原生黑盒 `9.21 → 2.88 ms`；`Player.LateUpdate` `3.93 → 0.65 ms` |
-| **M2 同相大脑/位移错峰 + 异步视觉射线** | ✅ `v0.3.0-m2`（实验归档） | 峰值 `89.6 FPS`（`11.17 ms`），但 M3-Pre 实战复盘证实 `UpdateManual` 跳帧导致 `45m+` AI 1/4 速慢动作呆滞 | **已完成复盘纠偏**：默认关闭中近距大脑/躯体跳帧与低命中率 M2c，默认回退至零呆滞的 **`M1c_FullM1`**（100% 满帧大脑 + 无损 `-10.6 ms` 骨骼/动画 LOD），并移除 `MyAILimit` |
-| **M3 0-AI 场景基础与散落物资优化** | 🚧 M3-Pre 已归档 | 0-AI 室外 `122~151 FPS`，但商场室内即使 0 活跃 AI 也跌至 `80 FPS (12 ms)`；目标通过 M3a/M3b 回收 `2.0 ~ 4.0 ms` | 已完成立交桥全量体检（`docs/07`），锁死四大场景屎山：相机 `1000m` 全层不剔除、`641/641` 未剔除散落物资、`5.3万~9万` 阴影投射体 + `1,468` 灯光 + `744` 体积光、`364` 未休眠刚体 |
-| **M4 原生 C++/Rust 外科手术层（按需）** | 🗓️ 远期拓展 | 仅在原生 CPU 火焰图捕获每帧数千～上万次调用的超热原生函数时启用 | 通过 WPR/PerfView 或 VTune 动态采样精确定位 `GameAssembly.dll` / 引擎热点，按需挂载轻量级 Rust 原生 DLL（Inline Hook，零托管过桥开销）精准切除超热屎山 |
+| **M0 基线与双探针** | ✅ `v0.1.0-m0` | 原版 `40.7 ~ 41.4 FPS`（`24.13 ~ 24.60 ms`, 1% Low `28.3~34.3`） | 建立闭环分层 Profiler 账本；证实 90.2% AI 开销位于肉体与原生 C++ 黑盒；`Probe-A` 批处理射线实测 **`9.97x` 加速**（100% 精度） |
+| **M1 双视锥并行 LOD + 动画瘦身** | ✅ `v0.2.0-m1` *(当前生产主力)* | **`73.8 ~ 83.4 FPS`**（`11.99 ~ 13.56 ms`, 1% Low **`69.0`**；商场同点位相对原版 `62.7 → 83.4 FPS`） | **核心硬通货**：100% 满血原版 AI 大脑（零呆滞、兼容 SAIN）+ 无损 16 核解锁 + 无损双视锥骨骼/动画/`VisualPass` LOD，稳定回收 **`-4.0 ~ -10.6 ms`** |
+| **M2 大脑错峰 + 异步视觉射线** | 🗄️ `v0.3.0-m2` *(已复盘弃用，默认 OFF)* | 峰值 `89.6 FPS`，但实测 `UpdateManual` 跳帧导致 `45m+` AI 1/4 速慢动作呆滞；严控探头后 M2c 命中率仅 `3.4%` | **证伪归档**：默认永久关闭（`M2a/M2b/M2c = false`），放弃任何损伤 AI 智商的大脑降频；移除半成品 `MyAILimit` |
+| **M3-Scene 散落物/容器/灯光/相机层裁剪** | 🗄️ `docs/08` *(已实测证伪并回退)* | 商场同点位：`M1c = 83.4 FPS (11.99 ms)` vs `M3a = 82.9 FPS (12.06 ms)` vs `M3b = 82.4 FPS (12.14 ms)` | **净收益 `0.00 ms`**：已查明 `RS.RenderStack` 主线程仅 `0.56 ms`，364 醒着刚体实为活体 AI 骨骼 `Kinematic` 刚体；已彻底回退代码至纯净 **`M1c_FullM1`** |
+| **新 M3：WPR 原生 CPU 火焰图 + Rust 外科手术层** | 🚧 下一步启动 | 当前 `M1c` 下已知全部 C# 脚本仅 `3.55 ms`，余下 **`~8.45 ms`** 单核黑盒导致 `CPU 27% / GPU 43%` | 用 Windows **WPR 录制 8–12 秒立交桥原生 CPU 火焰图**，直接照出 `UnityPlayer.dll` / `GameAssembly.dll` 排名前 15 的原生热点；仅对实测高占比高频原生热循环引入 **轻量级 Rust 原生 DLL（Inline Hook）** 精准切除 |
 
 ---
 
@@ -28,12 +28,12 @@ dotnet build d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\SPT-MultiCore-AI.sln -
 
 ## 局内热键与配置（`BepInEx\config\com.spt.multicoreai.cfg`）
 
-- **`Insert`**：局内实时步进单变量阶段（`Off` → `M1c_FullM1` → `M2a_BrainThrottle` → `M2b_SimBodyThrottle` → `M2c_FullM2`），切回 `Off` 即时无损还原原版状态，并自动重置 120 帧采样窗口。
+- **`Insert`**：默认状态下干净切换 **`Off` ↔ `M1c_FullM1`**（切回 `Off` 即时无损还原原版状态并重置 120 帧窗口）。
 - **`F6`**：循环切换 HUD 显示模式（`Hidden` / `Compact` / `Detailed`）。
 - **`F7`**：全局暂停/恢复插件与统计。
 - **`F8`**：立即导出最近一个完整的 **120 帧**闭环 Markdown 报告与 CSV 至 `SPT-MultiCore-AI\logs\`（HUD 显示 `[120f READY]` 即可随时按）。
-- **`RightAlt + F6 / F7 / F8 / F9`**：手动重跑 `EngineAudit` / `Probe-A` / `Probe-B1` / `Probe-B2`。
-- **`HookTier`**（需重启生效）：日常游玩建议保持默认 **`Off`**（零 Profiler Harmony 钩子开销，HUD 仍实时显示精确 FPS 与 1% Low）；做细项拆账时可切回 `Detailed`。
+- **`RightAlt + F6 / F7 / F8 / F9`**：手动重跑 `EngineAudit` + `WorldAudit` / `Probe-A` / `Probe-B1` / `Probe-B2`。
+- **`HookTier`**（需重启生效）：生产与 WPR 火焰图录制一律保持默认 **`Off`**（零 Profiler Harmony 钩子开销，HUD 仍实时显示精确 FPS 与 1% Low）。
 
 ---
 
@@ -43,7 +43,8 @@ dotnet build d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\SPT-MultiCore-AI.sln -
 - [01_MultiCore_Roadmap_M0_to_M3.md](docs/01_MultiCore_Roadmap_M0_to_M3.md) — 原始 M0–M3 多核路线图
 - [02_M0_Empirical_Findings.md](docs/02_M0_Empirical_Findings.md) — M0 实机实证账本与双探针结论
 - [03_M1_Pre_Reverse_Engineering.md](docs/03_M1_Pre_Reverse_Engineering.md) — M1-Pre `GameAssembly.dll` 原生反汇编报告
-- [04_M1_Empirical_Report.md](docs/04_M1_Empirical_Report.md) — M1 实机复盘（`41.4 → 73.8 FPS`）与重校准 M2 / M3 路线图
+- [04_M1_Empirical_Report.md](docs/04_M1_Empirical_Report.md) — M1 实机复盘（`41.4 → 73.8 FPS`）与路线校准
 - [05_M2_Pre_Reverse_Engineering.md](docs/05_M2_Pre_Reverse_Engineering.md) — M2-Pre 原生反汇编与 `ICF = 1` 核验报告
-- [06_M2_Empirical_Report.md](docs/06_M2_Empirical_Report.md) — M2 实机复盘（`41.4 → 89.6 FPS` / 1% Low `76.6 FPS`）与 M2.1 迭代实录
-- [07_M3_Pre_World_And_Loot_Audit.md](docs/07_M3_Pre_World_And_Loot_Audit.md) — M3-Pre 立交桥 0-AI / 散落物资全量体检、AI 呆滞复盘与 M3a/M3b/M4 蓝图
+- [06_M2_Empirical_Report.md](docs/06_M2_Empirical_Report.md) — M2 实机复盘（`41.4 → 89.6 FPS`）
+- [07_M3_Pre_World_And_Loot_Audit.md](docs/07_M3_Pre_World_And_Loot_Audit.md) — M3-Pre 立交桥 0-AI / 散落物资体检与 AI 呆滞复盘
+- [08_M3_World_And_Loot_Postmortem.md](docs/08_M3_World_And_Loot_Postmortem.md) — M3-Scene 实测复盘（证伪零收益、破案刚体/RenderStack）与**新 M3（WPR 火焰图 + Rust 外科手术层）**执行计划

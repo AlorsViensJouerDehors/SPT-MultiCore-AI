@@ -58,10 +58,10 @@
 - 1080p + DLSS 下 RTX 3060 单帧实际 GPU 渲染耗时仅 **`~4.5 ~ 5.5 ms`**（理论满载 180–220 FPS）；
 - 当前 CPU 主线程总帧时间已从原版 `15.85 ms` 压至 `10.1 ~ 11.3 ms`（距离 0-AI 空立交桥底噪 `7.4 ms` 仅剩 **`2.7 ~ 3.9 ms`** AI 余量），因此 GPU 每帧工作 5 ms 后即等待下一帧提交，属正常 CPU 架构极限；关闭 DLSS 或提高原生画质/纹理/阴影可免费吃满闲置 GPU 算力而不掉帧。
 
-### M4 里程碑：第二份 WPR 火焰图 + 真正落地的 Rust 原生 Inline Hook DLL（`SPTMultiCoreAI.Native.dll`）
-M3 之所以优先用 C# Harmony 落地，是因为这 5 个 BSG 热点每帧合计仅调用约 55 次，C# 过桥税 `< 0.03 ms`，先用 C# 能 5 分钟内验证并排掉 `NativeBatchPulse`/`ArmsAnimator` 的坑。进入 **M4** 后，我们将启动真正的 **Rust 原生伴侣 DLL**（需安装 `rustup` + `x86_64-pc-windows-msvc`）：
-1. **对当前 `v0.4.1` (`M3_FullM3`) 录制第二份 10 秒 WPR `.etl` 火焰图**，精确测出砍完 M3a~f 后剩下 `~10.5 ms` 里排前 10 的**新原生热点**（重点关注：`GroundCollisionRaycast`、`SimpleCharacterController.Move`、`LocalSceneIkBatch`、`UnityPlayer.dll` 内部 C++ 函数以及当前所有 C# Harmony/Il2CppInterop 过桥税）；
+### M4 里程碑：第二份 WPR 火焰图 + **直击 `UnityPlayer.dll` C++ 底层**的 Rust 原生 Inline Hook DLL（`SPTMultiCoreAI.Native.dll`）
+M3 之所以优先用 C# Harmony 落地，是因为这 5 个 BSG 热点每帧合计仅调用约 55 次，C# 过桥税 `< 0.03 ms`，先用 C# 能 5 分钟内验证并排掉 `NativeBatchPulse`/`ArmsAnimator` 的坑。进入 **M4** 后（本机已安装 Rust 工具链），我们将正式构建 **`SPTMultiCoreAI.Native.dll`** 并**把直击 `UnityPlayer.dll` C++ 底层列为第一优先探索目标**：
+1. **对当前 `v0.4.1` (`M3_FullM3`) 录制第二份 10 秒 WPR `.etl` 火焰图（`logs/eft_m3_mall_cpu.etl`）**，用 `EtlAnalyzer` 5 秒解析出砍完 M3 后剩下 `~10.5 ms` 里排前 20 的**新原生热点**——**重点深挖 `UnityPlayer.dll` 纯 C++ 底层热点**（Mecanim `Animator`/`PlayableGraph` 同步路径、`JobQueue`、`Camera.Cull` 光源/物体裁剪、PhysX 入口）以及 `GameAssembly.dll` 残余热点（`GroundCollisionRaycast`、`SimpleCharacterController.Move`、`LocalSceneIkBatch` 等）；
 2. **搭建 `native/spt_multicore_native`（Rust `cdylib` + `minhook` / `retour-rs`）**，通过 `P/Invoke` 从 `SPTMultiCoreAI.dll` 加载并保留 `Insert` 键即时无损卸载/恢复；
-3. **定向用 Rust 原生 Inline Hook 替换实测最热函数**：
-   - 将高频热路径（如 `ColliderExtrusion` / `SimpleCharacterController` 或 WPR #2 新揪出的 `GameAssembly.dll` 物理/IK 热点）下沉到零 GC、零 `Il2CppInterop` 过桥的纯 Rust 机器码；
-   - 如 WPR #2 在 `UnityPlayer.dll` 纯 C++ 层揪出可安全优化的热点（C# Harmony 根本无法挂钩 `UnityPlayer.dll`！），直接由 Rust 原生 Inline Hook 精准接管。
+3. **双线 Rust 原生 Inline Hook 替换屎山**：
+   - **主攻线 A（直击 `UnityPlayer.dll` C++ 底层）**：这是 C# Harmony 根本无法触达的区域——对 WPR #2 锁定的 `UnityPlayer.dll` 内部 C++ 热函数做精准 x64 反汇编，验证安全边界后直接用 Rust 原生 Inline Hook 接管优化；
+   - **主攻线 B（`GameAssembly.dll` 高频热路径下沉 Rust）**：将高频物理/射线/IK 热路径下沉到零 GC、零 `Il2CppInterop` 过桥、支持 `AVX2` SIMD 的纯 Rust 机器码。

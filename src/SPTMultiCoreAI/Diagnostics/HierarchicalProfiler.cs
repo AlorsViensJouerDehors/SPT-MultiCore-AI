@@ -42,6 +42,13 @@ internal sealed class ProfilerSnapshot
     public double AvgCombatAi;
     public double AvgPausedAi;
     public double AvgCulledAi;
+
+    // M1 state summary captured with window
+    public string M1StageTag;
+    public double AvgT0;
+    public double AvgT1;
+    public double AvgT2;
+    public double AvgT3;
 }
 
 internal static class HierarchicalProfiler
@@ -50,7 +57,8 @@ internal static class HierarchicalProfiler
     private const long FlagOwnSlot = 1L << 62;
     private const long FlagOwnCategoryRoot = 1L << 61;
     private const long FlagOwnTotalRoot = 1L << 60;
-    private const long TimestampMask = (1L << 60) - 1L;
+    private const long FlagActive = 1L << 59;
+    private const long TimestampMask = (1L << 59) - 1L;
 
     private static readonly long _epochTs = Stopwatch.GetTimestamp();
     private static readonly double _ticksToMs = 1000.0 / Stopwatch.Frequency;
@@ -78,6 +86,10 @@ internal static class HierarchicalProfiler
     private static long _windowCombatAiSum;
     private static long _windowPausedAiSum;
     private static long _windowCulledAiSum;
+    private static long _windowT0Sum;
+    private static long _windowT1Sum;
+    private static long _windowT2Sum;
+    private static long _windowT3Sum;
     private static int _windowFrameCount;
     private static int _completedWindowCount;
 
@@ -86,19 +98,24 @@ internal static class HierarchicalProfiler
 
     internal static ProfilerSnapshot LatestCompletedSnapshot { get; private set; }
     internal static double LiveSmoothFrameMs { get; private set; } = 16.67;
+    internal static int CurrentWindowFrameCount => _windowFrameCount;
+    internal static bool HasCompletedWindowForCurrentStage =>
+        LatestCompletedSnapshot != null &&
+        LatestCompletedSnapshot.SampleFrames > 0 &&
+        LatestCompletedSnapshot.M1StageTag == ModConfig.ActiveM1SummaryTag();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static long Begin(ProfileSlot slot, bool isRoot, bool isBrain)
     {
         if (!RaidContext.IsInRaid || !ModConfig.RuntimeActive.Value)
         {
-            return -1L;
+            return 0L;
         }
 
         int idx = (int)slot;
         _frameSlotCalls[idx]++;
 
-        long state = (Stopwatch.GetTimestamp() - _epochTs) & TimestampMask;
+        long state = ((Stopwatch.GetTimestamp() - _epochTs) & TimestampMask) | FlagActive;
 
         if (_slotDepth[idx]++ == 0)
         {
@@ -128,7 +145,7 @@ internal static class HierarchicalProfiler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void End(ProfileSlot slot, bool isRoot, bool isBrain, long state)
     {
-        if (state < 0L)
+        if (state <= 0L || (state & FlagActive) == 0L)
         {
             return;
         }
@@ -167,7 +184,7 @@ internal static class HierarchicalProfiler
         ClearFrameState();
     }
 
-    internal static void ResetWindow()
+    internal static void ResetWindow(bool clearCompletedSnapshot = false)
     {
         ClearFrameState();
         EnsureWindowCapacity(ModConfig.WindowFrames.Value);
@@ -180,7 +197,15 @@ internal static class HierarchicalProfiler
         _windowCombatAiSum = 0;
         _windowPausedAiSum = 0;
         _windowCulledAiSum = 0;
+        _windowT0Sum = 0;
+        _windowT1Sum = 0;
+        _windowT2Sum = 0;
+        _windowT3Sum = 0;
         _windowFrameCount = 0;
+        if (clearCompletedSnapshot)
+        {
+            LatestCompletedSnapshot = null;
+        }
     }
 
     internal static void EndFrameAndRecord(double frameMs)
@@ -211,6 +236,10 @@ internal static class HierarchicalProfiler
         _windowCombatAiSum += RaidContext.CombatAiCount;
         _windowPausedAiSum += RaidContext.PausedAiCount;
         _windowCulledAiSum += RaidContext.CulledHiddenAiCount;
+        _windowT0Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT0;
+        _windowT1Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT1;
+        _windowT2Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT2;
+        _windowT3Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT3;
         _windowFrameCount++;
 
         ClearFrameState();
@@ -233,12 +262,9 @@ internal static class HierarchicalProfiler
 
     internal static ProfilerSnapshot GetLatestOrCurrentSnapshot()
     {
-        if (_windowFrameCount >= 15)
-        {
-            return BuildSnapshotFromCurrentWindow();
-        }
-
-        if (LatestCompletedSnapshot != null)
+        // Prefer the most recently completed full 120-frame window for the active M1 stage,
+        // so pressing F8 at any moment after one full cycle always exports an exact 120f benchmark!
+        if (HasCompletedWindowForCurrentStage)
         {
             return LatestCompletedSnapshot;
         }
@@ -316,11 +342,12 @@ internal static class HierarchicalProfiler
         snap.BrainUnattributedMs = Math.Max(0.0, snap.BrainRootMs - directBrainChildren);
 
         double directBodyChildren =
-            snap.SlotAvgMs[(int)ProfileSlot.Body_FBBIKUpdate] +
-            snap.SlotAvgMs[(int)ProfileSlot.Body_BodyUpdate] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_VisualPass] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_PropUpdate] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_IkFullBodyStage] +
+            snap.SlotAvgMs[(int)ProfileSlot.Body_FovBatch] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate] +
-            snap.SlotAvgMs[(int)ProfileSlot.Body_HealthUpdate] +
-            snap.SlotAvgMs[(int)ProfileSlot.Body_TriggerSearcher] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_Audio] +
             snap.SlotAvgMs[(int)ProfileSlot.Body_LocalSceneIkBatch];
         snap.BodyUnattributedMs = Math.Max(0.0, snap.BodyRootMs - directBodyChildren);
@@ -329,6 +356,11 @@ internal static class HierarchicalProfiler
         snap.AvgCombatAi = _windowCombatAiSum * invN;
         snap.AvgPausedAi = _windowPausedAiSum * invN;
         snap.AvgCulledAi = _windowCulledAiSum * invN;
+        snap.M1StageTag = ModConfig.ActiveM1SummaryTag();
+        snap.AvgT0 = _windowT0Sum * invN;
+        snap.AvgT1 = _windowT1Sum * invN;
+        snap.AvgT2 = _windowT2Sum * invN;
+        snap.AvgT3 = _windowT3Sum * invN;
 
         return snap;
     }
@@ -368,15 +400,12 @@ internal static class HierarchicalProfiler
     private static void LogCompactWindowSummary(ProfilerSnapshot s)
     {
         Plugin.LogSource.LogInfo(
-            $"[Profiler {s.SampleFrames}f | {s.SceneName} | AI:{s.AvgAliveAi:F1} (Cbt:{s.AvgCombatAi:F1},Pau:{s.AvgPausedAi:F1},Cul:{s.AvgCulledAi:F1})] " +
+            $"[Profiler {s.SampleFrames}f | {s.M1StageTag} | {s.SceneName} | AI:{s.AvgAliveAi:F1} (Cbt:{s.AvgCombatAi:F1},Pau:{s.AvgPausedAi:F1},Cul:{s.AvgCulledAi:F1},LOD:{s.AvgT0:F0}/{s.AvgT1:F0}/{s.AvgT2:F0}/{s.AvgT3:F0})] " +
             $"FPS:{s.AvgFps:F1} (1%Low:{s.OnePercentLowFps:F1}) | Frame:{s.AvgFrameMs:F2}ms (P95:{s.P95FrameMs:F2}ms) | " +
             $"Brain:{s.BrainRootMs:F2}ms (Task:{s.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager]:F2}, Look:{s.SlotAvgMs[(int)ProfileSlot.Brain_LookSensor]:F2}, " +
-            $"VisCast:{s.SlotAvgMs[(int)ProfileSlot.Brain_VisionCast]:F2}, ShootCast:{s.SlotAvgMs[(int)ProfileSlot.Brain_ShootCast]:F2}, " +
-            $"Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}, Cover:{s.SlotAvgMs[(int)ProfileSlot.Brain_CoverSearch]:F2}, Path:{s.SlotAvgMs[(int)ProfileSlot.Brain_PathFindFull]:F2}) | " +
-            $"Body:{s.BodyRootMs:F2}ms (ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Cplx:{s.SlotAvgMs[(int)ProfileSlot.Body_ComplexUpdate]:F2}, " +
-            $"IKBatch:{s.SlotAvgMs[(int)ProfileSlot.Body_LocalSceneIkBatch]:F2}, FBBIK:{s.SlotAvgMs[(int)ProfileSlot.Body_FBBIKUpdate]:F2}, " +
-            $"BodyUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_BodyUpdate]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}, " +
-            $"Hlth:{s.SlotAvgMs[(int)ProfileSlot.Body_HealthUpdate]:F2}, Trig:{s.SlotAvgMs[(int)ProfileSlot.Body_TriggerSearcher]:F2}) | " +
+            $"Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}) | " +
+            $"Body:{s.BodyRootMs:F2}ms (Late:{s.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2} [Vis:{s.SlotAvgMs[(int)ProfileSlot.Body_VisualPass]:F2}, Prop:{s.SlotAvgMs[(int)ProfileSlot.Body_PropUpdate]:F2}, FullIK:{s.SlotAvgMs[(int)ProfileSlot.Body_IkFullBodyStage]:F2}, Fov:{s.SlotAvgMs[(int)ProfileSlot.Body_FovBatch]:F2}], " +
+            $"ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Trig:{s.SlotAvgMs[(int)ProfileSlot.Body_TriggerSearcher]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}) | " +
             $"ManagedAI:{s.ManagedAiTotalMs:F2}ms | EstNativeBlackBox:{s.EstimatedNativeBlackBoxMs:F2}ms (Base:{s.BaselineNoAiMs:F1}ms) | Calls/f:{s.TotalHookCallsPerFrame:F0}");
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using EFT;
+using EFT.NextObservedPlayer;
 using HarmonyLib;
 using SPTMultiCoreAI.Core;
 
@@ -75,6 +76,14 @@ internal static class ProfilerPatches
                 nameof(Body_ManualUpdate_Prefix), nameof(Body_ManualUpdate_Postfix));
             PatchSingle(harmony, typeof(Player), "ComplexUpdate", AnyInstance,
                 nameof(Body_ComplexUpdate_Prefix), nameof(Body_ComplexUpdate_Postfix));
+            PatchSingle(harmony, typeof(Player), "VisualPass", AnyInstance,
+                nameof(Body_VisualPass_Prefix), nameof(Body_VisualPass_Postfix));
+            PatchSingle(harmony, typeof(Player), "PropUpdate", AnyInstance,
+                nameof(Body_PropUpdate_Prefix), nameof(Body_PropUpdate_Postfix));
+            PatchSingle(harmony, typeof(IkBatchScheduler), "ExecuteFullBodyStage", AnyStatic,
+                nameof(Body_IkFullBodyStage_Prefix), nameof(Body_IkFullBodyStage_Postfix));
+            PatchSingle(harmony, typeof(Player), "ExecuteLocalSceneFovBatch", AnyStatic,
+                nameof(Body_FovBatch_Prefix), nameof(Body_FovBatch_Postfix));
             PatchSingle(harmony, typeof(Player), "FBBIKUpdate", AnyInstance,
                 nameof(Body_FBBIK_Prefix), nameof(Body_FBBIK_Postfix));
             PatchSingle(harmony, typeof(Player), "BodyUpdate", AnyInstance,
@@ -219,25 +228,25 @@ internal static class ProfilerPatches
 
     private static void Body_UpdateTick_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false) : 0L;
     private static void Body_UpdateTick_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_UpdateTick, isRoot: true, isBrain: false, __state);
 
     private static void Body_FixedUpdate_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false) : 0L;
     private static void Body_FixedUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_FixedUpdate, isRoot: true, isBrain: false, __state);
 
     private static void Body_FixedUpdateTick_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdateTick, isRoot: true, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FixedUpdateTick, isRoot: true, isBrain: false) : 0L;
     private static void Body_FixedUpdateTick_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_FixedUpdateTick, isRoot: true, isBrain: false, __state);
 
     private static void Body_LateUpdate_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false) : 0L;
     private static void Body_LateUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_LateUpdate, isRoot: true, isBrain: false, __state);
 
@@ -250,49 +259,71 @@ internal static class ProfilerPatches
 
     private static void Body_ManualUpdate_Prefix(LocalPlayer __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ManualUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ManualUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_ManualUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_ManualUpdate, isRoot: false, isBrain: false, __state);
 
     private static void Body_ComplexUpdate_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ComplexUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ComplexUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_ComplexUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_ComplexUpdate, isRoot: false, isBrain: false, __state);
 
+    private static void Body_VisualPass_Prefix(Player __instance, bool __runOriginal, out long __state) =>
+        __state = (__runOriginal && RaidContext.IsAiPlayerFast(__instance))
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_VisualPass, isRoot: false, isBrain: false) : 0L;
+    private static void Body_VisualPass_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Body_VisualPass, isRoot: false, isBrain: false, __state);
+
+    private static void Body_PropUpdate_Prefix(Player __instance, bool __runOriginal, out long __state) =>
+        __state = (__runOriginal && RaidContext.IsAiPlayerFast(__instance))
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_PropUpdate, isRoot: false, isBrain: false) : 0L;
+    private static void Body_PropUpdate_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Body_PropUpdate, isRoot: false, isBrain: false, __state);
+
+    private static void Body_IkFullBodyStage_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.Body_IkFullBodyStage, isRoot: false, isBrain: false);
+    private static void Body_IkFullBodyStage_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Body_IkFullBodyStage, isRoot: false, isBrain: false, __state);
+
+    private static void Body_FovBatch_Prefix(out long __state) =>
+        __state = HierarchicalProfiler.Begin(ProfileSlot.Body_FovBatch, isRoot: false, isBrain: false);
+    private static void Body_FovBatch_Postfix(long __state) =>
+        HierarchicalProfiler.End(ProfileSlot.Body_FovBatch, isRoot: false, isBrain: false, __state);
+
     private static void Body_FBBIK_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FBBIKUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_FBBIKUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_FBBIK_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_FBBIKUpdate, isRoot: false, isBrain: false, __state);
 
     private static void Body_BodyUpdate_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_BodyUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_BodyUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_BodyUpdate_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_BodyUpdate, isRoot: false, isBrain: false, __state);
 
     private static void Body_Arms_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ArmsUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_ArmsUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_Arms_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_ArmsUpdate, isRoot: false, isBrain: false, __state);
 
     private static void Body_Health_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_HealthUpdate, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_HealthUpdate, isRoot: false, isBrain: false) : 0L;
     private static void Body_Health_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_HealthUpdate, isRoot: false, isBrain: false, __state);
 
     private static void Body_Trigger_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_TriggerSearcher, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_TriggerSearcher, isRoot: false, isBrain: false) : 0L;
     private static void Body_Trigger_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_TriggerSearcher, isRoot: false, isBrain: false, __state);
 
     private static void Body_Audio_Prefix(Player __instance, out long __state) =>
         __state = RaidContext.IsAiPlayerFast(__instance)
-            ? HierarchicalProfiler.Begin(ProfileSlot.Body_Audio, isRoot: false, isBrain: false) : -1L;
+            ? HierarchicalProfiler.Begin(ProfileSlot.Body_Audio, isRoot: false, isBrain: false) : 0L;
     private static void Body_Audio_Postfix(long __state) =>
         HierarchicalProfiler.End(ProfileSlot.Body_Audio, isRoot: false, isBrain: false, __state);
 }

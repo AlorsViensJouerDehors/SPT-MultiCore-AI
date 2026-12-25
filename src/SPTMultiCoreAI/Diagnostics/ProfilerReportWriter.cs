@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
 
 namespace SPTMultiCoreAI.Diagnostics;
@@ -58,11 +59,13 @@ internal static class ProfilerReportWriter
         }
 
         var sb = new StringBuilder(4096);
-        sb.AppendLine($"# M0 Closed-Loop Profiler Report ({tag})");
+        sb.AppendLine($"# Closed-Loop Profiler Report ({tag} | {s.M1StageTag})");
         sb.AppendLine();
         sb.AppendLine($"- **Captured (Local)**: `{DateTime.Now:yyyy-MM-dd HH:mm:ss}`");
         sb.AppendLine($"- **Scene**: `{s.SceneName}` | **Frames Sampled**: `{s.SampleFrames}`");
-        sb.AppendLine($"- **HookTier**: `{s.HookTier}` (`{s.AttachedHooks}/{s.AttemptedHooks}` hooks) | **Total Hook Calls/Frame**: `{s.TotalHookCallsPerFrame:F1}`");
+        sb.AppendLine($"- **M1 Stage**: `{ModConfig.M1Stage.Value}` (`{s.M1StageTag}`) | **Affinity**: `{AffinityTuner.StatusShort}`");
+        sb.AppendLine($"- **LOD Avg Distribution**: `T0={s.AvgT0:F1}` | `T1={s.AvgT1:F1}` | `T2={s.AvgT2:F1}` | `T3={s.AvgT3:F1}` | `OpticWakes={BodyLodController.CountOpticWakes}` | `HitWakes={BodyLodController.CountHitWakes}`");
+        sb.AppendLine($"- **HookTier**: `{s.HookTier}` (`{s.AttachedHooks}/{s.AttemptedHooks}` profiler hooks) | **Total Hook Calls/Frame**: `{s.TotalHookCallsPerFrame:F1}`");
         sb.AppendLine($"- **AI Avg Counts**: `Alive={s.AvgAliveAi:F1}` | `Combat={s.AvgCombatAi:F1}` | `StandByPaused={s.AvgPausedAi:F1}` | `CulledHidden={s.AvgCulledAi:F1}`");
         sb.AppendLine($"- **EngineAudit**: `{EngineAudit.LastShortStatus}` | **MyAILimit Detected**: `{Plugin.MyAILimitDetected}`");
         sb.AppendLine();
@@ -110,7 +113,8 @@ internal static class ProfilerReportWriter
             }
         }
 
-        string mdPath = WriteMarkdownReport($"profiler_{s.HookTier}", sb.ToString());
+        string stagePart = SanitizeFilePart(s.M1StageTag);
+        string mdPath = WriteMarkdownReport($"profiler_{stagePart}_{s.HookTier}", sb.ToString());
         AppendCsvRow(s, tag);
         Plugin.LogSource.LogInfo($"[ReportWriter] Profiler report written -> {mdPath}");
         return mdPath;
@@ -121,13 +125,13 @@ internal static class ProfilerReportWriter
         try
         {
             string dir = EnsureOutputDirectory();
-            string csvPath = Path.Combine(dir, "profiler_history.csv");
+            string csvPath = Path.Combine(dir, "profiler_history_m1.csv");
             bool writeHeader = !File.Exists(csvPath);
 
-            var sb = new StringBuilder(512);
+            var sb = new StringBuilder(640);
             if (writeHeader)
             {
-                sb.Append("Timestamp,Tag,Scene,HookTier,Frames,AliveAI,CombatAI,PausedAI,CulledAI,AvgFPS,OnePctLowFPS,AvgFrameMs,P95Ms,BaselineMs,BrainRootMs,BodyRootMs,ManagedAiMs,BlackBoxMs,HookCallsPerFrame");
+                sb.Append("Timestamp,Tag,M1Stage,Scene,HookTier,Frames,AliveAI,CombatAI,PausedAI,CulledAI,AvgT0,AvgT1,AvgT2,AvgT3,AvgFPS,OnePctLowFPS,AvgFrameMs,P95Ms,BaselineMs,BrainRootMs,BodyRootMs,ManagedAiMs,BlackBoxMs,HookCallsPerFrame");
                 foreach (var info in ProfileSlotRegistry.All)
                 {
                     sb.Append(',').Append(info.Slot);
@@ -136,9 +140,10 @@ internal static class ProfilerReportWriter
             }
 
             var inv = CultureInfo.InvariantCulture;
-            sb.AppendFormat(inv, "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4},{5:F1},{6:F1},{7:F1},{8:F1},{9:F2},{10:F2},{11:F3},{12:F3},{13:F2},{14:F3},{15:F3},{16:F3},{17:F3},{18:F1}",
-                DateTime.Now, tag, SanitizeFilePart(s.SceneName), s.HookTier, s.SampleFrames,
+            sb.AppendFormat(inv, "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4},{5},{6:F1},{7:F1},{8:F1},{9:F1},{10:F1},{11:F1},{12:F1},{13:F1},{14:F2},{15:F2},{16:F3},{17:F3},{18:F2},{19:F3},{20:F3},{21:F3},{22:F3},{23:F1}",
+                DateTime.Now, tag, SanitizeFilePart(s.M1StageTag), SanitizeFilePart(s.SceneName), s.HookTier, s.SampleFrames,
                 s.AvgAliveAi, s.AvgCombatAi, s.AvgPausedAi, s.AvgCulledAi,
+                s.AvgT0, s.AvgT1, s.AvgT2, s.AvgT3,
                 s.AvgFps, s.OnePercentLowFps, s.AvgFrameMs, s.P95FrameMs, s.BaselineNoAiMs,
                 s.BrainRootMs, s.BodyRootMs, s.ManagedAiTotalMs, s.EstimatedNativeBlackBoxMs, s.TotalHookCallsPerFrame);
 

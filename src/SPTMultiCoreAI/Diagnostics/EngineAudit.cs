@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using EFT;
 using EFT.CameraControl;
+using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
 using Unity.Jobs.LowLevel.Unsafe;
 using UnityEngine;
@@ -23,12 +24,13 @@ internal static class EngineAudit
     internal static void RunAndSave(string triggerReason)
     {
         var sb = new StringBuilder(2048);
-        sb.AppendLine($"# M0 Engine Multi-Core & Default State Audit ({triggerReason})");
+        sb.AppendLine($"# Engine Multi-Core & Default State Audit ({triggerReason})");
         sb.AppendLine();
         sb.AppendLine($"- **Timestamp (Local)**: `{DateTime.Now:yyyy-MM-dd HH:mm:ss}`");
         sb.AppendLine($"- **Scene**: `{RaidContext.ActiveSceneName}` | **Alive AI**: `{RaidContext.AliveAiCount}` (Total: `{RaidContext.TotalAiCount}`)");
+        sb.AppendLine($"- **M1 Stage**: `{ModConfig.M1Stage.Value}` (`{ModConfig.ActiveM1SummaryTag()}`) | **AffinityTuner**: `{AffinityTuner.StatusShort}`");
         sb.AppendLine($"- **MyAILimit Detected**: `{Plugin.MyAILimitDetected}`");
-        sb.AppendLine($"- **Profiler HookTier**: `{ModConfig.HookTier.Value}` (`{ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}` attached)");
+        sb.AppendLine($"- **Profiler HookTier**: `{ModConfig.HookTier.Value}` (`{ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}` profiler, `{BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount}` M1 functional)");
         sb.AppendLine($"- **Layout Verifier**: `Raycast={Il2CppLayoutVerifier.IsRaycastLayoutVerified}`, `NavNode={Il2CppLayoutVerifier.IsNavNodeLayoutVerified}`");
         sb.AppendLine();
 
@@ -90,6 +92,18 @@ internal static class EngineAudit
         catch (Exception ex)
         {
             sb.AppendLine($"- **Physics/Time**: exception `{ex.Message}`");
+        }
+        try
+        {
+            var hs = EFTHardSettings.Instance;
+            if (hs != null)
+            {
+                sb.AppendLine($"- **EFTHardSettings**: `CULL_GROUNDER={hs.CULL_GROUNDER:F1}m`, `AnimatorCullDistance={hs.AnimatorCullDistance:F1}m`, `CULLING_PLAYER_DISTANCE={hs.CULLING_PLAYER_DISTANCE:F1}m`");
+            }
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"- **EFTHardSettings**: exception `{ex.Message}`");
         }
         sb.AppendLine();
 
@@ -173,12 +187,12 @@ internal static class EngineAudit
             if (alive != null)
             {
                 sb.AppendLine();
-                sb.AppendLine("| # | Id | Dist(m) | EnabledAnimators | BodyMode | ArmsMode | Queue/PhysQ | AudioCull | SimpleSkel | botPlayerCulling | Visible | HitCols / ArmorCols |");
-                sb.AppendLine("| :-: | :-: | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :--- | :-: | :-: |");
+                sb.AppendLine("| # | Id | Dist(m) | EnabledAnimators | BodyMode | BodyAnimType / En / Cull / Keep | ArmsCull | botPlayerCulling | Visible | Hit/Armor |");
+                sb.AppendLine("| :-: | :-: | :-: | :--- | :-: | :--- | :-: | :--- | :-: | :-: |");
 
                 UnityEngine.Vector3 mainPos = RaidContext.MainPlayer != null ? RaidContext.MainPlayer.Position : UnityEngine.Vector3.zero;
                 int shown = 0;
-                for (int i = 0; i < alive.Count && shown < 6; i++)
+                for (int i = 0; i < alive.Count && shown < 8; i++)
                 {
                     var p = alive[i];
                     if (p == null || !p.IsAI) continue;
@@ -187,12 +201,32 @@ internal static class EngineAudit
                     float dist = UnityEngine.Vector3.Distance(mainPos, p.Position);
                     var lp = p.TryCast<LocalPlayer>();
                     var bpc = lp?.botPlayerCulling;
-                    string cullStr = bpc != null ? $"Mode={bpc.Mode} (Vis={bpc.IsVisible})" : "null";
+                    string cullStr = bpc != null ? $"Mode={bpc.Mode}(Vis={bpc.IsVisible})" : "null";
                     int hitCols = p._hitColliders != null ? p._hitColliders.Length : -1;
                     int armorCols = p._armorPlateColliders != null ? p._armorPlateColliders.Length : -1;
 
+                    string bodyAnimInfo = "null";
+                    try
+                    {
+                        var ba = p.BodyAnimatorCommon;
+                        if (ba != null)
+                        {
+                            string baType = ba.TryCast<Il2CppSystem.Object>()?.GetIl2CppType()?.Name ?? ba.GetType().Name;
+                            bodyAnimInfo = $"{baType} / en={ba.enabled} / {ba.cullingMode} / keep={ba.keepAnimatorControllerStateOnDisable}";
+                        }
+                    }
+                    catch { bodyAnimInfo = "err"; }
+
+                    string armsCull = "null";
+                    try
+                    {
+                        var aa = p.GetArmsAnimatorCommon();
+                        if (aa != null) armsCull = $"{aa.cullingMode}(en={aa.enabled})";
+                    }
+                    catch { armsCull = "err"; }
+
                     sb.AppendLine(
-                        $"| {shown} | {p.Id} | {dist:F1} | `{p.EnabledAnimators}` | `{p.BodyUpdateMode}` | `{p.ArmsUpdateMode}` | `{p.UpdateQueue}/{p.PhysicalUpdateQueue}` | `{p.AudioCullingMode}` | `{p.UsedSimplifiedSkeleton}` | `{cullStr}` | `{p.IsVisible}/{p.IsVisibleToCamera}` | `{hitCols} / {armorCols}` |");
+                        $"| {shown} | {p.Id} | {dist:F1} | `{p.EnabledAnimators}` | `{p.BodyUpdateMode}` | `{bodyAnimInfo}` | `{armsCull}` | `{cullStr}` | `{p.IsVisible}/{p.IsVisibleToCamera}` | `{hitCols}/{armorCols}` |");
                 }
             }
         }

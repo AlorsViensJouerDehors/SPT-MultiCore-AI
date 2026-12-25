@@ -1,0 +1,882 @@
+using System;
+using System.Collections.Generic;
+using AnimationSystem;
+using EFT;
+using SPTMultiCoreAI.Core;
+using UnityEngine;
+
+namespace SPTMultiCoreAI.BodyLod;
+
+/// <summary>
+/// M1b + M1c Body LOD runtime controller.
+/// Coordinates DualFrustumExtractor + LodWorkerScheduler (.NET 10 worker) and applies safe, reversible
+/// main-thread controls to each tracked AI LocalPlayer:
+///   - EnabledAnimators bitmask stripping (T1: -FBBIK; T2/T3: Thirdperson only)
+///   - TriggerColliderSearcher disable on T1/T2/T3
+///   - Native Unity Animator CullCompletely / ManualThrottle with keepAnimatorControllerStateOnDisable=true
+///   - OfflinePlayerCulling Mode sync (Hidden when offscreen both frustums, Visible when in Optic, Auto otherwise)
+///   - M1c VisualPass / PropUpdate T3 staggered throttling state & instant wakeup guards
+/// NEVER disables _hitColliders or _armorPlateColliders.
+/// </summary>
+internal static class BodyLodController
+{
+    private const int Capacity = LodWorkerScheduler.MaxAiCapacity;
+    private const Player.EAnimatorMask MaskT2T3 = Player.EAnimatorMask.Thirdperson;
+    private const Player.EAnimatorMask MaskStripFbbik = Player.EAnimatorMask.FBBIK;
+
+    private sealed class AiBodyState
+    {
+        public bool Occupied;
+        public long PtrKey;
+        public int StableSlot;
+        public int LastSeenFrame;
+
+        public Player Player;
+        public LocalPlayer LocalPlayer;
+        public IAnimator BodyAnimator;
+        public IAnimator ArmsAnimator;
+        public bool BodyIsUnityWrapper;
+        public bool ArmsIsUnityWrapper;
+
+        // Captured vanilla originals for lossless restore
+        public Player.EAnimatorMask OrigEnabledAnimators;
+        public bool OrigTriggerEnabled;
+        public bool HasCapturedOriginals;
+
+        // Live LOD state
+        public BodyLodTier Tier;
+        public float Distance;
+        public bool InMainFrustum;
+        public bool InOpticFrustum;
+        public bool IsOffscreenBoth;
+        public float LastPromoteTime;
+        public float ForceWakeUntil;
+
+        // Per-frame flags driven by LodWorkerScheduler
+        public bool RunAnimTickThisFrame;
+        public bool RunVisualPassThisFrame;
+
+        // Applied control mirrors (avoid redundant native calls)
+        public bool TriggerDisabledByUs;
+        public bool AnimatorsDisabledByUs;
+        public bool CullingForcedByUs;
+        public BasePlayerCulling.EMode LastForcedCullingMode;
+        public float PendingAnimDt;
+    }
+
+    private static readonly AiBodyState[] _slots = new AiBodyState[Capacity];
+    private static readonly Dictionary<long, int> _ptrToSlot = new(Capacity);
+    private static readonly int[] _frameSlotOrder = new int[Capacity];
+
+    private static int _frameCounter;
+    private static bool _wasM1bActive;
+    private static int _lastFrameCount;
+
+    // Live telemetry for HUD / Reports
+    internal static int CountT0 { get; private set; }
+    internal static int CountT1 { get; private set; }
+    internal static int CountT2 { get; private set; }
+    internal static int CountT3 { get; private set; }
+    internal static int CountOpticWakes { get; private set; }
+    internal static int CountHitWakes { get; private set; }
+    internal static int CountAnimThrottled { get; private set; }
+    internal static int CountCullingForcedHidden { get; private set; }
+    internal static int CountVisualPassSkippedThisFrame { get; private set; }
+    internal static bool IsOpticActiveNow { get; private set; }
+
+    static BodyLodController()
+    {
+        for (int i = 0; i < Capacity; i++)
+        {
+            _slots[i] = new AiBodyState { StableSlot = i };
+        }
+    }
+
+    internal static void ResetAll(string reason, bool restoreLivePlayers)
+    {
+        if (restoreLivePlayers)
+        {
+            RestoreAllTrackedToVanilla(reason);
+        }
+
+        _ptrToSlot.Clear();
+        for (int i = 0; i < Capacity; i++)
+        {
+            var s = _slots[i];
+            s.Occupied = false;
+            s.PtrKey = 0;
+            s.Player = null;
+            s.LocalPlayer = null;
+            s.BodyAnimator = null;
+            s.ArmsAnimator = null;
+            s.HasCapturedOriginals = false;
+            s.TriggerDisabledByUs = false;
+            s.AnimatorsDisabledByUs = false;
+            s.CullingForcedByUs = false;
+            s.PendingAnimDt = 0f;
+        }
+
+        DualFrustumExtractor.Reset();
+        _wasM1bActive = false;
+        _frameCounter = 0;
+        CountT0 = CountT1 = CountT2 = CountT3 = 0;
+        CountOpticWakes = CountHitWakes = 0;
+        CountAnimThrottled = CountCullingForcedHidden = 0;
+        CountVisualPassSkippedThisFrame = 0;
+        IsOpticActiveNow = false;
+    }
+
+    internal static void RestoreAllTrackedToVanilla(string reason)
+    {
+        int restored = 0;
+        for (int i = 0; i < Capacity; i++)
+        {
+            var s = _slots[i];
+            if (!s.Occupied || s.Player == null) continue;
+            try
+            {
+                RestorePlayerToVanilla(s, flushAnimator: true);
+                restored++;
+            }
+            catch
+            {
+                // Player may have been destroyed during scene unload
+            }
+        }
+
+        CountT0 = CountT1 = CountT2 = CountT3 = 0;
+        CountAnimThrottled = 0;
+        CountCullingForcedHidden = 0;
+        if (restored > 0)
+        {
+            Plugin.LogSource.LogInfo($"[M1b BodyLod] Restored {restored} tracked AI to vanilla state ({reason}).");
+        }
+    }
+
+    /// <summary>
+    /// Phase 1 (early in RuntimeBehaviour.Update): Snapshot AI transforms/states and kick .NET 10 ThreadPool LOD job.
+    /// </summary>
+    internal static void BeginFrameUpdate()
+    {
+        CountVisualPassSkippedThisFrame = 0;
+
+        if (!RaidContext.IsInRaid)
+        {
+            return;
+        }
+
+        bool m1bActive = ModConfig.IsM1bActive;
+        if (!m1bActive)
+        {
+            if (_wasM1bActive)
+            {
+                RestoreAllTrackedToVanilla("M1b disabled");
+                _wasM1bActive = false;
+            }
+            _lastFrameCount = 0;
+            return;
+        }
+
+        _wasM1bActive = true;
+        _frameCounter++;
+
+        var gw = RaidContext.GameWorld;
+        var aliveList = gw?.AllAlivePlayersList;
+        var mainPlayer = RaidContext.MainPlayer;
+        if (aliveList == null || mainPlayer == null)
+        {
+            _lastFrameCount = 0;
+            return;
+        }
+
+        float now = Time.realtimeSinceStartup;
+        CameraSnapshot cam = DualFrustumExtractor.Capture(mainPlayer.Position, _frameCounter, now);
+        IsOpticActiveNow = cam.OpticActive != 0;
+
+        int listCount = aliveList.Count;
+        int evalCount = 0;
+        IntPtr mainPtr = RaidContext.MainPlayerPtr;
+        var inputs = LodWorkerScheduler.InputBuffer;
+
+        for (int i = 0; i < listCount && evalCount < Capacity; i++)
+        {
+            var p = aliveList[i];
+            if (p == null) continue;
+
+            IntPtr ptr = p.Pointer;
+            if (ptr == IntPtr.Zero || ptr == mainPtr) continue;
+            if (!p.IsAI) continue;
+
+            long ptrKey = ptr.ToInt64();
+            AiBodyState st = GetOrCreateSlot(ptrKey, p);
+            if (st == null) continue;
+
+            st.LastSeenFrame = _frameCounter;
+            if (!st.HasCapturedOriginals)
+            {
+                CaptureOriginals(st);
+            }
+
+            Vector3 pos = p.Position;
+            bool isCombat = false;
+            var bot = p.AIData?.BotOwner;
+            if (bot != null)
+            {
+                var mem = bot.Memory;
+                if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
+                {
+                    isCombat = true;
+                }
+            }
+
+            bool isStationary = false;
+            var mc = p.MovementContext;
+            if (mc != null && mc.IsStationaryWeaponInHands)
+            {
+                isStationary = true;
+            }
+
+            bool isDead = p.HealthController != null && !p.HealthController.IsAlive;
+
+            // Only trust native EFT occlusion culler's !IsVisible when it is actually in Auto mode
+            // (not when WE forced Hidden in a previous frame!)
+            bool nativeHidden = false;
+            var bpc = st.LocalPlayer?.botPlayerCulling;
+            if (bpc != null && bpc.Mode == BasePlayerCulling.EMode.Auto && !bpc.IsVisible)
+            {
+                nativeHidden = true;
+            }
+
+            ref AiLodEvalInput inp = ref inputs[evalCount];
+            inp.PtrKey = ptrKey;
+            inp.StableSlot = st.StableSlot;
+            inp.PosX = pos.x;
+            inp.PosY = pos.y;
+            inp.PosZ = pos.z;
+            inp.IsCombat = isCombat ? (byte)1 : (byte)0;
+            inp.IsStationary = isStationary ? (byte)1 : (byte)0;
+            inp.IsDead = isDead ? (byte)1 : (byte)0;
+            inp.NativeCullingHidden = nativeHidden ? (byte)1 : (byte)0;
+            inp.PrevTier = (byte)st.Tier;
+            inp.LastPromoteTime = st.LastPromoteTime;
+            inp.ForceWakeUntil = st.ForceWakeUntil;
+
+            _frameSlotOrder[evalCount] = st.StableSlot;
+            evalCount++;
+        }
+
+        _lastFrameCount = evalCount;
+
+        var parms = new LodEvalParams
+        {
+            T0MaxDist = ModConfig.M1bT0MaxDistance.Value,
+            T1MaxDist = ModConfig.M1bT1MaxDistance.Value,
+            T3MinOffscreenDist = ModConfig.M1bT3MinOffscreenDistance.Value,
+            T3MinOccludedDist = ModConfig.M1bT3MinOccludedDistance.Value,
+            CombatT0MaxDist = ModConfig.M1bCombatT0MaxDistance.Value,
+            Hysteresis = ModConfig.M1bHysteresisMeters.Value,
+            DowngradeCooldownSec = ModConfig.M1bDowngradeCooldownSec.Value,
+            T2AnimStride = Math.Max(1, ModConfig.M1bT2AnimatorStrideFrames.Value),
+            T3AnimStride = Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value),
+            T3VisualPassStride = Math.Max(2, ModConfig.M1cT3VisualPassStrideFrames.Value),
+            MainSphereRadius = 2.6f,
+            OpticSphereRadius = 3.8f
+        };
+
+        LodWorkerScheduler.BeginEvaluation(evalCount, in cam, in parms, ModConfig.M1bUseBackgroundWorker.Value);
+    }
+
+    /// <summary>
+    /// Phase 2 (end of RuntimeBehaviour.Update): Join .NET 10 worker and apply lightweight main-thread state updates.
+    /// </summary>
+    internal static void EndFrameApply()
+    {
+        if (!ModConfig.IsM1bActive || _lastFrameCount <= 0)
+        {
+            return;
+        }
+
+        int count = LodWorkerScheduler.CompleteEvaluation();
+        var outputs = LodWorkerScheduler.OutputBuffer;
+        float dt = Time.deltaTime;
+        float now = Time.realtimeSinceStartup;
+
+        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        int animThrottled = 0;
+        int forcedHidden = 0;
+        bool needPhysicsSyncForOpticWake = false;
+
+        bool stripAnimators = ModConfig.M1bStripEnabledAnimators.Value;
+        bool disableFarTrigger = ModConfig.M1bDisableFarTriggerSearcher.Value;
+        T3AnimatorThrottleMode animMode = ModConfig.M1bT3AnimatorMode.Value;
+        bool syncCulling = ModConfig.M1bSyncOfflineCulling.Value;
+
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly AiLodEvalOutput outp = ref outputs[i];
+            var st = _slots[_frameSlotOrder[i]];
+            if (!st.Occupied || st.PtrKey != outp.PtrKey || st.Player == null) continue;
+
+            BodyLodTier prevTier = st.Tier;
+            BodyLodTier tier = (BodyLodTier)outp.TargetTier;
+
+            st.Tier = tier;
+            st.Distance = outp.Distance;
+            st.InMainFrustum = outp.InMainFrustum != 0;
+            st.InOpticFrustum = outp.InOpticFrustum != 0;
+            st.IsOffscreenBoth = outp.IsOffscreenBothFrustums != 0;
+            st.RunAnimTickThisFrame = outp.RunAnimTick != 0;
+            st.RunVisualPassThisFrame = outp.RunVisualPass != 0;
+
+            if (outp.PromotedThisFrame != 0)
+            {
+                st.LastPromoteTime = now;
+                if (st.InOpticFrustum && prevTier == BodyLodTier.T3_OffscreenOrOccluded)
+                {
+                    CountOpticWakes++;
+                    needPhysicsSyncForOpticWake = true;
+                }
+            }
+
+            switch (tier)
+            {
+                case BodyLodTier.T0_Full: c0++; break;
+                case BodyLodTier.T1_MidOrOptic: c1++; break;
+                case BodyLodTier.T2_FarVisible: c2++; break;
+                default: c3++; break;
+            }
+
+            ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, ref animThrottled, ref forcedHidden);
+        }
+
+        if (needPhysicsSyncForOpticWake)
+        {
+            // Ensure flushed hitboxes on newly optic-woken T3 targets are immediately synchronized with PhysX
+            Physics.SyncTransforms();
+        }
+
+        CountT0 = c0;
+        CountT1 = c1;
+        CountT2 = c2;
+        CountT3 = c3;
+        CountAnimThrottled = animThrottled;
+        CountCullingForcedHidden = forcedHidden;
+
+        // Periodically evict stale slots (dead / despawned AI)
+        if ((_frameCounter & 63) == 0)
+        {
+            PruneStaleSlots();
+        }
+    }
+
+    private static void ApplyToPlayer(
+        AiBodyState st,
+        BodyLodTier tier,
+        float dt,
+        bool stripAnimators,
+        bool disableFarTrigger,
+        T3AnimatorThrottleMode animMode,
+        bool syncCulling,
+        ref int animThrottled,
+        ref int forcedHidden)
+    {
+        var p = st.Player;
+
+        // 1. EnabledAnimators bitmask (natively respected by EFT.Player.VisualPass & FBBIKUpdate)
+        if (stripAnimators)
+        {
+            Player.EAnimatorMask desiredMask = tier switch
+            {
+                BodyLodTier.T0_Full => st.OrigEnabledAnimators,
+                BodyLodTier.T1_MidOrOptic => st.OrigEnabledAnimators & ~MaskStripFbbik,
+                _ => MaskT2T3
+            };
+
+            if (p.EnabledAnimators != desiredMask)
+            {
+                p.EnabledAnimators = desiredMask;
+            }
+        }
+        else if (p.EnabledAnimators != st.OrigEnabledAnimators)
+        {
+            p.EnabledAnimators = st.OrigEnabledAnimators;
+        }
+
+        // 2. TriggerColliderSearcher (saves ~0.435ms/frame on far AI)
+        bool shouldDisableTrigger = disableFarTrigger && tier != BodyLodTier.T0_Full;
+        if (shouldDisableTrigger != st.TriggerDisabledByUs)
+        {
+            SetTriggerSearcher(st, !shouldDisableTrigger);
+            st.TriggerDisabledByUs = shouldDisableTrigger;
+        }
+
+        // 3. Native C++ Animator Throttling (targets 10.63ms Black-Box)
+        // CRITICAL (proven by live M1b test): NEVER flip Animator.cullingMode back and forth against
+        // VisualPass (which writes CullUpdateTransforms every frame), because Unity C++ Animator::OnCullingModeChanged()
+        // costs ~90us/call! In ManualThrottle mode, disabling Animator.enabled stops C++ evaluation completely
+        // with ZERO cullingMode changes and ZERO OnCullingModeChanged thrashing.
+        EnsureAnimatorRefs(st);
+        bool wantManualThrottle =
+            animMode == T3AnimatorThrottleMode.ManualThrottle &&
+            st.BodyIsUnityWrapper &&
+            (tier == BodyLodTier.T3_OffscreenOrOccluded ||
+             (tier == BodyLodTier.T2_FarVisible && ModConfig.M1bT2AnimatorStrideFrames.Value > 1));
+
+        if (wantManualThrottle)
+        {
+            if (!st.AnimatorsDisabledByUs)
+            {
+                EngageManualAnimatorThrottle(st);
+            }
+
+            animThrottled++;
+            st.PendingAnimDt += dt;
+            if (st.RunAnimTickThisFrame && st.PendingAnimDt > 0.0001f)
+            {
+                float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                st.PendingAnimDt = 0f;
+                StepThrottledAnimators(st, stepDt);
+            }
+        }
+        else if (tier == BodyLodTier.T3_OffscreenOrOccluded && animMode == T3AnimatorThrottleMode.CullCompletely)
+        {
+            if (st.AnimatorsDisabledByUs)
+            {
+                DisengageManualAnimatorThrottle(st, flushPose: true);
+            }
+            ApplyDesiredCullingMode(st, AnimatorCullingMode.CullCompletely, AnimatorCullingMode.CullCompletely);
+            animThrottled++;
+        }
+        else
+        {
+            if (st.AnimatorsDisabledByUs)
+            {
+                DisengageManualAnimatorThrottle(st, flushPose: true);
+            }
+        }
+
+        // 4. OfflinePlayerCulling Mode sync
+        var bpc = st.LocalPlayer?.botPlayerCulling;
+        if (bpc != null)
+        {
+            if (syncCulling)
+            {
+                BasePlayerCulling.EMode targetMode;
+                if (st.InOpticFrustum)
+                {
+                    // Guard 1: guarantee optic targets at 200-400m are never hidden by EFT distance culling
+                    targetMode = BasePlayerCulling.EMode.Visible;
+                }
+                else if (tier == BodyLodTier.T3_OffscreenOrOccluded && st.IsOffscreenBoth)
+                {
+                    // Mathematically outside BOTH main & optic frustums -> force Renderer.forceRenderingOff=true
+                    targetMode = BasePlayerCulling.EMode.Hidden;
+                    forcedHidden++;
+                }
+                else
+                {
+                    // Visible, close, or wall-occluded (let EFT's own occlusion culler wake it immediately on peek!)
+                    targetMode = BasePlayerCulling.EMode.Auto;
+                }
+
+                if (!st.CullingForcedByUs || st.LastForcedCullingMode != targetMode || bpc.Mode != targetMode)
+                {
+                    bpc.SetMode(targetMode);
+                    st.LastForcedCullingMode = targetMode;
+                    st.CullingForcedByUs = targetMode != BasePlayerCulling.EMode.Auto;
+                }
+            }
+            else if (st.CullingForcedByUs)
+            {
+                bpc.SetMode(BasePlayerCulling.EMode.Auto);
+                st.CullingForcedByUs = false;
+                st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
+            }
+        }
+    }
+
+    // ==================== M1c HOOK QUERIES & WAKEUP GUARDS (ZERO-NATIVE FAST PATH) ====================
+
+    internal static bool ShouldSkipVisualPass(Player player)
+    {
+        if (!ModConfig.IsM1cActive || !ModConfig.M1cThrottleT3VisualPass.Value || player == null)
+            return false;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx))
+            return false;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied || st.Tier != BodyLodTier.T3_OffscreenOrOccluded || st.RunVisualPassThisFrame)
+            return false;
+
+        CountVisualPassSkippedThisFrame++;
+        return true;
+    }
+
+    internal static void OnVisualPassPostfix(Player player)
+    {
+        // Only maintain CullCompletely if user explicitly chose CullCompletely mode (not ManualThrottle).
+        // In ManualThrottle mode we intentionally do NOT mutate cullingMode to avoid OnCullingModeChanged thrashing!
+        if (!ModConfig.IsM1bActive || ModConfig.M1bT3AnimatorMode.Value != T3AnimatorThrottleMode.CullCompletely || player == null)
+            return;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx))
+            return;
+
+        var st = _slots[slotIdx];
+        if (st.Occupied && st.Tier == BodyLodTier.T3_OffscreenOrOccluded)
+        {
+            ApplyDesiredCullingMode(st, AnimatorCullingMode.CullCompletely, AnimatorCullingMode.CullCompletely);
+        }
+    }
+
+    internal static bool ShouldSkipPropUpdate(Player player)
+    {
+        if (!ModConfig.IsM1cActive || !ModConfig.M1cThrottleT3PropUpdate.Value || player == null)
+            return false;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx))
+            return false;
+
+        var st = _slots[slotIdx];
+        return st.Occupied && st.Tier == BodyLodTier.T3_OffscreenOrOccluded && !st.RunVisualPassThisFrame;
+    }
+
+    /// <summary>
+    /// Guard 2: Called in EFT.Player.ApplyShot Prefix. Promotes AI to T0 immediately BEFORE damage/flinch runs.
+    /// </summary>
+    internal static void OnApplyShotWakeup(Player player)
+    {
+        if (player == null || !RaidContext.IsInRaid) return;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx)) return;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied) return;
+
+        float now = Time.realtimeSinceStartup;
+        st.ForceWakeUntil = now + ModConfig.M1cHitWakeDurationSec.Value;
+        st.LastPromoteTime = now;
+
+        bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs;
+        st.Tier = BodyLodTier.T0_Full;
+        st.RunAnimTickThisFrame = true;
+        st.RunVisualPassThisFrame = true;
+
+        if (wasThrottled)
+        {
+            CountHitWakes++;
+            RestorePlayerToVanilla(st, flushAnimator: true);
+        }
+    }
+
+    /// <summary>
+    /// Guard 3: Called in EFT.LocalPlayer.OnDead Prefix. Fully restores AI before ragdoll & looting transition.
+    /// </summary>
+    internal static void OnPlayerDeadRestore(Player player)
+    {
+        if (player == null) return;
+
+        long key = player.Pointer.ToInt64();
+        if (!_ptrToSlot.TryGetValue(key, out int slotIdx)) return;
+
+        var st = _slots[slotIdx];
+        if (!st.Occupied) return;
+
+        try
+        {
+            RestorePlayerToVanilla(st, flushAnimator: true);
+        }
+        catch
+        {
+            // ignore during teardown
+        }
+
+        st.Occupied = false;
+        st.PtrKey = 0;
+        st.Player = null;
+        st.LocalPlayer = null;
+        st.BodyAnimator = null;
+        st.ArmsAnimator = null;
+        _ptrToSlot.Remove(key);
+    }
+
+    // ==================== LOW-LEVEL STATE HELPERS ====================
+
+    private static AiBodyState GetOrCreateSlot(long ptrKey, Player player)
+    {
+        if (_ptrToSlot.TryGetValue(ptrKey, out int existingIdx))
+        {
+            var existing = _slots[existingIdx];
+            existing.Player = player;
+            return existing;
+        }
+
+        for (int i = 0; i < Capacity; i++)
+        {
+            if (!_slots[i].Occupied)
+            {
+                var st = _slots[i];
+                st.Occupied = true;
+                st.PtrKey = ptrKey;
+                st.Player = player;
+                st.LocalPlayer = player.TryCast<LocalPlayer>();
+                st.BodyAnimator = null;
+                st.ArmsAnimator = null;
+                st.BodyIsUnityWrapper = false;
+                st.ArmsIsUnityWrapper = false;
+                st.HasCapturedOriginals = false;
+                st.Tier = BodyLodTier.T0_Full;
+                st.LastPromoteTime = Time.realtimeSinceStartup;
+                st.ForceWakeUntil = 0f;
+                st.RunAnimTickThisFrame = true;
+                st.RunVisualPassThisFrame = true;
+                st.TriggerDisabledByUs = false;
+                st.AnimatorsDisabledByUs = false;
+                st.CullingForcedByUs = false;
+                st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
+                st.PendingAnimDt = 0f;
+                _ptrToSlot[ptrKey] = i;
+                return st;
+            }
+        }
+
+        return null;
+    }
+
+    private static void CaptureOriginals(AiBodyState st)
+    {
+        try
+        {
+            st.OrigEnabledAnimators = st.Player.EnabledAnimators;
+            var tcs = st.Player._triggerColliderSearcher;
+            st.OrigTriggerEnabled = tcs == null || tcs.IsEnabled;
+            EnsureAnimatorRefs(st);
+            st.HasCapturedOriginals = true;
+        }
+        catch
+        {
+            st.OrigEnabledAnimators = Player.EAnimatorMask.Thirdperson | Player.EAnimatorMask.Arms |
+                                      Player.EAnimatorMask.Procedural | Player.EAnimatorMask.FBBIK |
+                                      Player.EAnimatorMask.IK;
+            st.OrigTriggerEnabled = true;
+            st.HasCapturedOriginals = true;
+        }
+    }
+
+    private static void EnsureAnimatorRefs(AiBodyState st)
+    {
+        if (st.BodyAnimator == null)
+        {
+            try
+            {
+                var ba = st.Player.BodyAnimatorCommon;
+                if (ba != null)
+                {
+                    st.BodyAnimator = ba;
+                    st.BodyIsUnityWrapper = ba.TryCast<UnityAnimatorWrapper>() != null;
+                }
+            }
+            catch { }
+        }
+
+        if (st.ArmsAnimator == null)
+        {
+            try
+            {
+                var aa = st.Player.GetArmsAnimatorCommon();
+                if (aa != null)
+                {
+                    st.ArmsAnimator = aa;
+                    st.ArmsIsUnityWrapper = aa.TryCast<UnityAnimatorWrapper>() != null;
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void EngageManualAnimatorThrottle(AiBodyState st)
+    {
+        try
+        {
+            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            {
+                if (!st.BodyAnimator.keepAnimatorControllerStateOnDisable)
+                    st.BodyAnimator.keepAnimatorControllerStateOnDisable = true;
+                st.BodyAnimator.enabled = false;
+            }
+
+            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
+                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            {
+                if (!st.ArmsAnimator.keepAnimatorControllerStateOnDisable)
+                    st.ArmsAnimator.keepAnimatorControllerStateOnDisable = true;
+                st.ArmsAnimator.enabled = false;
+            }
+
+            st.AnimatorsDisabledByUs = true;
+            st.PendingAnimDt = 0f;
+        }
+        catch
+        {
+            // Never allow animator toggle exception to leak
+        }
+    }
+
+    private static void StepThrottledAnimators(AiBodyState st, float stepDt)
+    {
+        try
+        {
+            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            {
+                st.BodyAnimator.Update(stepDt);
+            }
+
+            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
+                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            {
+                st.ArmsAnimator.Update(stepDt);
+            }
+        }
+        catch
+        {
+            // ignore if animator destroyed mid-frame
+        }
+    }
+
+    private static void DisengageManualAnimatorThrottle(AiBodyState st, bool flushPose)
+    {
+        try
+        {
+            float flushDt = flushPose ? Math.Min(st.PendingAnimDt, 0.25f) : 0f;
+            st.PendingAnimDt = 0f;
+
+            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            {
+                st.BodyAnimator.enabled = true;
+                if (flushPose)
+                {
+                    st.BodyAnimator.Update(flushDt);
+                }
+            }
+
+            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
+                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            {
+                st.ArmsAnimator.enabled = true;
+                if (flushPose)
+                {
+                    st.ArmsAnimator.Update(flushDt);
+                }
+            }
+
+            st.AnimatorsDisabledByUs = false;
+        }
+        catch
+        {
+            st.AnimatorsDisabledByUs = false;
+        }
+    }
+
+    private static void ApplyDesiredCullingMode(AiBodyState st, AnimatorCullingMode bodyMode, AnimatorCullingMode armsMode)
+    {
+        try
+        {
+            if (st.BodyAnimator != null && st.BodyAnimator.cullingMode != bodyMode)
+            {
+                st.BodyAnimator.cullingMode = bodyMode;
+            }
+
+            if (st.ArmsAnimator != null &&
+                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer) &&
+                st.ArmsAnimator.cullingMode != armsMode)
+            {
+                st.ArmsAnimator.cullingMode = armsMode;
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private static void SetTriggerSearcher(AiBodyState st, bool enabled)
+    {
+        try
+        {
+            if (st.LocalPlayer != null)
+            {
+                st.LocalPlayer.ToggleTriggerColliderSearcher(enabled);
+            }
+            else if (st.Player._triggerColliderSearcher != null)
+            {
+                st.Player._triggerColliderSearcher.IsEnabled = enabled;
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private static void RestorePlayerToVanilla(AiBodyState st, bool flushAnimator)
+    {
+        if (st.HasCapturedOriginals && st.Player != null)
+        {
+            if (st.Player.EnabledAnimators != st.OrigEnabledAnimators)
+            {
+                st.Player.EnabledAnimators = st.OrigEnabledAnimators;
+            }
+        }
+
+        if (st.TriggerDisabledByUs)
+        {
+            SetTriggerSearcher(st, st.OrigTriggerEnabled);
+            st.TriggerDisabledByUs = false;
+        }
+
+        if (st.AnimatorsDisabledByUs)
+        {
+            DisengageManualAnimatorThrottle(st, flushAnimator);
+        }
+        else if (ModConfig.M1bT3AnimatorMode.Value == T3AnimatorThrottleMode.CullCompletely)
+        {
+            ApplyDesiredCullingMode(st, AnimatorCullingMode.CullUpdateTransforms, AnimatorCullingMode.CullUpdateTransforms);
+        }
+
+        if (st.CullingForcedByUs)
+        {
+            var bpc = st.LocalPlayer?.botPlayerCulling;
+            if (bpc != null)
+            {
+                bpc.SetMode(BasePlayerCulling.EMode.Auto);
+            }
+            st.CullingForcedByUs = false;
+            st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
+        }
+    }
+
+    private static void PruneStaleSlots()
+    {
+        int cutoff = _frameCounter - 120;
+        for (int i = 0; i < Capacity; i++)
+        {
+            var st = _slots[i];
+            if (st.Occupied && st.LastSeenFrame < cutoff)
+            {
+                _ptrToSlot.Remove(st.PtrKey);
+                st.Occupied = false;
+                st.PtrKey = 0;
+                st.Player = null;
+                st.LocalPlayer = null;
+                st.BodyAnimator = null;
+                st.ArmsAnimator = null;
+                st.HasCapturedOriginals = false;
+            }
+        }
+    }
+}

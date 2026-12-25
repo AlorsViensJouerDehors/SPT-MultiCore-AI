@@ -1,26 +1,45 @@
 # SPT-MultiCore-AI
 
-面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的单进程多核 AI 性能优化插件（BepInEx 6 / `.NET 10`）。
+面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的纯运行时 BepInEx 6 IL2CPP 多核与帧率优化插件（`.NET 10` 单 DLL，零游戏核心文件修改、16 GB 内存友好、不粗暴冻结 AI 大脑）。
 
-> **核心定位**：不修改任何游戏源文件、不粗暴冻结 AI 生态、16 GB 内存友好，通过 **肉体层双视锥多线程 LOD + 原生裁剪（M1）**、**Unity Job System 异步批量物理射线（M2）** 与 **`.NET 10` 快照多核算力 + 原生异步寻路（M3）**，将 29 AI 场景的主线程开销从 `~16.6 ms` 压缩至 `4 ~ 6 ms`。
+---
 
-## 文档索引
+## 核心实测成果（Interchange 30 全活跃 AI，`MyAILimit = OFF`）
 
-- **前置实测报告**：[docs/00_Tarkov_AI_Bottleneck_Investigation.md](docs/00_Tarkov_AI_Bottleneck_Investigation.md)
-- **开发目标与实施路线图（M0–M3）**：[docs/01_MultiCore_Roadmap_M0_to_M3.md](docs/01_MultiCore_Roadmap_M0_to_M3.md)
-- **M0 实机实证与 M1 重校准报告**：[docs/02_M0_Empirical_Findings.md](docs/02_M0_Empirical_Findings.md)
-- **四路技术调研原始报告**：
-  - 路线 A（Unity Job 异步批量射线）：[docs/research/route_a_raycast_batch.md](docs/research/route_a_raycast_batch.md)
-  - 路线 B（DOD 快照 + 多核算力 & 寻路）：[docs/research/route_b_dod_and_navworld.md](docs/research/route_b_dod_and_navworld.md)
-  - 路线 C（Unity 6 并行 + `EFT.Player` 肉体层瘦身）：[docs/research/route_c_body_lod_and_threading.md](docs/research/route_c_body_lod_and_threading.md)
-  - 路线 D（双进程核拆分 / Headless 评估）：[docs/research/route_d_headless_process_split.md](docs/research/route_d_headless_process_split.md)
+| 里程碑 | 状态 | 立交桥 30 AI 实测表现（`Detailed` 33 钩子全开） | 核心收益 |
+| :--- | :---: | :--- | :--- |
+| **M0 基线与双探针** | ✅ `v0.1.0-m0` | `40.7 ~ 41.4 FPS` (`24.13 ~ 24.60 ms`, 1% Low `28.3~34.3`) | 建立闭环分层 Profiler 账本；证实 90.2% AI 开销位于肉体与原生 C++ 黑盒；`Probe-A` 批处理射线实测 **`9.97x` 加速**（100% 精度） |
+| **M1 双视锥并行 LOD + 动画瘦身** | ✅ `v0.2.0-m1` | **`73.8 FPS`**（稳态最高 **`78.7~83.2 FPS`**, 1% Low **`53.1~65.3`**，`13.56 ms`） | **净回收 `-10.57 ms`（`+78.3%` FPS，砍掉 63.2% 的 30-AI 总增耗）**；原生黑盒 `9.21 → 2.88 ms`；`Player.LateUpdate` `3.93 → 0.65 ms`；切 `HookTier=Off` 预计 `80~88 FPS` |
+| **M2 AI 残余黑盒 + 大脑错峰 + 异步射线** | 🔜 下一阶段 | 目标再回收 `2.5 ~ 3.5 ms` → **`90 ~ 105+ FPS`** | 逆向收割剩余 `2.88 ms` AI 黑盒、T3 非交战大脑/移动错峰降频、接入 Probe-A 异步射线平滑激战 1% Low |
+| **M3 0-AI 场景基础与散落物资优化** | 📋 已规划 | 目标再回收 `1.5 ~ 3.0 ms` → **`100 ~ 120+ FPS`（喂饱 GPU）** | 剖析 0-AI `7.40 ms` 地图底噪，专题优化散落物资（Loose Loot）渲染/阴影/物理碰撞体及非 AI 主线程热点 |
 
-## 当前状态
+---
 
-- [x] 前置瓶颈定位（A/B/C 实测拆账：大脑 `7.4ms` + 肉体 `9.2ms`）
-- [x] 四条技术路线程序集与引擎级实证调研
-- [x] M0–M3 实施路线图定稿与工程仓库初始化
-- [x] **M0**：闭环 Profiler + 引擎多核体检 + 双 API 冒烟探针（`v0.1.0-m0`，实测定位 90% 开销在肉体托管 `4.88ms` + 原生 C++ 黑盒 `10.63ms`，Probe-A 获 `9.97x` 加速 & `100%` 精度）
-- [ ] **M1**：肉体层双视锥并行 LOD + 原生 C++ 动画/剔除瘦身（主战场）
-- [ ] **M2**：原生 `RaycastCommand.ScheduleBatch` 异步物理射线管线
-- [ ] **M3**：`.NET 10` 快照并行算力 + 原生 `NavWorld` 异步寻路
+## 快速构建与部署
+
+```powershell
+dotnet build d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\SPT-MultiCore-AI.sln -c Release
+```
+
+构建成功后将自动部署 `SPTMultiCoreAI.dll` 与 `.pdb` 至 `BepInEx\plugins\SPTMultiCoreAI\`。
+
+---
+
+## 局内热键与配置（`BepInEx\config\com.spt.multicoreai.cfg`）
+
+- **`Insert`**：局内实时步进 M1 单变量阶段（`Off` → `M1a_Affinity` → `M1b_BodyLod` → `M1c_FullM1`），切回 `Off` 即时无损还原原版状态，并自动重置 120 帧采样窗口。
+- **`F6`**：循环切换 HUD 显示模式（`Hidden` / `Compact` / `Detailed`）。
+- **`F7`**：全局暂停/恢复插件与统计。
+- **`F8`**：立即导出最近一个完整的 **120 帧**闭环 Markdown 报告与 CSV 至 `SPT-MultiCore-AI\logs\`（HUD 显示 `[120f READY]` 即可随时按）。
+- **`RightAlt + F6 / F7 / F8 / F9`**：手动重跑 `EngineAudit` / `Probe-A` / `Probe-B1` / `Probe-B2`。
+- **`HookTier`**（需重启生效）：日常游玩建议保持默认 **`Off`**（零 Profiler Harmony 钩子开销，HUD 仍实时显示精确 FPS 与 1% Low）；做细项拆账时可切回 `Detailed`。
+
+---
+
+## 工程文档索引
+
+- [00_Tarkov_AI_Bottleneck_Investigation.md](docs/00_Tarkov_AI_Bottleneck_Investigation.md) — 初始瓶颈摸底调研
+- [01_MultiCore_Roadmap_M0_to_M3.md](docs/01_MultiCore_Roadmap_M0_to_M3.md) — 原始 M0–M3 多核路线图
+- [02_M0_Empirical_Findings.md](docs/02_M0_Empirical_Findings.md) — M0 实机实证账本与双探针结论
+- [03_M1_Pre_Reverse_Engineering.md](docs/03_M1_Pre_Reverse_Engineering.md) — M1-Pre `GameAssembly.dll` 原生反汇编报告
+- [04_M1_Empirical_Report.md](docs/04_M1_Empirical_Report.md) — M1 实机复盘（`41.4 → 73.8 FPS`）与重校准 M2 / M3 路线图

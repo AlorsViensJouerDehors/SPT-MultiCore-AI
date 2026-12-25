@@ -26,9 +26,13 @@ internal enum ProfileSlot
     Body_LateUpdate,
     Body_LocalSceneIkBatch,
 
-    // Body Children (AI-only)
+    // Body Children (AI-only + static LateUpdate batch stages)
     Body_ManualUpdate,
     Body_ComplexUpdate,
+    Body_VisualPass,
+    Body_PropUpdate,
+    Body_IkFullBodyStage,
+    Body_FovBatch,
     Body_FBBIKUpdate,
     Body_BodyUpdate,
     Body_ArmsUpdate,
@@ -95,11 +99,15 @@ internal static class ProfileSlotRegistry
         // Body Children
         new(ProfileSlot.Body_ManualUpdate, "LocalPlayer(AI).ManualUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
         new(ProfileSlot.Body_ComplexUpdate, "Player(AI).ComplexUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
-        new(ProfileSlot.Body_FBBIKUpdate, "Player(AI).FBBIKUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
-        new(ProfileSlot.Body_BodyUpdate, "Player(AI).BodyUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_VisualPass, "Player(AI).VisualPass", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_PropUpdate, "Player(AI).PropUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_IkFullBodyStage, "IkBatchScheduler.ExecuteFullBodyStage", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_FovBatch, "Player.ExecuteLocalSceneFovBatch", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_FBBIKUpdate, "Player(AI).FBBIKUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
+        new(ProfileSlot.Body_BodyUpdate, "Player(AI).BodyUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Body_ArmsUpdate, "Player(AI).ArmsUpdate+Late", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
-        new(ProfileSlot.Body_HealthUpdate, "Player(AI).HealthControllerUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
-        new(ProfileSlot.Body_TriggerSearcher, "Player(AI).UpdateTriggerColliderSearcher", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
+        new(ProfileSlot.Body_HealthUpdate, "Player(AI).HealthControllerUpdate", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
+        new(ProfileSlot.Body_TriggerSearcher, "Player(AI).UpdateTriggerColliderSearcher", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 2),
         new(ProfileSlot.Body_Audio, "Player(AI).AudioUpdates", SlotCategory.BodyChild, ProfilerHookTier.Detailed, 1),
     };
 }

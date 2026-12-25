@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using UnityEngine;
 
@@ -21,6 +22,8 @@ public class RuntimeBehaviour : MonoBehaviour
     {
         RaidContext.OnRaidEnter -= HandleRaidEnter;
         RaidContext.OnRaidExit -= HandleRaidExit;
+        BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
+        AffinityTuner.ShutdownAndRestore();
         ProbeARaycastBatch.AbortAndDispose("RuntimeBehaviour.OnDestroy");
         ProbeBNavWorld.AbortAndDispose("RuntimeBehaviour.OnDestroy");
         RaidContext.ForceExitRaid("RuntimeBehaviour.OnDestroy");
@@ -29,15 +32,19 @@ public class RuntimeBehaviour : MonoBehaviour
     private void HandleRaidEnter()
     {
         _auditCompletedThisRaid = false;
-        HierarchicalProfiler.ResetWindow();
+        BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
+        AffinityTuner.ApplyCurrentPolicy("OnRaidEnter");
+        HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+        ProfilerHud.NotifyToast($"Raid started | M1Stage={ModConfig.M1Stage.Value} (Press {ModConfig.CycleM1StageKey.Value} to step M1a->M1b->M1c)", 8.0f);
     }
 
     private void HandleRaidExit()
     {
         _auditCompletedThisRaid = false;
+        BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
         ProbeARaycastBatch.AbortAndDispose("OnRaidExit");
         ProbeBNavWorld.AbortAndDispose("OnRaidExit");
-        HierarchicalProfiler.ResetWindow();
+        HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
     }
 
     private void Update()
@@ -64,7 +71,10 @@ public class RuntimeBehaviour : MonoBehaviour
             return;
         }
 
-        // Auto-run EngineAudit once after first bots spawn and stabilize
+        // Phase 1: Snapshot AI & Dual-Frustum and dispatch .NET 10 background LOD worker early
+        BodyLodController.BeginFrameUpdate();
+
+        // Overlap auto-audit and probes with background LOD evaluation
         if (!_auditCompletedThisRaid &&
             ModConfig.AutoRunEngineAudit.Value &&
             RaidContext.HasSeenBotsThisRaid &&
@@ -74,9 +84,11 @@ public class RuntimeBehaviour : MonoBehaviour
             EngineAudit.RunAndSave("Auto");
         }
 
-        // Advance active multi-frame probes
         ProbeARaycastBatch.Tick();
         ProbeBNavWorld.Tick();
+
+        // Phase 2: Join .NET 10 worker and apply lightweight main-thread Body LOD state transitions
+        BodyLodController.EndFrameApply();
     }
 
     private void HandleHotkeys()
@@ -114,6 +126,21 @@ public class RuntimeBehaviour : MonoBehaviour
                 return;
             }
 
+            if (Input.GetKeyDown(ModConfig.CycleM1StageKey.Value))
+            {
+                M1StagePreset next = ModConfig.M1Stage.Value switch
+                {
+                    M1StagePreset.Off => M1StagePreset.M1a_Affinity,
+                    M1StagePreset.M1a_Affinity => M1StagePreset.M1b_BodyLod,
+                    M1StagePreset.M1b_BodyLod => M1StagePreset.M1c_FullM1,
+                    _ => M1StagePreset.Off
+                };
+                ModConfig.M1Stage.Value = next;
+                // SettingChanged handler triggers AffinityTuner, restores vanilla if Off/M1a, and resets Profiler window
+                ProfilerHud.NotifyToast($"M1 Stage -> {next} ({AffinityTuner.StatusShort}) | Window reset");
+                Plugin.LogSource.LogInfo($"[M1 Stage] Switched -> {next} ({ModConfig.ActiveM1SummaryTag()})");
+            }
+
             if (Input.GetKeyDown(ModConfig.CycleHudKey.Value))
             {
                 ModConfig.HudMode.Value = ModConfig.HudMode.Value switch
@@ -129,8 +156,7 @@ public class RuntimeBehaviour : MonoBehaviour
             if (Input.GetKeyDown(ModConfig.ToggleRuntimeKey.Value))
             {
                 ModConfig.RuntimeActive.Value = !ModConfig.RuntimeActive.Value;
-                HierarchicalProfiler.ResetWindow();
-                ProfilerHud.ForceRefresh();
+                ProfilerHud.NotifyToast($"RuntimeActive -> {ModConfig.RuntimeActive.Value}");
                 Plugin.LogSource.LogInfo($"[Runtime] Active -> {ModConfig.RuntimeActive.Value}");
             }
 
@@ -143,7 +169,7 @@ public class RuntimeBehaviour : MonoBehaviour
                 }
 
                 var snap = HierarchicalProfiler.GetLatestOrCurrentSnapshot();
-                string path = ProfilerReportWriter.WriteProfilerSnapshot(snap, "ManualF8");
+                string path = ProfilerReportWriter.WriteProfilerSnapshot(snap, $"ManualF8_{ModConfig.M1Stage.Value}");
                 ProfilerHud.NotifyToast($"Report saved -> {System.IO.Path.GetFileName(path)}");
             }
         }

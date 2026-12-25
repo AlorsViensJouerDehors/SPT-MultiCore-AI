@@ -27,14 +27,16 @@ public enum M1StagePreset
     M1c_FullM1 = 3,
     M2a_BrainThrottle = 4,
     M2b_SimBodyThrottle = 5,
-    M2c_FullM2 = 6
+    M2c_FullM2 = 6,
+    M3_FullM3 = 7
 }
 
 public enum T3AnimatorThrottleMode
 {
     Off = 0,
     CullCompletely = 1,
-    ManualThrottle = 2
+    ManualThrottle = 2,
+    NativeBatchPulse = 3
 }
 
 internal static class ModConfig
@@ -67,6 +69,7 @@ internal static class ModConfig
     internal static ConfigEntry<KeyCode> ProbeAKey;
     internal static ConfigEntry<KeyCode> ProbeBKey;
     internal static ConfigEntry<KeyCode> ProbeBOffThreadKey;
+    internal static ConfigEntry<KeyCode> CycleWorkersKey;
 
     // 5. Probes (M0)
     internal static ConfigEntry<int> ProbeARayCount;
@@ -125,6 +128,29 @@ internal static class ModConfig
     internal static ConfigEntry<int> M2cMinRaysToSchedule;
     internal static ConfigEntry<int> M2cMinCommandsPerJob;
 
+    // 11. M3: WPR-Backed Surgical Optimizations (Zero AI IQ Loss)
+    internal static ConfigEntry<bool> M3aEnable;
+    internal static ConfigEntry<bool> M3aKeepT2NativeParallel;
+    internal static ConfigEntry<bool> M3aSkipT3ArmsAnimator;
+    internal static ConfigEntry<bool> M3aUseNativeBatchPulse;
+
+    internal static ConfigEntry<bool> M3bEnable;
+    internal static ConfigEntry<int> M3bJobWorkerCount;
+
+    internal static ConfigEntry<bool> M3cEnable;
+    internal static ConfigEntry<float> M3cNeighbourCacheMarginMeters;
+    internal static ConfigEntry<float> M3cNeighbourCacheMaxAgeSec;
+    internal static ConfigEntry<bool> M3cCacheMainPlayer;
+
+    internal static ConfigEntry<bool> M3dEnable;
+    internal static ConfigEntry<float> M3dCanStandCacheMaxAgeSec;
+    internal static ConfigEntry<float> M3dCanStandCacheMaxDriftMeters;
+
+    internal static ConfigEntry<bool> M3eEnable;
+    internal static ConfigEntry<float> M3eHostilityIntervalSec;
+
+    internal static ConfigEntry<bool> M3fEnable;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1a_Affinity && M1aEnable.Value;
@@ -136,13 +162,23 @@ internal static class ModConfig
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1cEnable.Value;
 
     internal static bool IsM2aBrainActive =>
-        IsM1cActive && M1Stage.Value >= M1StagePreset.M2a_BrainThrottle && M2aEnable.Value;
+        IsM1cActive && M1Stage.Value >= M1StagePreset.M2a_BrainThrottle && M1Stage.Value <= M1StagePreset.M2c_FullM2 && M2aEnable.Value;
 
     internal static bool IsM2bSimBodyActive =>
-        IsM2aBrainActive && M1Stage.Value >= M1StagePreset.M2b_SimBodyThrottle && M2bEnable.Value;
+        IsM2aBrainActive && M1Stage.Value >= M1StagePreset.M2b_SimBodyThrottle && M1Stage.Value <= M1StagePreset.M2c_FullM2 && M2bEnable.Value;
 
     internal static bool IsM2cAsyncVisionActive =>
-        IsM1cActive && M1Stage.Value >= M1StagePreset.M2c_FullM2 && M2cEnable.Value;
+        IsM1cActive && M1Stage.Value == M1StagePreset.M2c_FullM2 && M2cEnable.Value;
+
+    internal static bool IsM3Active =>
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M3_FullM3;
+
+    internal static bool IsM3aActive => IsM3Active && M3aEnable.Value;
+    internal static bool IsM3bActive => IsM3Active && M3bEnable.Value;
+    internal static bool IsM3cActive => IsM3Active && M3cEnable.Value;
+    internal static bool IsM3dActive => IsM3Active && M3dEnable.Value;
+    internal static bool IsM3eActive => IsM3Active && M3eEnable.Value;
+    internal static bool IsM3fActive => IsM3Active && M3fEnable.Value;
 
     internal static string ActiveM1SummaryTag()
     {
@@ -152,7 +188,16 @@ internal static class ModConfig
         }
 
         string tag = M1Stage.Value.ToString();
-        if (IsM2aBrainActive)
+        if (IsM3Active)
+        {
+            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}";
+            if (IsM3aActive) tag += M3aUseNativeBatchPulse.Value ? "_BatchAnim" : "_SyncAnim";
+            if (IsM3cActive) tag += "_PhyC";
+            if (IsM3dActive) tag += "_PoseC";
+            if (IsM3eActive) tag += "_Host4Hz";
+            if (IsM3fActive) tag += "_WpnF";
+        }
+        else if (IsM2aBrainActive)
         {
             tag += $"_S{M2SimStrideFrames.Value}";
             if (IsM2bSimBodyActive) tag += "_BodyDt";
@@ -184,8 +229,8 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.M1c_FullM1,
-            "优化阶段档位（默认 M1c_FullM1：零呆滞满血 AI 大脑 + 无损 16 核与双视锥躯体/动画 LOD；局内按 Insert 步进 A/B，切回 Off 即时无损还原）");
+            M1StagePreset.M3_FullM3,
+            "优化阶段档位（默认 M3_FullM3：100% 满血 AI 大脑 + 无损 M1c + M3a~f WPR 原生手术优化；局内按 Insert 在 Off -> M1c_FullM1 -> M3_FullM3 之间无损 A/B 切换）");
 
         ReportOutputDir = config.Bind(
             "1. General",
@@ -311,6 +356,12 @@ internal static class ModConfig
             "ProbeBOffThreadKey",
             KeyCode.F9,
             "组合键 [ProbeModifierKey + 此键] 触发 Probe-B2（NavWorld .NET 10 后台线程并发安全测试）");
+
+        CycleWorkersKey = config.Bind(
+            "4. Hotkeys",
+            "CycleWorkersKey",
+            KeyCode.F10,
+            "组合键 [ProbeModifierKey + 此键] 局内实时循环切换 M3b JobWorkerCount（7 -> 6 -> 8 -> 11 -> 15）并重置 120 帧窗口，便于同点位压测甜点线程数");
 
         // === 5. Probes (M0) ===
         ProbeARayCount = config.Bind(
@@ -589,5 +640,104 @@ internal static class ModConfig
             "MinCommandsPerJob",
             4,
             new ConfigDescription("RaycastCommand.ScheduleBatch minCommandsPerJob 粒度", new AcceptableValueRange<int>(1, 32)));
+
+        // === 11. M3: WPR-Backed Surgical Optimizations (Zero AI IQ Loss) ===
+        M3aEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3aEnable",
+            true,
+            "启用 M3a 动画并行批处理修复（WPR 实测原 StepThrottledAnimators 主线程同步阻塞高达 9.2%）");
+
+        M3aKeepT2NativeParallel = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3aKeepT2NativeParallel",
+            true,
+            "M3a：让 T2 远距可见 AI 留在 Unity 原生多核并行 DirectorUpdateAnimation 管线（比主线程同步 ManualThrottle 快 2.5 倍且动画更丝滑）");
+
+        M3aSkipT3ArmsAnimator = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3aSkipT3ArmsAnimator",
+            false,
+            "【默认关闭】对 T3 AI 停跑 ArmsAnimator 会导致霰弹枪 Scav 装弹时丢失 UtilityOperationEvent 并刷红字报错，切勿开启");
+
+        M3aUseNativeBatchPulse = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3aUseNativeBatchPulse",
+            false,
+            "【实验项，默认关闭】T3 BodyAnimator 改用单帧 enabled=true/false 脉冲（每帧频繁触发 Unity Animator::AddToManager 重绑，可能抵消 M3c~f 收益；默认保持 M1b 低开销 ManualThrottle）");
+
+        M3bEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3bEnable",
+            true,
+            "启用 M3b JobWorkerCount 黄金甜点调优（保持 0xFFFF 全 16 线程亲和性，消除 W=15 引发的每秒 1.54 万次内核唤醒风暴）");
+
+        M3bJobWorkerCount = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3bJobWorkerCount",
+            8,
+            new ConfigDescription(
+                "M3b Unity JobWorkerCount 目标值（默认 8，8C/16T 实测零抖动甜点；0=自动；局内按 RightAlt+F10 可在 7/6/8/11/15 间实时循环实测）",
+                new AcceptableValueRange<int>(0, 32)));
+
+        M3cEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3cEnable",
+            true,
+            "启用 M3c BSG 物理邻居缓存与 4合1 get_bounds() 修复（SimpleCharacterController.UpdateNeighboursColliders 2.5% + ColliderExtrusion.RefreshNeighbours 4.7%）");
+
+        M3cNeighbourCacheMarginMeters = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3cNeighbourCacheMarginMeters",
+            0.45f,
+            new ConfigDescription("M3c 邻居检索球保守外扩安全余量 (m)（满足三角不等式严格超集 + 满容自动回退，零穿模）", new AcceptableValueRange<float>(0.10f, 1.0f)));
+
+        M3cNeighbourCacheMaxAgeSec = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3cNeighbourCacheMaxAgeSec",
+            0.10f,
+            new ConfigDescription("M3c 物理邻居缓存最大有效年龄 (s)（默认 0.10s = 10Hz 刷新，兼顾高命中率与动态门/障碍物实时性）", new AcceptableValueRange<float>(0.02f, 0.25f)));
+
+        M3cCacheMainPlayer = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3cCacheMainPlayer",
+            false,
+            "M3c 是否也对主玩家启用 SimpleCharacterController 邻居位移缓存（默认 false：主玩家仅应用 4合1 get_bounds 修复以保持 100% 逐子步原生手感）");
+
+        M3dEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3dEnable",
+            true,
+            "启用 M3d MovementContext.CanStandAt AI 位置+高度单调空间缓存（WPR 实测 BotMover 渐近蹲起每帧空跑 OverlapBoxNonAlloc 占主线程 3.8%；仅对 AI 生效，主玩家完全不干预）");
+
+        M3dCanStandCacheMaxAgeSec = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3dCanStandCacheMaxAgeSec",
+            0.16f,
+            new ConfigDescription("M3d AI CanStandAt 空间缓存最大有效年龄 (s)", new AcceptableValueRange<float>(0.04f, 0.50f)));
+
+        M3dCanStandCacheMaxDriftMeters = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3dCanStandCacheMaxDriftMeters",
+            0.15f,
+            new ConfigDescription("M3d AI CanStandAt 位移超过此阈值 (m) 立即失效重算", new AcceptableValueRange<float>(0.05f, 0.50f)));
+
+        M3eEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3eEnable",
+            true,
+            "启用 M3e BotGroupHostility.UpdateHostilityStatusForAllPlayers 错峰 4Hz + 事件零延迟标脏（WPR 实测每帧 LINQ 占主线程 3.7%，交火/死亡/刷人时 0 帧立刻重算）");
+
+        M3eHostilityIntervalSec = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3eHostilityIntervalSec",
+            0.25f,
+            new ConfigDescription("M3e 静态无事件时同一 AI 小队阵营敌对判定最小刷新间隔 (s)（默认 0.25s = 4Hz，受击/击杀/人数变化立即 0 帧刷新）", new AcceptableValueRange<float>(0.05f, 1.0f)));
+
+        M3fEnable = config.Bind(
+            "11. M3 (WPR Surgical)",
+            "M3fEnable",
+            true,
+            "启用 M3f FirearmController.WeaponOverlapping 远距 AI 守卫（WPR 实测 1.0%；主玩家与 T0 近战 AI 保持 100% 满帧，T1/T2/T3 远距非收枪 AI 跳过多余射线）");
     }
 }

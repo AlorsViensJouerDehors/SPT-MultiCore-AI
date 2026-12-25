@@ -5,6 +5,7 @@ using System.Text;
 using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Surgical;
 
 namespace SPTMultiCoreAI.Diagnostics;
 
@@ -66,6 +67,7 @@ internal static class ProfilerReportWriter
         sb.AppendLine($"- **Scene**: `{s.SceneName}` | **Frames Sampled**: `{s.SampleFrames}`");
         sb.AppendLine($"- **Optimization Stage**: `{ModConfig.M1Stage.Value}` (`{s.M1StageTag}`) | **Affinity**: `{AffinityTuner.StatusShort}`");
         sb.AppendLine($"- **LOD Avg Distribution**: `T0={s.AvgT0:F1}` | `T1={s.AvgT1:F1}` | `T2={s.AvgT2:F1}` | `T3={s.AvgT3:F1}` | `SimThrottled={BodyLodController.CountM2SimThrottled}` | `OpticWakes={BodyLodController.CountOpticWakes}` | `HitWakes={BodyLodController.CountHitWakes}` | `HearWakes={BodyLodController.CountHearWakes}`");
+        sb.AppendLine($"- **M3 Surgical**: `{SurgicalOptimizations.BuildHudStatusLine()}` (`CC={SurgicalOptimizations.CcCacheHits}/{SurgicalOptimizations.CcCallsTotal}`, `Ext={SurgicalOptimizations.ExtCacheHits}/{SurgicalOptimizations.ExtCallsTotal}`, `Pose={SurgicalOptimizations.CanStandCacheHits}/{SurgicalOptimizations.CanStandCallsTotal}`, `Host={SurgicalOptimizations.HostilitySkipped}/{SurgicalOptimizations.HostilityCallsTotal}`, `Wpn={SurgicalOptimizations.WeaponOverlapSkipped}/{SurgicalOptimizations.WeaponOverlapCallsTotal}`)");
         sb.AppendLine($"- **M2c AsyncVision**: `Queries={AsyncVisionBatcher.TotalQueries}` | `CacheHits={AsyncVisionBatcher.TotalCacheHits}` (`{AsyncVisionBatcher.CacheHitRatePct:F1}%`) | `SyncFallbacks={AsyncVisionBatcher.TotalSyncFallbacks}` | `Batches={AsyncVisionBatcher.TotalBatchesScheduled}`");
         sb.AppendLine($"- **HookTier**: `{s.HookTier}` (`{s.AttachedHooks}/{s.AttemptedHooks}` profiler hooks) | **Total Hook Calls/Frame**: `{s.TotalHookCallsPerFrame:F1}`");
         sb.AppendLine($"- **AI Avg Counts**: `Alive={s.AvgAliveAi:F1}` | `Combat={s.AvgCombatAi:F1}` | `StandByPaused={s.AvgPausedAi:F1}` | `CulledHidden={s.AvgCulledAi:F1}`");

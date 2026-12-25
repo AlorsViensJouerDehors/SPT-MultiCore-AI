@@ -3,6 +3,7 @@ using System.Text;
 using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.Diagnostics;
@@ -102,7 +103,12 @@ internal static class ProfilerHud
             lines++;
             sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | SimThr={BodyLodController.CountM2SimThrottled} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (O:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes}/S:{BodyLodController.CountHearWakes})");
             lines++;
-            sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms | AsyncVis={AsyncVisionBatcher.TotalCacheHits}/{AsyncVisionBatcher.TotalQueries} ({AsyncVisionBatcher.CacheHitRatePct:F0}%)");
+            if (ModConfig.IsM3Active)
+            {
+                sb.AppendLine(SurgicalOptimizations.BuildHudStatusLine());
+                lines++;
+            }
+            sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms");
             lines++;
 
             if (ModConfig.HudMode.Value == HudDisplayMode.Detailed)

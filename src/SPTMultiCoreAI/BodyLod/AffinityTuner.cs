@@ -130,14 +130,27 @@ internal static class AffinityTuner
 
     private static int ResolveDesiredJobWorkerCount(int activeCores, int maxWorkers)
     {
+        // M3b: sweet-spot worker count while keeping full 0xFFFF logical core affinity
+        // Eliminates the 15,406 wakes/sec WakeByAddress kernel storm measured on W=15.
+        if (ModConfig.IsM3bActive)
+        {
+            int m3Workers = ModConfig.M3bJobWorkerCount.Value;
+            if (m3Workers <= 0)
+            {
+                int physApprox = Math.Max(4, SystemLogicalCores / 2);
+                m3Workers = Math.Clamp(physApprox - 1, 4, Math.Min(8, maxWorkers));
+            }
+            return Math.Clamp(m3Workers, 1, Math.Max(1, maxWorkers));
+        }
+
         int configured = ModConfig.M1aJobWorkerCount.Value;
         if (configured > 0)
         {
             return Math.Clamp(configured, 1, Math.Max(1, maxWorkers));
         }
 
-        // Auto mode: only clamp down when OS affinity is restricted (e.g. 0x5555 = 8 cores);
-        // when all logical cores are available (e.g. 16T), keep max workers (activeCores - 1) so Unity Burst/Jobs stay saturated.
+        // Auto mode for M1a..M2c: only clamp down when OS affinity is restricted (e.g. 0x5555 = 8 cores);
+        // when all logical cores are available (e.g. 16T), keep max workers (activeCores - 1).
         if (activeCores <= 0) activeCores = Environment.ProcessorCount;
         int autoTarget = activeCores < SystemLogicalCores
             ? Math.Max(2, activeCores - 1)

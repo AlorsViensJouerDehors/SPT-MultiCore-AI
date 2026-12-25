@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using AnimationSystem;
 using EFT;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.BodyLod;
@@ -39,8 +40,12 @@ internal static class BodyLodController
         public long AgentPtrKey;
         public IAnimator BodyAnimator;
         public IAnimator ArmsAnimator;
+        public UnityAnimatorWrapper BodyWrapper;
+        public UnityAnimatorWrapper ArmsWrapper;
         public bool BodyIsUnityWrapper;
         public bool ArmsIsUnityWrapper;
+        public float OrigBodySpeed;
+        public bool PulsedBodyThisFrame;
 
         // Captured vanilla originals for lossless restore
         public Player.EAnimatorMask OrigEnabledAnimators;
@@ -52,6 +57,7 @@ internal static class BodyLodController
 
         // Live LOD state
         public BodyLodTier Tier;
+        public Vector3 LastPos;
         public float Distance;
         public bool InMainFrustum;
         public bool InOpticFrustum;
@@ -138,6 +144,10 @@ internal static class BodyLodController
             s.SimpleCC = null;
             s.BodyAnimator = null;
             s.ArmsAnimator = null;
+            s.BodyWrapper = null;
+            s.ArmsWrapper = null;
+            s.OrigBodySpeed = 1f;
+            s.PulsedBodyThisFrame = false;
             s.HasCapturedOriginals = false;
             s.HasCapturedCcOriginals = false;
             s.TriggerDisabledByUs = false;
@@ -262,6 +272,7 @@ internal static class BodyLodController
             }
 
             Vector3 pos = p.Position;
+            st.LastPos = pos;
             bool isCombat = false;
             var bot = p.AIData?.BotOwner;
             if (bot != null)
@@ -471,13 +482,19 @@ internal static class BodyLodController
         // costs ~90us/call! In ManualThrottle mode, disabling Animator.enabled stops C++ evaluation completely
         // with ZERO cullingMode changes and ZERO OnCullingModeChanged thrashing.
         EnsureAnimatorRefs(st);
-        bool wantManualThrottle =
-            animMode == T3AnimatorThrottleMode.ManualThrottle &&
+        bool m3aActive = ModConfig.IsM3aActive;
+        bool allowT2Throttle = !(m3aActive && ModConfig.M3aKeepT2NativeParallel.Value) &&
+                               ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
+        bool useBatchPulse = m3aActive && ModConfig.M3aUseNativeBatchPulse.Value;
+        bool skipT3Arms = m3aActive && ModConfig.M3aSkipT3ArmsAnimator.Value;
+
+        bool wantThrottle =
+            (animMode == T3AnimatorThrottleMode.ManualThrottle || animMode == T3AnimatorThrottleMode.NativeBatchPulse) &&
             st.BodyIsUnityWrapper &&
             (tier == BodyLodTier.T3_OffscreenOrOccluded ||
-             (tier == BodyLodTier.T2_FarVisible && ModConfig.M1bT2AnimatorStrideFrames.Value > 1));
+             (tier == BodyLodTier.T2_FarVisible && allowT2Throttle));
 
-        if (wantManualThrottle)
+        if (wantThrottle)
         {
             if (!st.AnimatorsDisabledByUs)
             {
@@ -486,11 +503,40 @@ internal static class BodyLodController
 
             animThrottled++;
             st.PendingAnimDt += dt;
-            if (st.RunAnimTickThisFrame && st.PendingAnimDt > 0.0001f)
+
+            bool pulseMode = useBatchPulse || animMode == T3AnimatorThrottleMode.NativeBatchPulse;
+            if (pulseMode)
             {
-                float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
-                st.PendingAnimDt = 0f;
-                StepThrottledAnimators(st, stepDt);
+                // M3a NativeBatchPulse: let Unity evaluate active T3 BodyAnimators in ONE parallel Job wave
+                // during PreLateUpdate.DirectorUpdateAnimation instead of serial Main-Thread Animator.Update(dt)!
+                if (st.RunAnimTickThisFrame && st.PendingAnimDt > 0.0001f)
+                {
+                    float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                    st.PendingAnimDt = 0f;
+                    PulseBodyAnimatorForParallelBatch(st, stepDt, dt);
+                    if (!skipT3Arms && tier != BodyLodTier.T3_OffscreenOrOccluded)
+                    {
+                        StepArmsAnimatorOnly(st, stepDt);
+                    }
+                }
+                else if (st.PulsedBodyThisFrame)
+                {
+                    EndBodyAnimatorPulse(st);
+                }
+            }
+            else
+            {
+                if (st.PulsedBodyThisFrame)
+                {
+                    EndBodyAnimatorPulse(st);
+                }
+
+                if (st.RunAnimTickThisFrame && st.PendingAnimDt > 0.0001f)
+                {
+                    float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                    st.PendingAnimDt = 0f;
+                    StepThrottledAnimators(st, stepDt, stepArms: !(skipT3Arms && tier == BodyLodTier.T3_OffscreenOrOccluded));
+                }
             }
         }
         else if (tier == BodyLodTier.T3_OffscreenOrOccluded && animMode == T3AnimatorThrottleMode.CullCompletely)
@@ -588,7 +634,24 @@ internal static class BodyLodController
         }
     }
 
-    // ==================== M1c HOOK QUERIES & WAKEUP GUARDS (ZERO-NATIVE FAST PATH) ====================
+    // ==================== M1c / M3 HOOK QUERIES & WAKEUP GUARDS (ZERO-NATIVE FAST PATH) ====================
+
+    internal static bool TryGetTrackedState(long ptrKey, out BodyLodTier tier, out Vector3 lastPos)
+    {
+        if (_ptrToSlot.TryGetValue(ptrKey, out int slotIdx))
+        {
+            var st = _slots[slotIdx];
+            if (st.Occupied)
+            {
+                tier = st.Tier;
+                lastPos = st.LastPos;
+                return true;
+            }
+        }
+        tier = BodyLodTier.T0_Full;
+        lastPos = default;
+        return false;
+    }
 
     internal static bool ShouldSkipVisualPass(Player player)
     {
@@ -646,6 +709,9 @@ internal static class BodyLodController
     /// </summary>
     internal static void OnApplyShotWakeup(Player player)
     {
+        // M3e: Any gunshot hit immediately invalidates hostility caches so scav/boss aggro reacts in 0 frames!
+        SurgicalOptimizations.MarkAllHostilityDirty();
+
         if (player == null || !RaidContext.IsInRaid) return;
 
         long key = player.Pointer.ToInt64();
@@ -838,6 +904,9 @@ internal static class BodyLodController
     /// </summary>
     internal static void OnPlayerDeadRestore(Player player)
     {
+        // M3e: Any player/bot death immediately invalidates hostility caches (e.g. traitor scav / boss death)
+        SurgicalOptimizations.MarkAllHostilityDirty();
+
         if (player == null) return;
 
         long key = player.Pointer.ToInt64();
@@ -884,8 +953,12 @@ internal static class BodyLodController
                 st.SimpleCC = null;
                 st.BodyAnimator = null;
                 st.ArmsAnimator = null;
+                st.BodyWrapper = null;
+                st.ArmsWrapper = null;
                 st.BodyIsUnityWrapper = false;
                 st.ArmsIsUnityWrapper = false;
+                st.OrigBodySpeed = 1f;
+                st.PulsedBodyThisFrame = false;
                 st.HasCapturedOriginals = false;
                 st.HasCapturedCcOriginals = false;
                 st.Tier = BodyLodTier.T0_Full;
@@ -961,6 +1034,10 @@ internal static class BodyLodController
         st.SimpleCC = null;
         st.BodyAnimator = null;
         st.ArmsAnimator = null;
+        st.BodyWrapper = null;
+        st.ArmsWrapper = null;
+        st.OrigBodySpeed = 1f;
+        st.PulsedBodyThisFrame = false;
         st.HasCapturedOriginals = false;
         st.HasCapturedCcOriginals = false;
         st.CcStepScaledByUs = false;
@@ -1001,7 +1078,13 @@ internal static class BodyLodController
                 if (ba != null)
                 {
                     st.BodyAnimator = ba;
-                    st.BodyIsUnityWrapper = ba.TryCast<UnityAnimatorWrapper>() != null;
+                    st.BodyWrapper = ba.TryCast<UnityAnimatorWrapper>();
+                    st.BodyIsUnityWrapper = st.BodyWrapper != null;
+                    if (st.BodyWrapper != null)
+                    {
+                        float spd = st.BodyWrapper.speed;
+                        st.OrigBodySpeed = (spd > 0.05f && spd < 4.0f) ? spd : 1.0f;
+                    }
                 }
             }
             catch { }
@@ -1015,7 +1098,8 @@ internal static class BodyLodController
                 if (aa != null)
                 {
                     st.ArmsAnimator = aa;
-                    st.ArmsIsUnityWrapper = aa.TryCast<UnityAnimatorWrapper>() != null;
+                    st.ArmsWrapper = aa.TryCast<UnityAnimatorWrapper>();
+                    st.ArmsIsUnityWrapper = st.ArmsWrapper != null;
                 }
             }
             catch { }
@@ -1026,22 +1110,25 @@ internal static class BodyLodController
     {
         try
         {
-            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            if (st.BodyWrapper != null)
             {
-                if (!st.BodyAnimator.keepAnimatorControllerStateOnDisable)
-                    st.BodyAnimator.keepAnimatorControllerStateOnDisable = true;
-                st.BodyAnimator.enabled = false;
+                float spd = st.BodyWrapper.speed;
+                if (spd > 0.05f && spd < 4.0f) st.OrigBodySpeed = spd;
+                if (!st.BodyWrapper.keepAnimatorControllerStateOnDisable)
+                    st.BodyWrapper.keepAnimatorControllerStateOnDisable = true;
+                st.BodyWrapper.enabled = false;
             }
 
-            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
-                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            if (st.ArmsWrapper != null &&
+                (st.BodyWrapper == null || st.ArmsWrapper.Pointer != st.BodyWrapper.Pointer))
             {
-                if (!st.ArmsAnimator.keepAnimatorControllerStateOnDisable)
-                    st.ArmsAnimator.keepAnimatorControllerStateOnDisable = true;
-                st.ArmsAnimator.enabled = false;
+                if (!st.ArmsWrapper.keepAnimatorControllerStateOnDisable)
+                    st.ArmsWrapper.keepAnimatorControllerStateOnDisable = true;
+                st.ArmsWrapper.enabled = false;
             }
 
             st.AnimatorsDisabledByUs = true;
+            st.PulsedBodyThisFrame = false;
             st.PendingAnimDt = 0f;
         }
         catch
@@ -1050,19 +1137,64 @@ internal static class BodyLodController
         }
     }
 
-    private static void StepThrottledAnimators(AiBodyState st, float stepDt)
+    private static void PulseBodyAnimatorForParallelBatch(AiBodyState st, float stepDt, float frameDt)
     {
         try
         {
-            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            if (st.BodyWrapper != null)
             {
-                st.BodyAnimator.Update(stepDt);
+                float mult = Math.Clamp(stepDt / Math.Max(frameDt, 0.004f), 1.0f, 8.0f);
+                st.BodyWrapper.speed = st.OrigBodySpeed * mult;
+                st.BodyWrapper.enabled = true;
+                st.PulsedBodyThisFrame = true;
+            }
+        }
+        catch
+        {
+            st.PulsedBodyThisFrame = false;
+        }
+    }
+
+    private static void EndBodyAnimatorPulse(AiBodyState st)
+    {
+        try
+        {
+            if (st.BodyWrapper != null)
+            {
+                st.BodyWrapper.speed = st.OrigBodySpeed;
+                st.BodyWrapper.enabled = false;
+            }
+        }
+        catch { }
+        st.PulsedBodyThisFrame = false;
+    }
+
+    private static void StepArmsAnimatorOnly(AiBodyState st, float stepDt)
+    {
+        try
+        {
+            if (st.ArmsWrapper != null &&
+                (st.BodyWrapper == null || st.ArmsWrapper.Pointer != st.BodyWrapper.Pointer))
+            {
+                st.ArmsWrapper.Update(stepDt);
+            }
+        }
+        catch { }
+    }
+
+    private static void StepThrottledAnimators(AiBodyState st, float stepDt, bool stepArms)
+    {
+        try
+        {
+            if (st.BodyWrapper != null)
+            {
+                st.BodyWrapper.Update(stepDt);
             }
 
-            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
-                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            if (stepArms && st.ArmsWrapper != null &&
+                (st.BodyWrapper == null || st.ArmsWrapper.Pointer != st.BodyWrapper.Pointer))
             {
-                st.ArmsAnimator.Update(stepDt);
+                st.ArmsWrapper.Update(stepDt);
             }
         }
         catch
@@ -1078,22 +1210,27 @@ internal static class BodyLodController
             float flushDt = flushPose ? Math.Min(st.PendingAnimDt, 0.25f) : 0f;
             st.PendingAnimDt = 0f;
 
-            if (st.BodyAnimator != null && st.BodyIsUnityWrapper)
+            if (st.BodyWrapper != null)
             {
-                st.BodyAnimator.enabled = true;
-                if (flushPose)
+                if (st.PulsedBodyThisFrame)
                 {
-                    st.BodyAnimator.Update(flushDt);
+                    st.BodyWrapper.speed = st.OrigBodySpeed;
+                    st.PulsedBodyThisFrame = false;
+                }
+                st.BodyWrapper.enabled = true;
+                if (flushPose && flushDt > 0.0001f)
+                {
+                    st.BodyWrapper.Update(flushDt);
                 }
             }
 
-            if (st.ArmsAnimator != null && st.ArmsIsUnityWrapper &&
-                (st.BodyAnimator == null || st.ArmsAnimator.Pointer != st.BodyAnimator.Pointer))
+            if (st.ArmsWrapper != null &&
+                (st.BodyWrapper == null || st.ArmsWrapper.Pointer != st.BodyWrapper.Pointer))
             {
-                st.ArmsAnimator.enabled = true;
-                if (flushPose)
+                st.ArmsWrapper.enabled = true;
+                if (flushPose && flushDt > 0.0001f)
                 {
-                    st.ArmsAnimator.Update(flushDt);
+                    st.ArmsWrapper.Update(flushDt);
                 }
             }
 
@@ -1101,6 +1238,7 @@ internal static class BodyLodController
         }
         catch
         {
+            st.PulsedBodyThisFrame = false;
             st.AnimatorsDisabledByUs = false;
         }
     }

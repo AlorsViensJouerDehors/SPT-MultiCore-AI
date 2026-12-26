@@ -1,12 +1,16 @@
 #![allow(static_mut_refs, non_snake_case)]
 
-mod bsg_hooks;
+mod bsg_ai_audio;
+mod bsg_common;
+mod bsg_physics;
+mod bsg_render;
 mod hook;
 mod unity_hooks;
 mod win32;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bsg_common::T23EntityInput;
 use hook::RelaySlab;
 use unity_hooks::AnimThrottleInput;
 use win32::get_module_base;
@@ -14,25 +18,54 @@ use win32::get_module_base;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static mut UP_SLAB: Option<RelaySlab> = None;
 static mut GA_SLAB: Option<RelaySlab> = None;
-static mut INSTALLED_MASK: u32 = 0;
+static mut INSTALLED_MASK: u64 = 0;
 
-/// Bitmask of enabled M4 native features passed via `m4_set_flags`:
-///   bit 0 (0x01): M4-U1 UnityPlayer Parallel Mecanim Batch Throttle (UP!0x8EFD20 + UP!0x10CEAD0)
-///   bit 1 (0x02): M4-U2 UnityPlayer JobQueue::Steal x86-64 TSO Fence Fix (UP!0x14DC704/0x14DC901)
-///   bit 2 (0x04): M4-U3 UnityPlayer Camera.Cull LightManager O(1) Count (UP!0x143AEA3)
-///   bit 3 (0x08): M4-U4 UnityPlayer LODGroupManager AVX2 8-wide Vectorizer (UP!0x12E9340)
-///   bit 4 (0x10): M4-G1a GameAssembly GroundCollisionRaycast AI Cache (GA!0x888A90)
-///   bit 5 (0x20): M4-G1b GameAssembly BotMover Pose Asymptotic Convergence (GA!0x1AC4C90)
-///   bit 6 (0x40): M4-G1c GameAssembly BotGroupHostility Zero-Bridge 16Hz (GA!0x1BA5A40)
+/// Unified 64-bit feature bitmask (identical between `m4_init()` installed mask and `m4_set_flags()`):
+///   bit  0: M4-U1    UnityPlayer Parallel Mecanim Batch Throttle (UP!0x08EFD20 + UP!0x10CEAD0)
+///   bit  1: M4-U2    UnityPlayer JobQueue::Steal x86-64 TSO Fence Fix (UP!0x14DC704/901)
+///   bit  2: M4-U3    UnityPlayer Camera.Cull LightManager O(1) Count (UP!0x143AEA3)
+///   bit  3: M4-U4    UnityPlayer LODGroupManager AVX2 8-wide Vectorizer (UP!0x12E9340)
+///   bit  4: M4-G1a   MovementContext.GroundCollisionRaycast AI Cache (GA!0x0888A90)
+///   bit  5: M4-G1b   BotMover.ManualUpdate Pose Convergence (S0-1 <0.002 fix, GA!0x1AC4C90)
+///   bit  6: M4-G1c   BotGroupHostility Zero-Bridge 100ms (GA!0x1BA5A40)
+///   bit  7: V2-P102  SimpleCC.Move `_isGrounded` mid-stub skip (GA!0x1D0B235)
+///   bit  8: V2-P301  Clouds.LateUpdate 10Hz throttle (GA!0x4A4D790)
+///   bit  9: V2-P103  AudioSourceCullingHandler.GetPosition 250ms cache (GA!0x22328D0)
+///   bit 10: V2-P303  ScopeOverlayRenderer 6.5m Near-Plane cull + dedup (GA!0x4AF7B70/91C0)
+///   bit 11: V2-P105  Zero-bridge Rust Physics (Extrusion + SimpleCC Neighbours + WeaponOverlap)
+///   bit 12: V2-P201  MovementContext.CanStandAt + FoliageIntersectionSystem throttle
+///   bit 13: V2-P101  UnityPlayer SyncTransformsIfAutoSyncEnabled frame/boundary coalescing
+///   bit 14: V2-P401  Player.FBBIKUpdate AI >15m skip registration (GA!0x25C3B60)
+///   bit 15: V2-P202  HealNode 100ms backoff + BotSurgicalKit `!canApply` log mid-stub
+///   bit 16: V2-P104  MuzzleManager cold gun 3s skip (GA!0x1FD8570)
+///   bit 17: V2-P107  WeaponOverHeatSystem cold pre-scan (GA!0x1D4FF30)
+///   bit 18: V2-P305  UnsafeUtility.IsArrayBlittable lock-free 64-slot cache (GA!0x548FF50)
+///   bit 19: V2-P309  WeatherControllerRs 10Hz throttle (GA!0x0E182C0)
+///   bit 20: V2-P306a CanvasViewChangeTrigger (UISoftMask) 5Hz in-raid (GA!0x26E2EA0)
+///   bit 21: V2-P108  Hideout 1Hz in-raid + BetterSource culled 20Hz + SpringMag 8Hz
+///   bit 22: V2-P402  Flares.CalculateInstantBatches 2-pass parallel Schedule/Complete
+///   bit 23: V2-P203a AICoreAgent.MeasureStep production Stopwatch bypass
+///   bit 24: V2-P204a AIRegularTaskGroup.UpdateGroup zero-closure rewrite
+///   bit 25: V2-P207a BotPathFinderCorePoints.FindPath persistent NavMeshPath reuse
+///   bit 26: V2-NOP   Debug.DrawRay 5B NOP + LootItem.RegisterInCullingObject log skip
+///   bit 27: V2.1-AIM FirearmController.SetAim(false) AI sprint spam dedup (GA!0x0782010)
+///   bit 28: V2.1-DEP SimpleCC.ResolveUnityDepenetrationBug T2/T3 far AI skip (GA!0x1D0E8F0)
+///   bit 29: V2.1-HS  HealthControllerUpdate + Physical.Update T2/T3 non-combat AI 4Hz delta-accum
+///   bit 30: V2.1-MLF MalfunctionLayer.ShallUseNow 150ms no-jam cache (GA!0x1577AD0)
+///   bit 31: V2.2-U1  UnityPlayer JobQueue Two-Stage Adaptive Spin-before-Sleep (UP!0x14DCAB2 + 0x14DCB36)
+///   bit 32: V2.2-U2  UnityPlayer Camera.Cull 90k-Renderer Flag 32-Wide AVX2 Scan (UP!0x1470390)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NativeStatsSnapshot {
-    pub installed_mask: u32,
+    pub installed_mask: u64,
+    // 6 x u32 = 24 bytes (8-byte aligned before u64 block)
     pub u2_patched: u32,
     pub u3_verified: u32,
     pub u3_patched: u32,
     pub u3_list_count: u32,
     pub u3_dense_count: u32,
+    pub debug_nop_active: u32,
+    // M4 v1 counters
     pub u1_anim_skipped: u64,
     pub u1_anim_stepped: u64,
     pub u1_graph_skipped: u64,
@@ -47,33 +80,75 @@ pub struct NativeStatsSnapshot {
     pub g1b_pose_blocked_skipped: u64,
     pub g1c_hostility_total: u64,
     pub g1c_hostility_skipped: u64,
+    // V2 counters
+    pub p101_sync_total: u64,
+    pub p101_sync_skipped: u64,
+    pub p102_cc_ray_skipped: u64,
+    pub p103_audio_hits: u64,
+    pub p104_muzzle_skipped: u64,
+    pub p105_ext_hits: u64,
+    pub p105_cc_hits: u64,
+    pub p105_wpn_skipped: u64,
+    pub p107_overheat_skipped: u64,
+    pub p108_hideout_skipped: u64,
+    pub p108_better_src_skipped: u64,
+    pub p108_spring_mag_skipped: u64,
+    pub p201_canstand_hits: u64,
+    pub p201_foliage_skipped: u64,
+    pub p202_heal_skipped: u64,
+    pub p202_surg_log_skipped: u64,
+    pub p203a_measure_bypassed: u64,
+    pub p204a_noalloc_calls: u64,
+    pub p207a_navmesh_reused: u64,
+    pub p301_clouds_skipped: u64,
+    pub p303_scope_culled: u64,
+    pub p305_blittable_hits: u64,
+    pub p306a_softmask_skipped: u64,
+    pub p309_weather_skipped: u64,
+    pub p401_fbbik_skipped: u64,
+    pub p402_flares_parallel: u64,
+    // v2.1 counters
+    pub v21_set_aim_skipped: u64,
+    pub v21_depenetration_skipped: u64,
+    pub v21_health_stamina_skipped: u64,
+    pub v21_malfunction_skipped: u64,
+    // v2.2 UnityPlayer engine-core counters
+    pub v22_spin_wakes: u64,
+    pub v22_spin_sleeps: u64,
+    pub v22_cull_batches: u64,
+    pub v22_cull_avx2_scanned: u64,
 }
 
-/// Initializes native slabs & installs all verified trampolines (all features start DISABLED until `m4_set_flags`).
-/// Returns bitmask of verified/installed hook targets:
-///   bit 0: UP!0x8EFD20, bit 1: UP!0x10CEAD0, bit 2: UP!0x12E9340 (AVX2),
-///   bit 3: UP!0x14DC704/901 sig OK, bit 4: UP!0x143AEA3 sig OK,
-///   bit 5: GA!0x888A90, bit 6: GA!0x1AC4C90, bit 7: GA!0x1BA5A40.
+static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Initializes 16KB relay slabs near `UnityPlayer.dll` and `GameAssembly.dll` and installs all
+/// signature-verified trampolines & mid-stubs (all feature gates start DISABLED until `m4_set_flags`).
 #[unsafe(no_mangle)]
-pub extern "C" fn m4_init() -> u32 {
+pub extern "C" fn m4_init() -> u64 {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return unsafe { INSTALLED_MASK };
     }
 
+    bsg_common::init_timing();
+
     let up_base = get_module_base("UnityPlayer.dll");
     let ga_base = get_module_base("GameAssembly.dll");
-    let mut mask: u32 = 0;
+    bsg_common::GA_BASE.store(ga_base, Ordering::SeqCst);
+
+    let mut mask: u64 = 0;
 
     if up_base != 0 {
-        if let Ok(slab) = RelaySlab::allocate_near(up_base + 0x100_0000, 4096) {
+        if let Ok(slab) = RelaySlab::allocate_near(up_base + 0x100_0000, 16384) {
             mask |= unsafe { unity_hooks::install_all(up_base, &slab) };
             unsafe { UP_SLAB = Some(slab) };
         }
     }
 
     if ga_base != 0 {
-        if let Ok(slab) = RelaySlab::allocate_near(ga_base + 0x100_0000, 4096) {
-            mask |= unsafe { bsg_hooks::install_all(ga_base, &slab) };
+        if let Ok(slab) = RelaySlab::allocate_near(ga_base + 0x100_0000, 16384) {
+            mask |= unsafe { bsg_physics::install_all(ga_base, &slab) };
+            mask |= unsafe { bsg_render::install_all(ga_base, &slab) };
+            mask |= unsafe { bsg_ai_audio::install_all(ga_base, &slab) };
             unsafe { GA_SLAB = Some(slab) };
         }
     }
@@ -82,43 +157,90 @@ pub extern "C" fn m4_init() -> u32 {
     mask
 }
 
-/// Enables/disables individual M4 features cleanly at runtime (called on Main Thread).
+/// Enables/disables individual M4 + V2 native features cleanly at runtime (Main Thread).
 #[unsafe(no_mangle)]
-pub extern "C" fn m4_set_flags(flags: u32) -> i32 {
+pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
     if !INITIALIZED.load(Ordering::SeqCst) {
         return -1;
     }
 
-    let u1 = (flags & 0x01) != 0;
-    let u2 = (flags & 0x02) != 0;
-    let u3 = (flags & 0x04) != 0;
-    let u4 = (flags & 0x08) != 0;
-    let g1a = (flags & 0x10) != 0;
-    let g1b = (flags & 0x20) != 0;
-    let g1c = (flags & 0x40) != 0;
+    let bit = |b: u32| -> bool { (flags & (1u64 << b)) != 0 };
 
+    // M4 v1 features
+    let u1 = bit(0);
+    let u2 = bit(1);
+    let u3 = bit(2);
+    let u4 = bit(3);
     unity_hooks::ENABLE_U1_ANIM_PARALLEL.store(u1, Ordering::SeqCst);
     if !u1 {
         unsafe { unity_hooks::clear_anim_table() };
     }
     unity_hooks::ENABLE_U4_LOD_AVX2.store(u4, Ordering::SeqCst);
-    bsg_hooks::ENABLE_G1A_GROUND_RAY_CACHE.store(g1a, Ordering::SeqCst);
-    bsg_hooks::ENABLE_G1B_POSE_CONVERGE.store(g1b, Ordering::SeqCst);
-    bsg_hooks::ENABLE_G1C_HOSTILITY_RUST.store(g1c, Ordering::SeqCst);
+
+    bsg_physics::ENABLE_G1A_GROUND_RAY_CACHE.store(bit(4), Ordering::SeqCst);
+    bsg_physics::ENABLE_G1B_POSE_CONVERGE.store(bit(5), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_G1C_HOSTILITY_RUST.store(bit(6), Ordering::SeqCst);
+
+    // V2 features
+    bsg_physics::ENABLE_P102_CC_GROUNDED.store(bit(7), Ordering::SeqCst);
+    bsg_render::ENABLE_P301_CLOUDS_10HZ.store(bit(8), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P103_AUDIO_CULL_POS.store(bit(9), Ordering::SeqCst);
+    bsg_render::ENABLE_P303_SCOPE_6M_CULL.store(bit(10), Ordering::SeqCst);
+    bsg_physics::ENABLE_P105_PHYSICS_RUST.store(bit(11), Ordering::SeqCst);
+    bsg_physics::ENABLE_P201_CANSTAND_FOLIAGE.store(bit(12), Ordering::SeqCst);
+
+    let p101 = bit(13);
+    unity_hooks::ENABLE_P101_SYNC_COALESCE.store(p101, Ordering::SeqCst);
+    if !p101 {
+        unity_hooks::reset_sync_state();
+    }
+
+    bsg_render::ENABLE_P401_FBBIK_FAR_SKIP.store(bit(14), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P202_HEAL_LOG_FIX.store(bit(15), Ordering::SeqCst);
+    bsg_render::ENABLE_P104_MUZZLE_COOL.store(bit(16), Ordering::SeqCst);
+    bsg_render::ENABLE_P107_OVERHEAT_COLD.store(bit(17), Ordering::SeqCst);
+    bsg_render::ENABLE_P305_BLITTABLE_CACHE.store(bit(18), Ordering::SeqCst);
+    bsg_render::ENABLE_P309_WEATHER_10HZ.store(bit(19), Ordering::SeqCst);
+    bsg_render::ENABLE_P306A_SOFTMASK_5HZ.store(bit(20), Ordering::SeqCst);
+
+    let p108 = bit(21);
+    bsg_render::ENABLE_P108_HIDEOUT_1HZ.store(p108, Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P108_AUDIO_MAG_CLEANUP.store(p108, Ordering::SeqCst);
+
+    bsg_render::ENABLE_P402_FLARES_BATCH.store(bit(22), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P203A_MEASURE_STEP.store(bit(23), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P204A_AI_TASK_NOALLOC.store(bit(24), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_P207A_NAVMESH_REUSE.store(bit(25), Ordering::SeqCst);
+
+    // v2.1 features
+    bsg_ai_audio::ENABLE_V21_SET_AIM_DEDUP.store(bit(27), Ordering::SeqCst);
+    bsg_physics::ENABLE_V21_FAR_DEPENETRATION.store(bit(28), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_V21_FAR_HEALTH_STAMINA.store(bit(29), Ordering::SeqCst);
+    bsg_ai_audio::ENABLE_V21_MALFUNCTION_CACHE.store(bit(30), Ordering::SeqCst);
+
+    // v2.2 UnityPlayer engine-core features
+    unity_hooks::ENABLE_V22_JOBQUEUE_SPIN.store(bit(31), Ordering::SeqCst);
+    unity_hooks::ENABLE_V22_CULL_FLAGS_AVX2.store(bit(32), Ordering::SeqCst);
 
     let mut rc = 0i32;
     unsafe {
         if unity_hooks::set_u2_jobqueue_tso(u2) {
             rc |= 1;
         }
-        // Only disable U3 here; enabling U3 inside a raid calls `m4_probe_and_enable_light_o1(1)`
-        // once scene lights exist so list_count >= 10 verification succeeds cleanly!
         if !u3 {
             let _ = unity_hooks::probe_and_set_u3_light_o1(false);
         } else if unity_hooks::STAT_U3_VERIFIED.load(Ordering::SeqCst) {
             let _ = unity_hooks::probe_and_set_u3_light_o1(true);
             rc |= 2;
         }
+        let debug_nop = bit(26);
+        let d1 = bsg_physics::set_debug_drawray_nop(debug_nop);
+        let d2 = bsg_render::set_loot_log_skip(debug_nop);
+        DEBUG_NOP_ACTIVE.store(debug_nop && (d1 || d2), Ordering::SeqCst);
+        if debug_nop && (d1 || d2) {
+            rc |= 4;
+        }
+        unity_hooks::sync_v22_jobqueue_spin_patches();
     }
     rc
 }
@@ -132,13 +254,48 @@ pub extern "C" fn m4_probe_and_enable_light_o1(enable: u8) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn m4_set_main_player(player_ptr: usize) {
-    bsg_hooks::set_main_player(player_ptr);
+pub extern "C" fn m4_set_raid_state(in_raid: u8, main_player_ptr: usize, main_player_cc_ptr: usize) {
+    let active = in_raid != 0;
+    bsg_common::IN_RAID.store(active, Ordering::SeqCst);
+    bsg_common::MAIN_PLAYER_PTR.store(if active { main_player_ptr } else { 0 }, Ordering::SeqCst);
+    bsg_common::MAIN_PLAYER_CC_PTR.store(if active { main_player_cc_ptr } else { 0 }, Ordering::SeqCst);
+    if !active {
+        unity_hooks::reset_sync_state();
+        bsg_common::clear_non_t0_players();
+        bsg_common::clear_t23_entities();
+    }
+    unsafe { unity_hooks::sync_v22_jobqueue_spin_patches() };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_frame_index(frame: u64) {
+    bsg_common::FRAME_INDEX.store(frame, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn m4_set_bsg_params(hostility_interval_ms: u32, ground_max_age_ms: u32) {
-    bsg_hooks::set_params(hostility_interval_ms, ground_max_age_ms);
+    bsg_common::HOSTILITY_INTERVAL_MS.store(hostility_interval_ms, Ordering::Relaxed);
+    bsg_common::GROUND_CACHE_MAX_AGE_MS.store(ground_max_age_ms, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_shared_navmesh_path(path_ptr: usize) {
+    bsg_common::SHARED_NAVMESH_PATH_PTR.store(path_ptr, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_register_specialized_measure_step(fn_addr: usize) -> u8 {
+    if !INITIALIZED.load(Ordering::SeqCst) || fn_addr < 0x10000 {
+        return 0;
+    }
+    unsafe {
+        if let Some(ref slab) = GA_SLAB {
+            if bsg_ai_audio::install_specialized_measure_step(fn_addr, slab) {
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -150,15 +307,36 @@ pub extern "C" fn m4_sync_anim_table(entries: *const AnimThrottleInput, count: u
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn m4_sync_non_t0_players(ptrs: *const usize, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { bsg_common::sync_non_t0_players(ptrs, count as usize) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_sync_t23_entities(entries: *const T23EntityInput, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { bsg_common::sync_t23_entities(entries, count as usize) };
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn m4_mark_hostility_dirty() {
-    bsg_hooks::mark_hostility_dirty();
+    bsg_ai_audio::mark_hostility_dirty();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn m4_reset_raid_caches() {
     unsafe {
         unity_hooks::clear_anim_table();
-        bsg_hooks::reset_caches();
+        unity_hooks::reset_sync_state();
+        bsg_common::clear_non_t0_players();
+        bsg_common::clear_t23_entities();
+        bsg_physics::reset_caches();
+        bsg_render::reset_caches();
+        bsg_ai_audio::reset_caches();
     }
 }
 
@@ -171,13 +349,50 @@ pub extern "C" fn m4_reset_stats() {
     unity_hooks::STAT_U4_LOD_BATCHES.store(0, Ordering::Relaxed);
     unity_hooks::STAT_U4_LOD_AVX2_FAST.store(0, Ordering::Relaxed);
     unity_hooks::STAT_U4_LOD_FALLBACK.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1A_TOTAL.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1A_HITS.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1B_TOTAL.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1B_SNAPPED.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1B_BLOCKED_SKIPPED.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1C_TOTAL.store(0, Ordering::Relaxed);
-    bsg_hooks::STAT_G1C_SKIPPED.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_P101_SYNC_TOTAL.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_P101_SYNC_SKIPPED.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V22_SPIN_WAKES.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V22_SPIN_SLEEPS.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V22_CULL_BATCHES.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V22_CULL_AVX2_SCANNED.store(0, Ordering::Relaxed);
+
+    bsg_physics::STAT_G1A_TOTAL.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_G1A_HITS.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_G1B_TOTAL.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_G1B_SNAPPED.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_G1B_BLOCKED_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P102_CC_RAY_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P105_EXT_HITS.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P105_CC_HITS.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P105_WPN_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P201_CANSTAND_HITS.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_P201_FOLIAGE_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_V21_DEPENETRATION_SKIPPED.store(0, Ordering::Relaxed);
+
+    bsg_render::STAT_P301_CLOUDS_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P303_SCOPE_CULLED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P401_FBBIK_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P104_MUZZLE_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P107_OVERHEAT_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P305_BLITTABLE_HITS.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P309_WEATHER_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P306A_SOFTMASK_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P108_HIDEOUT_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_render::STAT_P402_FLARES_PARALLEL.store(0, Ordering::Relaxed);
+
+    bsg_ai_audio::STAT_G1C_TOTAL.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_G1C_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P103_AUDIO_HITS.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P108_BETTER_SRC_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P108_SPRING_MAG_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P202_HEAL_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P202_SURG_LOG_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P203A_MEASURE_BYPASSED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P204A_NOALLOC_CALLS.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_P207A_NAVMESH_REUSED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_V21_SET_AIM_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_V21_HEALTH_STAMINA_SKIPPED.store(0, Ordering::Relaxed);
+    bsg_ai_audio::STAT_V21_MALFUNCTION_SKIPPED.store(0, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -193,6 +408,7 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             u3_patched: unity_hooks::STAT_U3_PATCHED.load(Ordering::Relaxed) as u32,
             u3_list_count: unity_hooks::STAT_U3_LIST_COUNT.load(Ordering::Relaxed),
             u3_dense_count: unity_hooks::STAT_U3_DENSE_COUNT.load(Ordering::Relaxed),
+            debug_nop_active: DEBUG_NOP_ACTIVE.load(Ordering::Relaxed) as u32,
             u1_anim_skipped: unity_hooks::STAT_U1_ANIM_SKIPPED.load(Ordering::Relaxed),
             u1_anim_stepped: unity_hooks::STAT_U1_ANIM_STEPPED.load(Ordering::Relaxed),
             u1_graph_skipped: unity_hooks::STAT_U1_GRAPH_SKIPPED.load(Ordering::Relaxed),
@@ -200,13 +416,47 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             u4_lod_batches: unity_hooks::STAT_U4_LOD_BATCHES.load(Ordering::Relaxed),
             u4_lod_avx2_fast: unity_hooks::STAT_U4_LOD_AVX2_FAST.load(Ordering::Relaxed),
             u4_lod_fallback: unity_hooks::STAT_U4_LOD_FALLBACK.load(Ordering::Relaxed),
-            g1a_ground_total: bsg_hooks::STAT_G1A_TOTAL.load(Ordering::Relaxed),
-            g1a_ground_hits: bsg_hooks::STAT_G1A_HITS.load(Ordering::Relaxed),
-            g1b_pose_total: bsg_hooks::STAT_G1B_TOTAL.load(Ordering::Relaxed),
-            g1b_pose_snapped: bsg_hooks::STAT_G1B_SNAPPED.load(Ordering::Relaxed),
-            g1b_pose_blocked_skipped: bsg_hooks::STAT_G1B_BLOCKED_SKIPPED.load(Ordering::Relaxed),
-            g1c_hostility_total: bsg_hooks::STAT_G1C_TOTAL.load(Ordering::Relaxed),
-            g1c_hostility_skipped: bsg_hooks::STAT_G1C_SKIPPED.load(Ordering::Relaxed),
+            g1a_ground_total: bsg_physics::STAT_G1A_TOTAL.load(Ordering::Relaxed),
+            g1a_ground_hits: bsg_physics::STAT_G1A_HITS.load(Ordering::Relaxed),
+            g1b_pose_total: bsg_physics::STAT_G1B_TOTAL.load(Ordering::Relaxed),
+            g1b_pose_snapped: bsg_physics::STAT_G1B_SNAPPED.load(Ordering::Relaxed),
+            g1b_pose_blocked_skipped: bsg_physics::STAT_G1B_BLOCKED_SKIPPED.load(Ordering::Relaxed),
+            g1c_hostility_total: bsg_ai_audio::STAT_G1C_TOTAL.load(Ordering::Relaxed),
+            g1c_hostility_skipped: bsg_ai_audio::STAT_G1C_SKIPPED.load(Ordering::Relaxed),
+            p101_sync_total: unity_hooks::STAT_P101_SYNC_TOTAL.load(Ordering::Relaxed),
+            p101_sync_skipped: unity_hooks::STAT_P101_SYNC_SKIPPED.load(Ordering::Relaxed),
+            p102_cc_ray_skipped: bsg_physics::STAT_P102_CC_RAY_SKIPPED.load(Ordering::Relaxed),
+            p103_audio_hits: bsg_ai_audio::STAT_P103_AUDIO_HITS.load(Ordering::Relaxed),
+            p104_muzzle_skipped: bsg_render::STAT_P104_MUZZLE_SKIPPED.load(Ordering::Relaxed),
+            p105_ext_hits: bsg_physics::STAT_P105_EXT_HITS.load(Ordering::Relaxed),
+            p105_cc_hits: bsg_physics::STAT_P105_CC_HITS.load(Ordering::Relaxed),
+            p105_wpn_skipped: bsg_physics::STAT_P105_WPN_SKIPPED.load(Ordering::Relaxed),
+            p107_overheat_skipped: bsg_render::STAT_P107_OVERHEAT_SKIPPED.load(Ordering::Relaxed),
+            p108_hideout_skipped: bsg_render::STAT_P108_HIDEOUT_SKIPPED.load(Ordering::Relaxed),
+            p108_better_src_skipped: bsg_ai_audio::STAT_P108_BETTER_SRC_SKIPPED.load(Ordering::Relaxed),
+            p108_spring_mag_skipped: bsg_ai_audio::STAT_P108_SPRING_MAG_SKIPPED.load(Ordering::Relaxed),
+            p201_canstand_hits: bsg_physics::STAT_P201_CANSTAND_HITS.load(Ordering::Relaxed),
+            p201_foliage_skipped: bsg_physics::STAT_P201_FOLIAGE_SKIPPED.load(Ordering::Relaxed),
+            p202_heal_skipped: bsg_ai_audio::STAT_P202_HEAL_SKIPPED.load(Ordering::Relaxed),
+            p202_surg_log_skipped: bsg_ai_audio::STAT_P202_SURG_LOG_SKIPPED.load(Ordering::Relaxed),
+            p203a_measure_bypassed: bsg_ai_audio::STAT_P203A_MEASURE_BYPASSED.load(Ordering::Relaxed),
+            p204a_noalloc_calls: bsg_ai_audio::STAT_P204A_NOALLOC_CALLS.load(Ordering::Relaxed),
+            p207a_navmesh_reused: bsg_ai_audio::STAT_P207A_NAVMESH_REUSED.load(Ordering::Relaxed),
+            p301_clouds_skipped: bsg_render::STAT_P301_CLOUDS_SKIPPED.load(Ordering::Relaxed),
+            p303_scope_culled: bsg_render::STAT_P303_SCOPE_CULLED.load(Ordering::Relaxed),
+            p305_blittable_hits: bsg_render::STAT_P305_BLITTABLE_HITS.load(Ordering::Relaxed),
+            p306a_softmask_skipped: bsg_render::STAT_P306A_SOFTMASK_SKIPPED.load(Ordering::Relaxed),
+            p309_weather_skipped: bsg_render::STAT_P309_WEATHER_SKIPPED.load(Ordering::Relaxed),
+            p401_fbbik_skipped: bsg_render::STAT_P401_FBBIK_SKIPPED.load(Ordering::Relaxed),
+            p402_flares_parallel: bsg_render::STAT_P402_FLARES_PARALLEL.load(Ordering::Relaxed),
+            v21_set_aim_skipped: bsg_ai_audio::STAT_V21_SET_AIM_SKIPPED.load(Ordering::Relaxed),
+            v21_depenetration_skipped: bsg_physics::STAT_V21_DEPENETRATION_SKIPPED.load(Ordering::Relaxed),
+            v21_health_stamina_skipped: bsg_ai_audio::STAT_V21_HEALTH_STAMINA_SKIPPED.load(Ordering::Relaxed),
+            v21_malfunction_skipped: bsg_ai_audio::STAT_V21_MALFUNCTION_SKIPPED.load(Ordering::Relaxed),
+            v22_spin_wakes: unity_hooks::STAT_V22_SPIN_WAKES.load(Ordering::Relaxed),
+            v22_spin_sleeps: unity_hooks::STAT_V22_SPIN_SLEEPS.load(Ordering::Relaxed),
+            v22_cull_batches: unity_hooks::STAT_V22_CULL_BATCHES.load(Ordering::Relaxed),
+            v22_cull_avx2_scanned: unity_hooks::STAT_V22_CULL_AVX2_SCANNED.load(Ordering::Relaxed),
         };
     }
 }
@@ -216,9 +466,12 @@ pub extern "C" fn m4_shutdown() {
     if !INITIALIZED.swap(false, Ordering::SeqCst) {
         return;
     }
+    DEBUG_NOP_ACTIVE.store(false, Ordering::SeqCst);
     unsafe {
         unity_hooks::uninstall_all();
-        bsg_hooks::uninstall_all();
+        bsg_physics::uninstall_all();
+        bsg_render::uninstall_all();
+        bsg_ai_audio::uninstall_all();
         // Keep slabs mapped until process exit so any in-flight worker returning through a trampoline never faults.
     }
 }

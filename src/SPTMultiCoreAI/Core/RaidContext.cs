@@ -12,6 +12,7 @@ internal static class RaidContext
 
     private static readonly IntPtr[] _aiPlayerPtrs = new IntPtr[MaxTrackedAi];
     private static int _aiPlayerPtrCount;
+    private static int _fallbackScanTicker;
 
     internal static bool IsInRaid { get; private set; }
     internal static GameWorld GameWorld { get; private set; }
@@ -23,7 +24,8 @@ internal static class RaidContext
     internal static float FirstBotsRealtime { get; private set; }
     internal static bool HasSeenBotsThisRaid { get; private set; }
 
-    // Live per-frame AI counts
+    // Live AI counts (fed directly by BodyLodController single-pass cache when M1b is active;
+    // low-rate fallback when Stage=Off so RaidContext never performs redundant per-frame IL2CPP crossings!)
     internal static int TotalAiCount { get; private set; }
     internal static int AliveAiCount { get; private set; }
     internal static int CombatAiCount { get; private set; }
@@ -67,6 +69,43 @@ internal static class RaidContext
         return false;
     }
 
+    /// <summary>
+    /// Called by BodyLodController.BeginFrameUpdate() after its cached single-pass scan over AllAlivePlayersList,
+    /// completely eliminating RaidContext's redundant per-frame IL2CPP traversal (~0.8% main thread saved!).
+    /// </summary>
+    internal static void PublishLodSnapshot(
+        int aliveAi,
+        int combatAi,
+        int culledHiddenAi,
+        IntPtr[] aiPtrs,
+        int aiPtrCount,
+        BotsController discoveredController)
+    {
+        if (discoveredController != null && BotsController == null)
+        {
+            BotsController = discoveredController;
+        }
+
+        if (aiPtrs != null)
+        {
+            int copyCount = Math.Min(aiPtrCount, MaxTrackedAi);
+            Array.Copy(aiPtrs, _aiPlayerPtrs, copyCount);
+            _aiPlayerPtrCount = copyCount;
+        }
+
+        AliveAiCount = aliveAi;
+        TotalAiCount = BotsController != null ? BotsController.AliveAndLoadingBotsCount : aliveAi;
+        CombatAiCount = combatAi;
+        CulledHiddenAiCount = culledHiddenAi;
+        PausedAiCount = 0;
+
+        if (!HasSeenBotsThisRaid && aliveAi > 0)
+        {
+            HasSeenBotsThisRaid = true;
+            FirstBotsRealtime = Time.realtimeSinceStartup;
+        }
+    }
+
     internal static void Tick()
     {
         try
@@ -92,8 +131,8 @@ internal static class RaidContext
                 return;
             }
 
-            string sceneName = SceneManager.GetActiveScene().name ?? string.Empty;
-            if (IsInRaid && (GameWorld == null || GameWorld.Pointer != gw.Pointer))
+            bool worldReplaced = IsInRaid && (GameWorld == null || GameWorld.Pointer != gw.Pointer);
+            if (worldReplaced)
             {
                 ExitRaid("GameWorld instance replaced");
             }
@@ -101,7 +140,6 @@ internal static class RaidContext
             GameWorld = gw;
             MainPlayer = mainPlayer;
             MainPlayerPtr = mainPlayer.Pointer;
-            ActiveSceneName = sceneName;
 
             if (BotsController == null)
             {
@@ -114,15 +152,26 @@ internal static class RaidContext
 
             if (!IsInRaid)
             {
+                ActiveSceneName = SceneManager.GetActiveScene().name ?? string.Empty;
                 IsInRaid = true;
                 RaidEnterRealtime = Time.realtimeSinceStartup;
                 FirstBotsRealtime = -1f;
                 HasSeenBotsThisRaid = false;
+                _fallbackScanTicker = 0;
                 Plugin.LogSource.LogInfo($"[RaidContext] Entered raid: Scene='{ActiveSceneName}', MainPlayer={MainPlayer.ProfileId}");
                 OnRaidEnter?.Invoke();
             }
 
-            RefreshAiSnapshot(aliveList);
+            // When M1b is active, BodyLodController.BeginFrameUpdate() feeds all AI counts in a single cached pass.
+            // Only fall back to lightweight counting here when M1b is OFF (e.g. A/B Off stage) or Profiler needs ptr list.
+            if (!ModConfig.IsM1bActive)
+            {
+                bool needExactPtrs = ModConfig.HookTier.Value != ProfilerHookTier.Off;
+                if (needExactPtrs || ((_fallbackScanTicker++ & 15) == 0))
+                {
+                    RefreshLightweightFallback(aliveList, needExactPtrs);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -130,14 +179,11 @@ internal static class RaidContext
         }
     }
 
-    private static void RefreshAiSnapshot(Il2CppSystem.Collections.Generic.List<Player> aliveList)
+    private static void RefreshLightweightFallback(Il2CppSystem.Collections.Generic.List<Player> aliveList, bool capturePtrs)
     {
         int listCount = aliveList.Count;
         int ptrCount = 0;
         int aliveAi = 0;
-        int combatAi = 0;
-        int pausedAi = 0;
-        int culledHiddenAi = 0;
 
         for (int i = 0; i < listCount; i++)
         {
@@ -145,55 +191,25 @@ internal static class RaidContext
             if (p == null) continue;
 
             IntPtr ptr = p.Pointer;
-            if (ptr == MainPlayerPtr) continue;
+            if (ptr == IntPtr.Zero || ptr == MainPlayerPtr) continue;
             if (!p.IsAI) continue;
 
-            if (ptrCount < MaxTrackedAi)
+            aliveAi++;
+            if (capturePtrs && ptrCount < MaxTrackedAi)
             {
                 _aiPlayerPtrs[ptrCount++] = ptr;
             }
-
-            aliveAi++;
-
-            var aiData = p.AIData;
-            var bot = aiData?.BotOwner;
-            if (bot != null)
-            {
-                if (BotsController == null)
-                {
-                    BotsController = bot.BotsController;
-                }
-
-                var mem = bot.Memory;
-                if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
-                {
-                    combatAi++;
-                }
-
-                var sb = bot.StandBy;
-                if (sb != null && sb.StandByType == BotStandByType.paused)
-                {
-                    pausedAi++;
-                }
-            }
-
-            var lp = p.TryCast<LocalPlayer>();
-            if (lp != null)
-            {
-                var culling = lp.botPlayerCulling;
-                if (culling != null && !culling.IsVisible)
-                {
-                    culledHiddenAi++;
-                }
-            }
         }
 
-        _aiPlayerPtrCount = ptrCount;
+        if (capturePtrs)
+        {
+            _aiPlayerPtrCount = ptrCount;
+        }
         AliveAiCount = aliveAi;
         TotalAiCount = BotsController != null ? BotsController.AliveAndLoadingBotsCount : aliveAi;
-        CombatAiCount = combatAi;
-        PausedAiCount = pausedAi;
-        CulledHiddenAiCount = culledHiddenAi;
+        CombatAiCount = 0;
+        PausedAiCount = 0;
+        CulledHiddenAiCount = 0;
 
         if (!HasSeenBotsThisRaid && aliveAi > 0)
         {

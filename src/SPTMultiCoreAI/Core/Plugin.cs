@@ -3,12 +3,9 @@ using BepInEx;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
-using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using SPTMultiCoreAI.Native;
-using SPTMultiCoreAI.SimThrottle;
-using SPTMultiCoreAI.Surgical;
 
 namespace SPTMultiCoreAI.Core;
 
@@ -17,7 +14,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "0.5.1";
+    public const string PluginVersion = "2.2.0";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -36,40 +33,29 @@ public class Plugin : BasePlugin
 
         HarmonyInstance = new Harmony(PluginGuid);
 
-        // Initialize M4 Rust native hooks FIRST so verified native prologues are hooked cleanly before Harmony touches anything
+        // Initialize Rust v2.0 native hooks FIRST so verified native prologues are hooked cleanly before Harmony touches anything
         NativeBridge.Initialize();
 
-        // Functional M1 + M3 patches; M4-G2 retires idle M2 AiSimPatches unless user explicitly opted into experimental M2!
+        // Minimal functional C# Harmony hooks (5 total: 1 affinity guard + 4 BodyLod/wakeup hooks; all physics/AI/render hooks live in zero-bridge Rust!)
         AffinityTuner.Initialize(HarmonyInstance);
         BodyLodPatches.Apply(HarmonyInstance);
-        if (ModConfig.M2aEnable.Value || ModConfig.M2bEnable.Value || ModConfig.M2cEnable.Value)
-        {
-            AiSimPatches.Apply(HarmonyInstance);
-        }
-        else
-        {
-            LogSource.LogInfo("[M4-G2] M2 disabled -> skipped attaching 6 idle M2 Harmony/ReversePInvoke bridges (0 bridge overhead).");
-        }
-        SurgicalPatches.Apply(HarmonyInstance);
 
-        // Optional M0/M0.5/M2 profiler hooks
+        // Optional M0 profiler hooks (default Off = 0 profiler Harmony hooks)
         ProfilerPatches.Apply(HarmonyInstance, ModConfig.HookTier.Value);
 
         AddComponent<RuntimeBehaviour>();
 
         LogSource.LogInfo(
             $"[{PluginName} v{PluginVersion}] Ready | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | " +
-            $"M4Native={(NativeBridge.IsLoaded ? $"0x{NativeBridge.InstalledMask:X2}/Flags=0x{NativeBridge.ActiveFlags:X2}" : "OFF")} | " +
+            $"RustV2={(NativeBridge.IsLoaded ? $"Mask=0x{NativeBridge.InstalledMask:X7}/Flags=0x{NativeBridge.ActiveFlags:X7}" : "OFF")} | " +
             $"M1Hooks={BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount} | " +
-            $"M2Hooks={AiSimPatches.AttachedCount}/{AiSimPatches.TotalAttemptedCount} | " +
-            $"M3Hooks={SurgicalPatches.AttachedCount}/{SurgicalPatches.TotalAttemptedCount} | " +
             $"ProfilerTier={ModConfig.HookTier.Value} ({ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}) | " +
-            $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage, {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump, {ModConfig.ProbeModifierKey.Value}+{ModConfig.CycleWorkersKey.Value}=Workers");
+            $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage(Off/M1c/M4_v1/V2_Full), {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump, {ModConfig.ModifierKey.Value}+{ModConfig.CycleWorkersKey.Value}=Workers");
     }
 
     private static void HookLiveConfigChanges()
     {
-        void OnM1aSettingChanged(object sender, EventArgs args)
+        void OnAffinitySettingChanged(object sender, EventArgs args)
         {
             AffinityTuner.ApplyCurrentPolicy("ConfigChanged");
             HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
@@ -84,28 +70,14 @@ public class Plugin : BasePlugin
             NativeBridge.ApplyCurrentPolicy("StageChanged");
             NativeBridge.ResetRaidCaches();
             NativeBridge.ResetStats();
-            if (!ModConfig.IsM2cAsyncVisionActive)
-            {
-                AsyncVisionBatcher.AbortAndDispose("StageChanged");
-            }
-            AsyncVisionBatcher.ResetStats();
-            SurgicalOptimizations.ResetAll();
             HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
             ProfilerHud.ForceRefresh();
         }
 
-        void OnM3SurgicalChanged(object sender, EventArgs args)
+        void OnNativeConfigChanged(object sender, EventArgs args)
         {
-            NativeBridge.ApplyCurrentPolicy("M3SurgicalChanged");
-            SurgicalOptimizations.ResetAll();
-            HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
-            ProfilerHud.ForceRefresh();
-        }
-
-        void OnM4NativeChanged(object sender, EventArgs args)
-        {
-            BodyLodController.RestoreAllTrackedToVanilla("M4ConfigChanged");
-            NativeBridge.ApplyCurrentPolicy("M4ConfigChanged");
+            BodyLodController.RestoreAllTrackedToVanilla("NativeConfigChanged");
+            NativeBridge.ApplyCurrentPolicy("NativeConfigChanged");
             NativeBridge.ResetStats();
             HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
             ProfilerHud.ForceRefresh();
@@ -113,33 +85,53 @@ public class Plugin : BasePlugin
 
         ModConfig.RuntimeActive.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.M1Stage.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M1aEnable.SettingChanged += OnM1aSettingChanged;
-        ModConfig.M1aUnlockAllLogicalCores.SettingChanged += OnM1aSettingChanged;
-        ModConfig.M1aJobWorkerCount.SettingChanged += OnM1aSettingChanged;
-        ModConfig.M2aEnable.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M2bEnable.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M2cEnable.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M2SimStrideFrames.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M3aEnable.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M3aKeepT2NativeParallel.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M3aSkipT3ArmsAnimator.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M3aUseNativeBatchPulse.SettingChanged += OnStageOrRuntimeChanged;
-        ModConfig.M3bEnable.SettingChanged += OnM1aSettingChanged;
-        ModConfig.M3bJobWorkerCount.SettingChanged += OnM1aSettingChanged;
-        ModConfig.M3cEnable.SettingChanged += OnM3SurgicalChanged;
-        ModConfig.M3dEnable.SettingChanged += OnM3SurgicalChanged;
-        ModConfig.M3eEnable.SettingChanged += OnM3SurgicalChanged;
-        ModConfig.M3fEnable.SettingChanged += OnM3SurgicalChanged;
-        ModConfig.M4Enable.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4U1AnimParallel.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4U2JobQueueTso.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4U3LightO1.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4U4LodAvx2.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4G1aGroundRayCache.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4G1aGroundCacheMaxAgeMs.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4G1bPoseConverge.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4G1cHostilityRust.SettingChanged += OnM4NativeChanged;
-        ModConfig.M4G1cHostilityIntervalMs.SettingChanged += OnM4NativeChanged;
+        ModConfig.M1aEnable.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M1aUnlockAllLogicalCores.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M1aJobWorkerCount.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M3bEnable.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M3bJobWorkerCount.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M1bKeepT2NativeParallel.SettingChanged += OnStageOrRuntimeChanged;
+
+        // M4 v1 native flags
+        ModConfig.M4Enable.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4U1AnimParallel.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4U2JobQueueTso.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4U3LightO1.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4U4LodAvx2.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4G1aGroundRayCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4G1aGroundCacheMaxAgeMs.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4G1bPoseConverge.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4G1cHostilityRust.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M4G1cHostilityIntervalMs.SettingChanged += OnNativeConfigChanged;
+
+        // V2 native flags
+        ModConfig.V2Enable.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P101SyncCoalesce.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P102CcGrounded.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P103AudioCullPos.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P104MuzzleCool.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P105PhysicsRust.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P107OverheatCold.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P108MiscCleanup.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P201CanStandFoliage.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P202HealLogFix.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P203aMeasureStep.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P204aAiTaskNoAlloc.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P207aNavMeshReuse.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P301Clouds10Hz.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P303Scope6mCull.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P305BlittableCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P306aSoftMask5Hz.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P309Weather10Hz.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P401FbbikFarSkip.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2P402FlaresBatch.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V2DebugSpamNop.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V21SetAimDedup.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V21FarDepenetrationSkip.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V21FarHealthStamina4Hz.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V21MalfunctionCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V22JobQueueSpin.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V22CullFlagsAvx2.SettingChanged += OnNativeConfigChanged;
     }
 
     private static void CheckPluginCoexistence()
@@ -150,7 +142,7 @@ public class Plugin : BasePlugin
                 IL2CPPChainloader.Instance.Plugins.ContainsKey("com.local.myailimit"))
             {
                 MyAILimitDetected = true;
-                LogSource.LogWarning("[Coexistence] Detected 'MyAILimit' (F9/F10). Keep MyAILimit OFF (VANILLA) during M1 A/B benchmarks.");
+                LogSource.LogWarning("[Coexistence] Detected 'MyAILimit' (F9/F10). Keep MyAILimit OFF (VANILLA) during A/B benchmarks.");
             }
         }
         catch (Exception ex)

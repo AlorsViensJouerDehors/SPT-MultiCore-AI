@@ -1,10 +1,7 @@
-using System;
 using System.Text;
-using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
 using SPTMultiCoreAI.Native;
-using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.Diagnostics;
@@ -44,7 +41,7 @@ internal static class ProfilerHud
             return;
         }
 
-        // Fixed-rect HUD only needs to draw during Repaint (skips redundant Layout/MouseMove/Used IMGUI passes = -70% HUD CPU!)
+        // Fixed-rect HUD only needs to draw during Repaint (skips redundant Layout/MouseMove IMGUI passes)
         var ev = Event.current;
         if (ev == null || ev.type != EventType.Repaint || GUI.skin == null)
         {
@@ -65,7 +62,7 @@ internal static class ProfilerHud
             bool hasToast = !string.IsNullOrEmpty(_toastMessage) && now < _toastExpireRealtime;
             float x = ModConfig.HudX.Value;
             float y = ModConfig.HudY.Value;
-            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 620f : 600f;
+            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 650f : 630f;
             float lineH = 17f;
             float h = 28f + _bodyLineCount * lineH + (hasToast ? 22f : 6f);
 
@@ -82,10 +79,7 @@ internal static class ProfilerHud
                 GUI.Label(new Rect(x + 8f, y + h - 22f, w - 16f, 18f), $"» {_toastMessage}", _toastStyle);
             }
         }
-        catch
-        {
-            // Never allow HUD rendering issues to impact gameplay
-        }
+        catch { }
     }
 
     private static void RebuildLines()
@@ -109,16 +103,16 @@ internal static class ProfilerHud
             lines++;
             sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Cbt={RaidContext.CombatAiCount} | Cul={RaidContext.CulledHiddenAiCount} | {AffinityTuner.StatusShort}");
             lines++;
-            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | SimThr={BodyLodController.CountM2SimThrottled} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (O:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes}/S:{BodyLodController.CountHearWakes})");
+            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (O:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes})");
             lines++;
-            if (ModConfig.IsM3Active)
-            {
-                sb.AppendLine(SurgicalOptimizations.BuildHudStatusLine());
-                lines++;
-            }
             if (ModConfig.IsM4Active)
             {
                 sb.AppendLine(NativeBridge.BuildHudStatusLine());
+                lines++;
+            }
+            if (ModConfig.IsV2Active)
+            {
+                sb.AppendLine(NativeBridge.BuildV2HudStatusLine());
                 lines++;
             }
             sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms");
@@ -158,7 +152,7 @@ internal static class ProfilerHud
             lines++;
             sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Cbt={RaidContext.CombatAiCount} | {AffinityTuner.StatusShort}");
             lines++;
-            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | SimThr={BodyLodController.CountM2SimThrottled}");
+            sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled}");
             lines++;
         }
 

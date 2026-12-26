@@ -1,0 +1,1089 @@
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::bsg_common::{
+    GROUND_CACHE_MAX_AGE_MS, MAIN_PLAYER_CC_PTR, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME,
+    MC_OFF_IS_PRONE, MC_OFF_PLAYER, MC_OFF_POSE_LEVEL, MC_OFF_PREV_GROUND_RES, MC_OFF_PREV_POS,
+    PLAYER_OFF_MC, Ray, RaycastHit, Vec3, is_ai_mc, is_ai_player, is_cc_t23, is_player_non_t0,
+    is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
+};
+use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder};
+use crate::unity_hooks::{force_next_implicit_sync, mark_explicit_sync_completed};
+
+// ==================== Verified GameAssembly.dll Physics RVAs (ALL ICF=1!) ====================
+const RVA_GROUND_COLLISION_RAYCAST: usize = 0x0888A90; // EFT.MovementContext.GroundCollisionRaycast
+const RVA_BOT_MOVER_MANUAL_UPDATE: usize = 0x1AC4C90;  // BotMover.ManualUpdate
+const RVA_SIMPLE_CC_MOVE_MID: usize = 0x1D0AE90 + 0x03A5;     // GA!0x1D0B235
+const RVA_SIMPLE_CC_MOVE_EPILOGUE: usize = 0x1D0AE90 + 0x050D; // GA!0x1D0B39D
+const RVA_SIMPLE_CC_INIT_FLAG: usize = 0x75E0098;             // cmp [75E0098h], r14b
+const RVA_EXTRUSION_REFRESH: usize = 0x1CF6EE0;        // ColliderExtrusion.RefreshNeighbours
+const RVA_SIMPLE_CC_UPD_NEIGHBOURS: usize = 0x1D0CB80; // SimpleCharacterController.UpdateNeighboursColliders
+const RVA_WEAPON_OVERLAPPING: usize = 0x077BB50;       // EFT.Player+FirearmController.WeaponOverlapping
+const RVA_MC_CAN_STAND_AT: usize = 0x088ED00;          // EFT.MovementContext.CanStandAt
+const RVA_FOLIAGE_RECALC: usize = 0x24EE880;           // EFT.FoliageIntersectionSystem.RecalculateLocalPoints
+const RVA_DEPENETRATION_BUG: usize = 0x1D0E8F0;        // SimpleCharacterController.ResolveUnityDepenetrationBug (ICF=1)
+const RVA_DEPENETRATION_DRAWRAY: usize = 0x1D0E8F0 + 0x0352; // GA!0x1D0EC42 call UnityEngine.Debug.DrawRay
+const RVA_BALLISTICS_TICK: usize = 0x2507BA0;          // EFT.GameWorld.BallisticsTick
+const RVA_ARMS_LATE_UPDATE: usize = 0x25F13E0;         // EFT.Player.ArmsLateUpdate
+
+// Verified exact byte signatures (dumped directly from GameAssembly.dll)
+const SIG_GROUND_RAYCAST: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+const SIG_BOT_MOVER_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x40];
+const SIG_SIMPLE_CC_MOVE_MID: [u8; 7] = [0x44, 0x38, 0x35, 0x5C, 0x4E, 0x8D, 0x05]; // cmp [rip+0x58D4E5C], r14b
+const SIG_EXTRUSION_REFRESH: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x10];
+const SIG_SIMPLE_CC_UPD_NEIGHBOURS: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x18];
+const SIG_WEAPON_OVERLAPPING: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x20];
+const SIG_MC_CAN_STAND_AT: [u8; 9] = [0x40, 0x56, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00];
+const SIG_FOLIAGE_RECALC: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+const SIG_DEPENETRATION_BUG: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10];
+const SIG_DEPENETRATION_DRAWRAY: [u8; 5] = [0xE8, 0x19, 0x34, 0x79, 0x03];
+const NOP_5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
+const SIG_BALLISTICS_TICK: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
+const SIG_ARMS_LATE_UPDATE: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+
+// Verified field offsets
+const BM_OFF_PLAYER: usize = 0x30;
+const BM_OFF_POSE_FACTOR: usize = 0xA4;
+const BM_OFF_TARGET_POSE: usize = 0x144;
+
+const EXT_OFF_COLLIDER: usize = 0x20;
+const EXT_OFF_CAST_HALO: usize = 0x28;
+const EXT_OFF_NEIGHBOURS_ARR: usize = 0x30;
+const EXT_OFF_NEIGHBOURS_CNT: usize = 0x38;
+const EXT_OFF_CAST_RADIUS: usize = 0x3C;
+
+const CC_OFF_CAST_HALO: usize = 0x3C;
+const CC_ARR_OFF_COLLIDERS: usize = 0x10;
+const CC_ARR_OFF_COUNT: usize = 0x20;
+
+const FC_OFF_PLAYER: usize = 0x80;
+const FC_OFF_OVERLAP: usize = 0xFC;
+
+// ==================== Feature Gates ====================
+pub static ENABLE_G1A_GROUND_RAY_CACHE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_G1B_POSE_CONVERGE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P102_CC_GROUNDED: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P105_PHYSICS_RUST: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P201_CANSTAND_FOLIAGE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V21_FAR_DEPENETRATION: AtomicBool = AtomicBool::new(false);
+
+// ==================== Telemetry ====================
+pub static STAT_G1A_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_G1A_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_G1B_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_G1B_SNAPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_G1B_BLOCKED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P102_CC_RAY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P105_EXT_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P105_CC_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P105_WPN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P201_CANSTAND_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P201_FOLIAGE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V21_DEPENETRATION_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+// ==================== Hooks ====================
+static mut HOOK_GROUND_RAYCAST: InlineHook = InlineHook::empty();
+static mut HOOK_BOT_MOVER: InlineHook = InlineHook::empty();
+static mut HOOK_P102_MID: MidStubHook = MidStubHook::empty();
+static mut HOOK_EXTRUSION_REFRESH: InlineHook = InlineHook::empty();
+static mut HOOK_SIMPLE_CC_NEIGHBOURS: InlineHook = InlineHook::empty();
+static mut HOOK_WEAPON_OVERLAP: InlineHook = InlineHook::empty();
+static mut HOOK_CAN_STAND_AT: InlineHook = InlineHook::empty();
+static mut HOOK_FOLIAGE_RECALC: InlineHook = InlineHook::empty();
+static mut HOOK_DEPENETRATION_BUG: InlineHook = InlineHook::empty();
+static mut HOOK_BALLISTICS_TICK: InlineHook = InlineHook::empty();
+static mut HOOK_ARMS_LATE_UPDATE: InlineHook = InlineHook::empty();
+static mut PATCH_DEPENETRATION_DRAWRAY: AtomicCodePatch = AtomicCodePatch::empty();
+
+// ==================== Fixed-Size Caches (Zero Heap Allocation, Main Thread Only) ====================
+const GROUND_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct GroundCacheEntry {
+    mc_ptr: usize,
+    qpc_time: i64,
+    origin: Vec3,
+    hit: RaycastHit,
+    valid: bool,
+}
+impl GroundCacheEntry {
+    const fn empty() -> Self {
+        Self {
+            mc_ptr: 0,
+            qpc_time: 0,
+            origin: Vec3::ZERO,
+            hit: RaycastHit {
+                point: Vec3::ZERO,
+                normal: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                face_id: 0,
+                distance: 0.0,
+                uv_x: 0.0,
+                uv_y: 0.0,
+                collider_id: 0,
+            },
+            valid: false,
+        }
+    }
+}
+static mut GROUND_CACHE: [GroundCacheEntry; GROUND_SLOTS] = [GroundCacheEntry::empty(); GROUND_SLOTS];
+
+const POSE_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct PoseBlockEntry {
+    bm_ptr: usize,
+    blocked_target: f32,
+    blocked_cur: f32,
+    retry_qpc: i64,
+    next_step_qpc: i64,
+    skipped_frames: u32,
+}
+impl PoseBlockEntry {
+    const fn empty() -> Self {
+        Self {
+            bm_ptr: 0,
+            blocked_target: -1.0,
+            blocked_cur: -1.0,
+            retry_qpc: 0,
+            next_step_qpc: 0,
+            skipped_frames: 0,
+        }
+    }
+}
+static mut POSE_CACHE: [PoseBlockEntry; POSE_SLOTS] = [PoseBlockEntry::empty(); POSE_SLOTS];
+
+const EXT_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct ExtrusionCacheEntry {
+    ext_ptr: usize,
+    col_ptr: usize,
+    last_query_pos: Vec3,
+    cached_base_radius: f32,
+    query_radius: f32,
+    effective_margin: f32,
+    last_qpc: i64,
+    last_count: i32,
+    capacity: i32,
+    valid: bool,
+}
+impl ExtrusionCacheEntry {
+    const fn empty() -> Self {
+        Self {
+            ext_ptr: 0,
+            col_ptr: 0,
+            last_query_pos: Vec3::ZERO,
+            cached_base_radius: 0.0,
+            query_radius: 0.0,
+            effective_margin: 0.40,
+            last_qpc: 0,
+            last_count: 0,
+            capacity: 0,
+            valid: false,
+        }
+    }
+}
+static mut EXT_CACHE: [ExtrusionCacheEntry; EXT_SLOTS] = [ExtrusionCacheEntry::empty(); EXT_SLOTS];
+
+const CC_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct CcNeighbourCacheEntry {
+    arr_ptr: usize,
+    col_ptr: usize,
+    last_desired: Vec3,
+    extra_margin: f32,
+    effective_margin: f32,
+    last_qpc: i64,
+    last_count: i32,
+    capacity: i32,
+    valid: bool,
+}
+impl CcNeighbourCacheEntry {
+    const fn empty() -> Self {
+        Self {
+            arr_ptr: 0,
+            col_ptr: 0,
+            last_desired: Vec3::ZERO,
+            extra_margin: 0.0,
+            effective_margin: 0.40,
+            last_qpc: 0,
+            last_count: 0,
+            capacity: 0,
+            valid: false,
+        }
+    }
+}
+static mut CC_CACHE: [CcNeighbourCacheEntry; CC_SLOTS] = [CcNeighbourCacheEntry::empty(); CC_SLOTS];
+
+const STAND_SLOTS: usize = 128;
+#[derive(Clone, Copy)]
+struct CanStandEntry {
+    mc_ptr: usize,
+    pos: Vec3,
+    last_qpc: i64,
+    max_clear_h: f32,
+    min_blocked_h: f32,
+    has_clear: bool,
+    has_blocked: bool,
+}
+impl CanStandEntry {
+    const fn empty() -> Self {
+        Self {
+            mc_ptr: 0,
+            pos: Vec3::ZERO,
+            last_qpc: 0,
+            max_clear_h: 0.0,
+            min_blocked_h: 1.0,
+            has_clear: false,
+            has_blocked: false,
+        }
+    }
+}
+static mut STAND_CACHE: [CanStandEntry; STAND_SLOTS] = [CanStandEntry::empty(); STAND_SLOTS];
+
+const FOLIAGE_SLOTS: usize = 128;
+#[derive(Clone, Copy)]
+struct FoliageCacheEntry {
+    ptr: usize,
+    last_qpc: i64,
+}
+impl FoliageCacheEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_qpc: 0 }
+    }
+}
+static mut FOLIAGE_CACHE: [FoliageCacheEntry; FOLIAGE_SLOTS] = [FoliageCacheEntry::empty(); FOLIAGE_SLOTS];
+
+// ==================== Install / Uninstall / Reset ====================
+
+pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
+    let mut mask: u64 = 0;
+
+    // Bit 4: M4-G1a GroundCollisionRaycast
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_GROUND_COLLISION_RAYCAST,
+            detour_ground_raycast as *const () as usize,
+            &SIG_GROUND_RAYCAST,
+        )
+    } {
+        unsafe { HOOK_GROUND_RAYCAST = h };
+        mask |= 1u64 << 4;
+    }
+
+    // Bit 5: M4-G1b BotMover.ManualUpdate (with S0-1 <0.0001 epsilon fix!)
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_BOT_MOVER_MANUAL_UPDATE,
+            detour_bot_mover_manual_update as *const () as usize,
+            &SIG_BOT_MOVER_UPDATE,
+        )
+    } {
+        unsafe { HOOK_BOT_MOVER = h };
+        mask |= 1u64 << 5;
+    }
+
+    // Bit 7: V2 P1-02 SimpleCharacterController.Move `_isGrounded (+0xD8)` mid-function short-circuit
+    if let Ok(h) = unsafe { install_p102_mid_stub(ga_base, slab) } {
+        unsafe { HOOK_P102_MID = h };
+        mask |= 1u64 << 7;
+    }
+
+    // Bit 11: V2 P1-05 M3c/M3f zero-bridge Rust physics hooks
+    let mut p105_ok = 0u32;
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_EXTRUSION_REFRESH,
+            detour_extrusion_refresh as *const () as usize,
+            &SIG_EXTRUSION_REFRESH,
+        )
+    } {
+        unsafe { HOOK_EXTRUSION_REFRESH = h };
+        p105_ok |= 1;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_SIMPLE_CC_UPD_NEIGHBOURS,
+            detour_simple_cc_update_neighbours as *const () as usize,
+            &SIG_SIMPLE_CC_UPD_NEIGHBOURS,
+        )
+    } {
+        unsafe { HOOK_SIMPLE_CC_NEIGHBOURS = h };
+        p105_ok |= 2;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_WEAPON_OVERLAPPING,
+            detour_weapon_overlapping as *const () as usize,
+            &SIG_WEAPON_OVERLAPPING,
+        )
+    } {
+        unsafe { HOOK_WEAPON_OVERLAP = h };
+        p105_ok |= 4;
+    }
+    if p105_ok == 7 {
+        mask |= 1u64 << 11;
+    }
+
+    // Bit 12: V2 P2-01 MovementContext.CanStandAt + FoliageIntersectionSystem.RecalculateLocalPoints
+    let mut p201_ok = false;
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_MC_CAN_STAND_AT,
+            detour_can_stand_at as *const () as usize,
+            &SIG_MC_CAN_STAND_AT,
+        )
+    } {
+        unsafe { HOOK_CAN_STAND_AT = h };
+        p201_ok = true;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_FOLIAGE_RECALC,
+            detour_foliage_recalc as *const () as usize,
+            &SIG_FOLIAGE_RECALC,
+        )
+    } {
+        unsafe { HOOK_FOLIAGE_RECALC = h };
+        p201_ok = true;
+    }
+    if p201_ok {
+        mask |= 1u64 << 12;
+    }
+
+    // P1-01 boundary triggers (BallisticsTick + MainPlayer.ArmsLateUpdate): lightweight flag setters
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_BALLISTICS_TICK,
+            detour_ballistics_tick as *const () as usize,
+            &SIG_BALLISTICS_TICK,
+        )
+    } {
+        unsafe { HOOK_BALLISTICS_TICK = h };
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_ARMS_LATE_UPDATE,
+            detour_arms_late_update as *const () as usize,
+            &SIG_ARMS_LATE_UPDATE,
+        )
+    } {
+        unsafe { HOOK_ARMS_LATE_UPDATE = h };
+    }
+
+    // Bit 26 (part 1): P1-06 Debug.DrawRay 5B NOP in ResolveUnityDepenetrationBug
+    if let Ok(p) = unsafe {
+        AtomicCodePatch::verify(
+            ga_base + RVA_DEPENETRATION_DRAWRAY,
+            &SIG_DEPENETRATION_DRAWRAY,
+            &NOP_5,
+        )
+    } {
+        unsafe { PATCH_DEPENETRATION_DRAWRAY = p };
+        mask |= 1u64 << 26;
+    }
+
+    // Bit 28: v2.1 ResolveUnityDepenetrationBug far T2/T3 AI skip (GA!0x1D0E8F0)
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            ga_base + RVA_DEPENETRATION_BUG,
+            detour_depenetration_bug as *const () as usize,
+            &SIG_DEPENETRATION_BUG,
+        )
+    } {
+        unsafe { HOOK_DEPENETRATION_BUG = h };
+        mask |= 1u64 << 28;
+    }
+
+    mask
+}
+
+pub unsafe fn set_debug_drawray_nop(enable: bool) -> bool {
+    unsafe { PATCH_DEPENETRATION_DRAWRAY.set_active(enable) }
+}
+
+pub unsafe fn uninstall_all() {
+    ENABLE_G1A_GROUND_RAY_CACHE.store(false, Ordering::SeqCst);
+    ENABLE_G1B_POSE_CONVERGE.store(false, Ordering::SeqCst);
+    ENABLE_P102_CC_GROUNDED.store(false, Ordering::SeqCst);
+    ENABLE_P105_PHYSICS_RUST.store(false, Ordering::SeqCst);
+    ENABLE_P201_CANSTAND_FOLIAGE.store(false, Ordering::SeqCst);
+    ENABLE_V21_FAR_DEPENETRATION.store(false, Ordering::SeqCst);
+    unsafe {
+        let _ = PATCH_DEPENETRATION_DRAWRAY.set_active(false);
+        HOOK_GROUND_RAYCAST.uninstall();
+        HOOK_BOT_MOVER.uninstall();
+        HOOK_P102_MID.uninstall();
+        HOOK_EXTRUSION_REFRESH.uninstall();
+        HOOK_SIMPLE_CC_NEIGHBOURS.uninstall();
+        HOOK_WEAPON_OVERLAP.uninstall();
+        HOOK_CAN_STAND_AT.uninstall();
+        HOOK_FOLIAGE_RECALC.uninstall();
+        HOOK_DEPENETRATION_BUG.uninstall();
+        HOOK_BALLISTICS_TICK.uninstall();
+        HOOK_ARMS_LATE_UPDATE.uninstall();
+    }
+}
+
+pub unsafe fn reset_caches() {
+    unsafe {
+        GROUND_CACHE = [GroundCacheEntry::empty(); GROUND_SLOTS];
+        POSE_CACHE = [PoseBlockEntry::empty(); POSE_SLOTS];
+        EXT_CACHE = [ExtrusionCacheEntry::empty(); EXT_SLOTS];
+        CC_CACHE = [CcNeighbourCacheEntry::empty(); CC_SLOTS];
+        STAND_CACHE = [CanStandEntry::empty(); STAND_SLOTS];
+        FOLIAGE_CACHE = [FoliageCacheEntry::empty(); FOLIAGE_SLOTS];
+    }
+}
+
+// ==================== V2 P1-02: SimpleCharacterController.Move `_isGrounded` Mid-Stub ====================
+// Verified exact machine code at GA!0x1D0B235 (+0x03A5): `44 38 35 5C 4E 8D 05` (`cmp [ga+0x75E0098], r14b`).
+// Register liveness verified: `rax` is dead at +0x03A5 (both incoming paths overwrite rax before reading it).
+// When ENABLE_P102_CC_GROUNDED != 0 && [rbx+0xD8] (_isGrounded) != 0:
+//   writes [rbx+0xD9] (_isAbsoluteGrounded) = 1, increments STAT_P102_CC_RAY_SKIPPED, jumps directly to epilogue +0x050D!
+// Otherwise executes exact relocated `cmp byte ptr [ga+0x75E0098], r14b` (preserving RFLAGS!) and jumps to +0x03AC.
+unsafe fn install_p102_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<MidStubHook, &'static str> {
+    let target = ga_base + RVA_SIMPLE_CC_MOVE_MID;
+    let resume_orig = (target + SIG_SIMPLE_CC_MOVE_MID.len()) as u64; // +0x03AC
+    let epilogue = (ga_base + RVA_SIMPLE_CC_MOVE_EPILOGUE) as u64;    // +0x050D
+    let init_flag_addr = (ga_base + RVA_SIMPLE_CC_INIT_FLAG) as u64;
+    let enable_addr = &ENABLE_P102_CC_GROUNDED as *const AtomicBool as u64;
+    let stat_addr = &STAT_P102_CC_RAY_SKIPPED as *const AtomicU64 as u64;
+
+    let mut sb = StubBuilder::new();
+    // mov rax, enable_addr; cmp byte ptr [rax], 0; je orig
+    sb.emit_mov_rax_u64(enable_addr);
+    sb.push(&[0x80, 0x38, 0x00, 0x74, 0x00]);
+    let je_orig_1 = sb.pos() - 1;
+
+    // cmp byte ptr [rbx + 0xD8], 0; je orig
+    sb.push(&[0x80, 0xBB, 0xD8, 0x00, 0x00, 0x00, 0x00, 0x74, 0x00]);
+    let je_orig_2 = sb.pos() - 1;
+
+    // mov byte ptr [rbx + 0xD9], 1
+    sb.push(&[0xC6, 0x83, 0xD9, 0x00, 0x00, 0x00, 0x01]);
+    // mov rax, stat_addr; inc qword ptr [rax]
+    sb.emit_mov_rax_u64(stat_addr);
+    sb.push(&[0x48, 0xFF, 0x00]);
+    // jmp epilogue (+0x050D)
+    sb.emit_abs_jmp(epilogue);
+
+    let orig_lbl = sb.pos();
+    sb.patch_rel8(je_orig_1, orig_lbl);
+    sb.patch_rel8(je_orig_2, orig_lbl);
+
+    // Original relocated instruction: mov rax, init_flag_addr; cmp byte ptr [rax], r14b (44 38 30)
+    // Note: `jmp [rip+0]` does NOT modify RFLAGS, so ZF from `cmp` arrives intact at +0x03BF `jne`!
+    sb.emit_mov_rax_u64(init_flag_addr);
+    sb.push(&[0x44, 0x38, 0x30]);
+    sb.emit_abs_jmp(resume_orig);
+
+    unsafe { MidStubHook::install(slab, target, &SIG_SIMPLE_CC_MOVE_MID, sb.as_slice()) }
+}
+
+// ==================== P1-01 Boundary Sync Triggers ====================
+
+type FloatMethodFn = unsafe extern "C" fn(*mut u8, f32, *const u8);
+
+unsafe extern "C" fn detour_ballistics_tick(gw: *mut u8, dt: f32, method: *const u8) {
+    force_next_implicit_sync();
+    let orig: FloatMethodFn = unsafe { core::mem::transmute(HOOK_BALLISTICS_TICK.trampoline) };
+    unsafe { orig(gw, dt, method) };
+}
+
+unsafe extern "C" fn detour_arms_late_update(player: *mut u8, dt: f32, method: *const u8) {
+    let is_main = (player as usize) == MAIN_PLAYER_PTR.load(Ordering::Relaxed);
+    let orig: FloatMethodFn = unsafe { core::mem::transmute(HOOK_ARMS_LATE_UPDATE.trampoline) };
+    unsafe { orig(player, dt, method) };
+    // v2.1: MainPlayer.ArmsLateUpdate calls explicit `Simulation.SyncTransforms` (`UP!0xCF3650`),
+    // so mark the frame sync completed to eliminate redundant trailing implicit syncs!
+    if is_main {
+        mark_explicit_sync_completed();
+    }
+}
+
+// ==================== v2.1 Bit 28: GA!0x1D0E8F0 SimpleCC.ResolveUnityDepenetrationBug ====================
+// Verified Win64 ABI: rcx = hidden *mut Vec3, rdx = SimpleCC*, r8 = *const Vec3 point, r9 = MethodInfo*; returns rcx.
+// For far/offscreen T2/T3 AI only (NEVER MainPlayer, NEVER T0/T1!), returns *point immediately without extra RaycastNonAlloc.
+
+type DepenetrationBugFn = unsafe extern "C" fn(*mut Vec3, *mut u8, *const Vec3, *const u8) -> *mut Vec3;
+
+unsafe extern "C" fn detour_depenetration_bug(
+    ret_out: *mut Vec3,
+    cc: *mut u8,
+    point: *const Vec3,
+    method: *const u8,
+) -> *mut Vec3 {
+    if ENABLE_V21_FAR_DEPENETRATION.load(Ordering::Relaxed)
+        && !ret_out.is_null()
+        && !point.is_null()
+        && is_cc_t23(cc as usize)
+    {
+        unsafe { *ret_out = *point };
+        STAT_V21_DEPENETRATION_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return ret_out;
+    }
+    let orig: DepenetrationBugFn = unsafe { core::mem::transmute(HOOK_DEPENETRATION_BUG.trampoline) };
+    unsafe { orig(ret_out, cc, point, method) }
+}
+
+// ==================== M4-G1a: GA!0x0888A90 EFT.MovementContext.GroundCollisionRaycast ====================
+
+type GroundRaycastFn = unsafe extern "C" fn(
+    mc: *mut u8,
+    ray: *const Ray,
+    ground_dist: f32,
+    add_search: f32,
+    delta_time: f32,
+    out_hit: *mut RaycastHit,
+    method_info: *const u8,
+) -> u8;
+
+unsafe extern "C" fn detour_ground_raycast(
+    mc: *mut u8,
+    ray: *const Ray,
+    ground_dist: f32,
+    add_search: f32,
+    delta_time: f32,
+    out_hit: *mut RaycastHit,
+    method_info: *const u8,
+) -> u8 {
+    let orig: GroundRaycastFn = unsafe { core::mem::transmute(HOOK_GROUND_RAYCAST.trampoline) };
+
+    if !ENABLE_G1A_GROUND_RAY_CACHE.load(Ordering::Relaxed)
+        || mc.is_null()
+        || ray.is_null()
+        || out_hit.is_null()
+    {
+        return unsafe { orig(mc, ray, ground_dist, add_search, delta_time, out_hit, method_info) };
+    }
+
+    unsafe {
+        if !is_ai_mc(mc) {
+            return orig(mc, ray, ground_dist, add_search, delta_time, out_hit, method_info);
+        }
+
+        STAT_G1A_TOTAL.fetch_add(1, Ordering::Relaxed);
+
+        let prev_grounded = *mc.add(MC_OFF_PREV_GROUND_RES) != 0;
+        let freefall = *(mc.add(MC_OFF_FREEFALL_TIME) as *const f32);
+        let r = *ray;
+        let req_dist = ground_dist + add_search;
+
+        let slot = ptr_slot(mc as usize, GROUND_SLOTS - 1);
+        let entry = &mut GROUND_CACHE[slot];
+        let now = now_qpc();
+        let player_ptr = *(mc.add(MC_OFF_PLAYER) as *const usize);
+        let is_far_flat = is_player_t23(player_ptr) && entry.hit.normal.y > 0.94;
+        let base_age_ms = GROUND_CACHE_MAX_AGE_MS.load(Ordering::Relaxed) as i64;
+        let max_age_ticks = (if is_far_flat { (base_age_ms * 2).min(180) } else { base_age_ms }) * qpc_ticks_per_ms();
+        let max_xz_sq = if is_far_flat { 0.0484f32 } else { 0.0196f32 }; // 0.22m far T2/T3 vs 0.14m close T0/T1
+        let max_dy = if is_far_flat { 0.055f32 } else { 0.035f32 };
+
+        if prev_grounded
+            && freefall <= 0.001
+            && r.direction.y < -0.98
+            && entry.valid
+            && entry.mc_ptr == mc as usize
+            && (now - entry.qpc_time) <= max_age_ticks
+        {
+            let dx = r.origin.x - entry.origin.x;
+            let dy = r.origin.y - entry.origin.y;
+            let dz = r.origin.z - entry.origin.z;
+            let adj_dist = (entry.hit.distance + dy).max(0.0);
+            if (dx * dx + dz * dz) <= max_xz_sq && dy.abs() <= max_dy && req_dist >= adj_dist + 0.04 {
+                let mut h = entry.hit;
+                h.distance = adj_dist;
+                h.point.x = r.origin.x;
+                h.point.z = r.origin.z;
+                *out_hit = h;
+                STAT_G1A_HITS.fetch_add(1, Ordering::Relaxed);
+                return 1;
+            }
+        }
+
+        let res = orig(mc, ray, ground_dist, add_search, delta_time, out_hit, method_info);
+        if res != 0 {
+            let h = *out_hit;
+            if h.normal.y > 0.90 && h.collider_id != 0 && r.direction.y < -0.98 {
+                entry.mc_ptr = mc as usize;
+                entry.qpc_time = now;
+                entry.origin = r.origin;
+                entry.hit = h;
+                entry.valid = true;
+            } else {
+                entry.valid = false;
+            }
+        } else {
+            entry.valid = false;
+        }
+        res
+    }
+}
+
+// ==================== M4-G1b (Fixed S0-1): GA!0x1AC4C90 BotMover.ManualUpdate ====================
+// S0-1 BUG FIX: Vanilla constant GA!0x6A1E928 is float.Epsilon (1.4e-45f), NOT 1e-4!
+// Previously `if diff < 0.0001 { orig(); return; }` leaked 900-frame Zeno decay & 0.9999997f ULP loops!
+// Now when `0 < diff < 0.002`, we temporarily mask `TargetPose = cur` so ChangePose/CanStandAt/Foliage
+// are 100% skipped while LocalAvoidance & path checks still execute at full rate!
+
+type VoidThisFn = unsafe extern "C" fn(this_ptr: *mut u8, method_info: *const u8);
+
+unsafe extern "C" fn detour_bot_mover_manual_update(bm: *mut u8, method_info: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_BOT_MOVER.trampoline) };
+
+    if !ENABLE_G1B_POSE_CONVERGE.load(Ordering::Relaxed) || bm.is_null() {
+        unsafe { orig(bm, method_info) };
+        return;
+    }
+
+    unsafe {
+        STAT_G1B_TOTAL.fetch_add(1, Ordering::Relaxed);
+
+        let player = *(bm.add(BM_OFF_PLAYER) as *const *mut u8);
+        if player.is_null() {
+            orig(bm, method_info);
+            return;
+        }
+        let mc = *(player.add(PLAYER_OFF_MC) as *const *mut u8);
+        if mc.is_null() {
+            orig(bm, method_info);
+            return;
+        }
+
+        let target_ptr = bm.add(BM_OFF_TARGET_POSE) as *mut f32;
+        let factor_ptr = bm.add(BM_OFF_POSE_FACTOR) as *mut f32;
+        let cur_pose_ptr = mc.add(MC_OFF_POSE_LEVEL) as *const f32;
+
+        let target = *target_ptr;
+        let cur = *cur_pose_ptr;
+        let diff = (target - cur).abs();
+
+        // Exact IEEE-754 zero: vanilla skips ChangePose naturally
+        if diff == 0.0 {
+            orig(bm, method_info);
+            return;
+        }
+
+        // S0-1 FIX: Sub-millimeter epsilon tail (diff < 0.002) -> mask TargetPose = cur to kill
+        // vanilla's 980-frame float.Epsilon Zeno decay & ULP stand-up loop!
+        if diff < 0.002 {
+            *target_ptr = cur;
+            orig(bm, method_info);
+            *target_ptr = target;
+            STAT_G1B_SNAPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let slot = ptr_slot(bm as usize, POSE_SLOTS - 1);
+        let pentry = &mut POSE_CACHE[slot];
+        let now = now_qpc();
+        let ticks_ms = qpc_ticks_per_ms();
+
+        // Case 1: Small tail (0.002..0.03) -> snap in 1 frame with factor = 1.0
+        if diff < 0.03 {
+            let orig_factor = *factor_ptr;
+            *factor_ptr = 1.0;
+            orig(bm, method_info);
+            *factor_ptr = orig_factor;
+
+            let after = *cur_pose_ptr;
+            if (after - cur).abs() < 0.0001 {
+                pentry.bm_ptr = bm as usize;
+                pentry.blocked_target = target;
+                pentry.blocked_cur = cur;
+                pentry.retry_qpc = now + 150 * ticks_ms;
+                pentry.skipped_frames = 0;
+            } else {
+                pentry.retry_qpc = 0;
+                pentry.skipped_frames = 0;
+                STAT_G1B_SNAPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        // Case 2: Blocked under low ceiling -> rate-limit retries to 6.7Hz (150ms)
+        if pentry.bm_ptr == bm as usize
+            && (pentry.blocked_target - target).abs() < 0.01
+            && (pentry.blocked_cur - cur).abs() < 0.005
+            && now < pentry.retry_qpc
+        {
+            *target_ptr = cur;
+            orig(bm, method_info);
+            *target_ptr = target;
+            STAT_G1B_BLOCKED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        // Case 3: Normal pose transition -> batch at ~18Hz (55ms) with exact factor compensation
+        if pentry.bm_ptr == bm as usize && now < pentry.next_step_qpc && pentry.skipped_frames < 5 {
+            pentry.skipped_frames += 1;
+            *target_ptr = cur;
+            orig(bm, method_info);
+            *target_ptr = target;
+            STAT_G1B_BLOCKED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let mult = if pentry.bm_ptr == bm as usize && pentry.skipped_frames > 0 {
+            (pentry.skipped_frames + 1) as f32
+        } else {
+            1.0
+        };
+
+        if mult > 1.01 {
+            let orig_factor = *factor_ptr;
+            *factor_ptr = (orig_factor * mult).min(1.0);
+            orig(bm, method_info);
+            *factor_ptr = orig_factor;
+        } else {
+            orig(bm, method_info);
+        }
+
+        pentry.bm_ptr = bm as usize;
+        pentry.skipped_frames = 0;
+
+        let after = *cur_pose_ptr;
+        if target > cur && (after - cur).abs() < 0.0001 {
+            pentry.blocked_target = target;
+            pentry.blocked_cur = cur;
+            pentry.retry_qpc = now + 150 * ticks_ms;
+            pentry.next_step_qpc = 0;
+        } else {
+            pentry.retry_qpc = 0;
+            pentry.next_step_qpc = now + 55 * ticks_ms;
+        }
+    }
+}
+
+// ==================== V2 P1-05a: GA!0x1CF6EE0 ColliderExtrusion.RefreshNeighbours ====================
+
+type ExtrusionRefreshFn = unsafe extern "C" fn(*mut u8, *const Vec3, *const Vec3, *const u8);
+
+unsafe extern "C" fn detour_extrusion_refresh(
+    ext: *mut u8,
+    pos: *const Vec3,
+    motion: *const Vec3,
+    method: *const u8,
+) {
+    let orig: ExtrusionRefreshFn = unsafe { core::mem::transmute(HOOK_EXTRUSION_REFRESH.trampoline) };
+
+    if !ENABLE_P105_PHYSICS_RUST.load(Ordering::Relaxed)
+        || ext.is_null()
+        || pos.is_null()
+        || motion.is_null()
+    {
+        unsafe { orig(ext, pos, motion, method) };
+        return;
+    }
+
+    unsafe {
+        let col = *(ext.add(EXT_OFF_COLLIDER) as *const usize);
+        let arr = *(ext.add(EXT_OFF_NEIGHBOURS_ARR) as *const usize);
+        if col < 0x10000 || arr < 0x10000 {
+            orig(ext, pos, motion, method);
+            return;
+        }
+        let capacity = *((arr + 0x18) as *const i32);
+        if capacity <= 0 {
+            orig(ext, pos, motion, method);
+            return;
+        }
+
+        let p = *pos;
+        let m = *motion;
+        let query_pos = Vec3 {
+            x: p.x + m.x * 0.5,
+            y: p.y + m.y * 0.5,
+            z: p.z + m.z * 0.5,
+        };
+        let half_motion = (m.x * m.x + m.y * m.y + m.z * m.z).sqrt() * 0.5;
+
+        let now = now_qpc();
+        let max_age_ticks = 100 * qpc_ticks_per_ms(); // 100ms
+        let slot = ptr_slot(ext as usize, EXT_SLOTS - 1);
+        let entry = &mut EXT_CACHE[slot];
+
+        if entry.valid
+            && entry.ext_ptr == ext as usize
+            && entry.col_ptr == col
+            && entry.last_count < entry.capacity
+            && (now - entry.last_qpc) <= max_age_ticks
+        {
+            let drift = query_pos.dist_sq(entry.last_query_pos).sqrt();
+            let required_radius = entry.cached_base_radius + half_motion;
+            if drift + required_radius <= entry.query_radius {
+                *(ext.add(EXT_OFF_CAST_RADIUS) as *mut f32) = entry.cached_base_radius;
+                *(ext.add(EXT_OFF_NEIGHBOURS_CNT) as *mut i32) = entry.last_count;
+                STAT_P105_EXT_HITS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        // Cache miss: temporarily expand `_castHalo` by adaptive margin so vanilla runs exact superset query!
+        let margin = if entry.ext_ptr == ext as usize {
+            entry.effective_margin
+        } else {
+            0.40
+        };
+        let halo_ptr = ext.add(EXT_OFF_CAST_HALO) as *mut f32;
+        let orig_halo = *halo_ptr;
+        *halo_ptr = orig_halo + margin;
+        orig(ext, pos, motion, method);
+        *halo_ptr = orig_halo;
+
+        let mut count = *(ext.add(EXT_OFF_NEIGHBOURS_CNT) as *const i32);
+        let expanded_cast_r = *(ext.add(EXT_OFF_CAST_RADIUS) as *const f32);
+        let base_cast_r = (expanded_cast_r - margin).max(0.001);
+        *(ext.add(EXT_OFF_CAST_RADIUS) as *mut f32) = base_cast_r;
+
+        let saturated = count >= capacity;
+        let mut next_margin = margin;
+        if saturated && margin > 0.0 {
+            // Re-query at exact vanilla radius and shrink margin to break dense-shelf saturation loops!
+            orig(ext, pos, motion, method);
+            count = *(ext.add(EXT_OFF_NEIGHBOURS_CNT) as *const i32);
+            next_margin = 0.12;
+        } else if !saturated && margin < 0.40 && count * 2 < capacity {
+            next_margin = 0.40;
+        }
+
+        *entry = ExtrusionCacheEntry {
+            ext_ptr: ext as usize,
+            col_ptr: col,
+            last_query_pos: query_pos,
+            cached_base_radius: base_cast_r,
+            query_radius: base_cast_r + half_motion + margin,
+            effective_margin: next_margin,
+            last_qpc: now,
+            last_count: count,
+            capacity,
+            valid: !saturated,
+        };
+    }
+}
+
+// ==================== V2 P1-05b: GA!0x1D0CB80 SimpleCharacterController.UpdateNeighboursColliders ====================
+
+type SimpleCcNeighboursFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *const Vec3, *const u8);
+
+unsafe extern "C" fn detour_simple_cc_update_neighbours(
+    cc: *mut u8,
+    collider: *mut u8,
+    neighbours_arr: *mut u8,
+    desired_point: *const Vec3,
+    method: *const u8,
+) {
+    let orig: SimpleCcNeighboursFn =
+        unsafe { core::mem::transmute(HOOK_SIMPLE_CC_NEIGHBOURS.trampoline) };
+
+    if !ENABLE_P105_PHYSICS_RUST.load(Ordering::Relaxed)
+        || cc.is_null()
+        || collider.is_null()
+        || neighbours_arr.is_null()
+        || desired_point.is_null()
+    {
+        unsafe { orig(cc, collider, neighbours_arr, desired_point, method) };
+        return;
+    }
+
+    // MainPlayer stays 100% exact vanilla (zero bridge tax!)
+    if (cc as usize) == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) {
+        unsafe { orig(cc, collider, neighbours_arr, desired_point, method) };
+        return;
+    }
+
+    unsafe {
+        let arr = *(neighbours_arr.add(CC_ARR_OFF_COLLIDERS) as *const usize);
+        if arr < 0x10000 {
+            orig(cc, collider, neighbours_arr, desired_point, method);
+            return;
+        }
+        let capacity = *((arr + 0x18) as *const i32);
+        if capacity <= 0 {
+            orig(cc, collider, neighbours_arr, desired_point, method);
+            return;
+        }
+
+        let desired = *desired_point;
+        let now = now_qpc();
+        let max_age_ticks = 100 * qpc_ticks_per_ms();
+        let slot = ptr_slot(neighbours_arr as usize, CC_SLOTS - 1);
+        let entry = &mut CC_CACHE[slot];
+
+        if entry.valid
+            && entry.arr_ptr == neighbours_arr as usize
+            && entry.col_ptr == collider as usize
+            && entry.last_count < entry.capacity
+            && (now - entry.last_qpc) <= max_age_ticks
+        {
+            let allowed = (entry.extra_margin - 0.05).max(0.02);
+            if desired.dist_sq(entry.last_desired) <= allowed * allowed {
+                *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *mut i32) = entry.last_count;
+                STAT_P105_CC_HITS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        let margin = if entry.arr_ptr == neighbours_arr as usize {
+            entry.effective_margin
+        } else {
+            0.40
+        };
+        let halo_ptr = cc.add(CC_OFF_CAST_HALO) as *mut f32;
+        let orig_halo = *halo_ptr;
+        *halo_ptr = orig_halo + margin;
+        orig(cc, collider, neighbours_arr, desired_point, method);
+        *halo_ptr = orig_halo;
+
+        let mut count = *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *const i32);
+        let saturated = count >= capacity;
+        let mut next_margin = margin;
+        if saturated && margin > 0.0 {
+            orig(cc, collider, neighbours_arr, desired_point, method);
+            count = *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *const i32);
+            next_margin = 0.12;
+        } else if !saturated && margin < 0.40 && count * 2 < capacity {
+            next_margin = 0.40;
+        }
+
+        *entry = CcNeighbourCacheEntry {
+            arr_ptr: neighbours_arr as usize,
+            col_ptr: collider as usize,
+            last_desired: desired,
+            extra_margin: margin,
+            effective_margin: next_margin,
+            last_qpc: now,
+            last_count: count,
+            capacity,
+            valid: !saturated,
+        };
+    }
+}
+
+// ==================== V2 P1-05c: GA!0x077BB50 FirearmController.WeaponOverlapping ====================
+
+unsafe extern "C" fn detour_weapon_overlapping(fc: *mut u8, method: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_WEAPON_OVERLAP.trampoline) };
+
+    if !ENABLE_P105_PHYSICS_RUST.load(Ordering::Relaxed) || fc.is_null() {
+        unsafe { orig(fc, method) };
+        return;
+    }
+
+    unsafe {
+        let player = *(fc.add(FC_OFF_PLAYER) as *const usize);
+        if is_ai_player(player) {
+            let overlap = *(fc.add(FC_OFF_OVERLAP) as *const f32);
+            if overlap <= 0.001 && is_player_non_t0(player) {
+                STAT_P105_WPN_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        orig(fc, method);
+    }
+}
+
+// ==================== V2 P2-01a: GA!0x088ED00 MovementContext.CanStandAt ====================
+// Uses triple-verified `is_ai_mc` (NEVER `_isBot +0x48`!) + zero-icall `PreviousPosition (+0x378)`.
+
+type CanStandAtFn = unsafe extern "C" fn(*mut u8, f32, *const u8) -> u8;
+
+unsafe extern "C" fn detour_can_stand_at(mc: *mut u8, h: f32, method: *const u8) -> u8 {
+    let orig: CanStandAtFn = unsafe { core::mem::transmute(HOOK_CAN_STAND_AT.trampoline) };
+
+    if !ENABLE_P201_CANSTAND_FOLIAGE.load(Ordering::Relaxed) || mc.is_null() {
+        return unsafe { orig(mc, h, method) };
+    }
+
+    unsafe {
+        if !is_ai_mc(mc) || *mc.add(MC_OFF_IS_PRONE) != 0 {
+            return orig(mc, h, method);
+        }
+
+        let cur_pose = *(mc.add(MC_OFF_POSE_LEVEL) as *const f32);
+        if h < cur_pose {
+            STAT_P201_CANSTAND_HITS.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+
+        let pos = *(mc.add(MC_OFF_PREV_POS) as *const Vec3);
+        let clamped_h = h.clamp(0.0, 1.0);
+        let now = now_qpc();
+        let max_age_ticks = 150 * qpc_ticks_per_ms();
+
+        let slot = ptr_slot(mc as usize, STAND_SLOTS - 1);
+        let entry = &mut STAND_CACHE[slot];
+
+        if entry.mc_ptr == mc as usize
+            && (now - entry.last_qpc) <= max_age_ticks
+            && pos.dist_sq(entry.pos) <= 0.0064
+        {
+            let clear_tol = if clamped_h >= 0.94 { 0.025 } else { 0.005 };
+            if entry.has_clear && clamped_h <= entry.max_clear_h + clear_tol {
+                STAT_P201_CANSTAND_HITS.fetch_add(1, Ordering::Relaxed);
+                return 1;
+            }
+            if entry.has_blocked && clamped_h >= entry.min_blocked_h - 0.005 {
+                STAT_P201_CANSTAND_HITS.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+        }
+
+        let res = orig(mc, h, method);
+        let stale = entry.mc_ptr != mc as usize
+            || (now - entry.last_qpc) > max_age_ticks
+            || pos.dist_sq(entry.pos) > 0.0064;
+        if stale {
+            *entry = CanStandEntry {
+                mc_ptr: mc as usize,
+                pos,
+                last_qpc: now,
+                max_clear_h: 0.0,
+                min_blocked_h: 1.0,
+                has_clear: false,
+                has_blocked: false,
+            };
+        }
+        if res != 0 {
+            if !entry.has_clear || clamped_h > entry.max_clear_h {
+                entry.has_clear = true;
+                entry.max_clear_h = clamped_h;
+            }
+        } else if !entry.has_blocked || clamped_h < entry.min_blocked_h {
+            entry.has_blocked = true;
+            entry.min_blocked_h = clamped_h;
+        }
+        res
+    }
+}
+
+// ==================== V2 P2-01b: GA!0x24EE880 FoliageIntersectionSystem.RecalculateLocalPoints ====================
+
+unsafe extern "C" fn detour_foliage_recalc(this: *mut u8, method: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_FOLIAGE_RECALC.trampoline) };
+
+    if !ENABLE_P201_CANSTAND_FOLIAGE.load(Ordering::Relaxed) || this.is_null() {
+        unsafe { orig(this, method) };
+        return;
+    }
+
+    unsafe {
+        let now = now_qpc();
+        let slot = ptr_slot(this as usize, FOLIAGE_SLOTS - 1);
+        let entry = &mut FOLIAGE_CACHE[slot];
+        if entry.ptr == this as usize && (now - entry.last_qpc) < 80 * qpc_ticks_per_ms() {
+            STAT_P201_FOLIAGE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        entry.ptr = this as usize;
+        entry.last_qpc = now;
+        orig(this, method);
+    }
+}

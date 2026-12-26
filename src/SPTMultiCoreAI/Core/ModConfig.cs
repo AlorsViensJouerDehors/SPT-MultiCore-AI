@@ -22,22 +22,15 @@ public enum HudDisplayMode
 public enum M1StagePreset
 {
     Off = 0,
-    M1a_Affinity = 1,
-    M1b_BodyLod = 2,
-    M1c_FullM1 = 3,
-    M2a_BrainThrottle = 4,
-    M2b_SimBodyThrottle = 5,
-    M2c_FullM2 = 6,
-    M3_FullM3 = 7,
-    M4_FullM4 = 8
+    M1c_FullM1 = 1,
+    M4_v1 = 2,
+    V2_Full = 3
 }
 
 public enum T3AnimatorThrottleMode
 {
     Off = 0,
-    CullCompletely = 1,
-    ManualThrottle = 2,
-    NativeBatchPulse = 3
+    ManualThrottle = 1
 }
 
 internal static class ModConfig
@@ -47,41 +40,31 @@ internal static class ModConfig
     internal static ConfigEntry<M1StagePreset> M1Stage;
     internal static ConfigEntry<string> ReportOutputDir;
 
-    // 2. Profiler (M0)
+    // 2. Profiler (F8 / HUD)
     internal static ConfigEntry<ProfilerHookTier> HookTier;
     internal static ConfigEntry<float> BaselineNoAiFrameMs;
     internal static ConfigEntry<int> WindowFrames;
     internal static ConfigEntry<int> AutoLogEveryNWindows;
-    internal static ConfigEntry<bool> AutoRunEngineAudit;
-    internal static ConfigEntry<float> EngineAuditDelaySeconds;
 
     // 3. HUD
     internal static ConfigEntry<HudDisplayMode> HudMode;
     internal static ConfigEntry<int> HudX;
     internal static ConfigEntry<int> HudY;
 
-    // 4. Hotkeys (non-conflicting with MyAILimit F9/F10 and ConfigManager F12)
+    // 4. Hotkeys
     internal static ConfigEntry<KeyCode> CycleHudKey;
     internal static ConfigEntry<KeyCode> ToggleRuntimeKey;
     internal static ConfigEntry<KeyCode> DumpReportKey;
     internal static ConfigEntry<KeyCode> CycleM1StageKey;
-    internal static ConfigEntry<KeyCode> ProbeModifierKey;
-    internal static ConfigEntry<KeyCode> EngineAuditKey;
-    internal static ConfigEntry<KeyCode> ProbeAKey;
-    internal static ConfigEntry<KeyCode> ProbeBKey;
-    internal static ConfigEntry<KeyCode> ProbeBOffThreadKey;
+    internal static ConfigEntry<KeyCode> ModifierKey;
     internal static ConfigEntry<KeyCode> CycleWorkersKey;
 
-    // 5. Probes (M0)
-    internal static ConfigEntry<int> ProbeARayCount;
-    internal static ConfigEntry<int> ProbeARounds;
-    internal static ConfigEntry<int> ProbeAMinCommandsPerJob;
-    internal static ConfigEntry<int> ProbeBMaxNodesPerStep;
-
-    // 6. M1a: CPU Affinity & Job Workers
+    // 6. M1a / M3b: CPU Affinity & Job Workers
     internal static ConfigEntry<bool> M1aEnable;
     internal static ConfigEntry<bool> M1aUnlockAllLogicalCores;
     internal static ConfigEntry<int> M1aJobWorkerCount;
+    internal static ConfigEntry<bool> M3bEnable;
+    internal static ConfigEntry<int> M3bJobWorkerCount;
 
     // 7. M1b: Dual-Frustum Parallel LOD & Native Body/Animator Stripping
     internal static ConfigEntry<bool> M1bEnable;
@@ -96,6 +79,7 @@ internal static class ModConfig
     internal static ConfigEntry<bool> M1bStripEnabledAnimators;
     internal static ConfigEntry<bool> M1bDisableFarTriggerSearcher;
     internal static ConfigEntry<T3AnimatorThrottleMode> M1bT3AnimatorMode;
+    internal static ConfigEntry<bool> M1bKeepT2NativeParallel;
     internal static ConfigEntry<int> M1bT2AnimatorStrideFrames;
     internal static ConfigEntry<int> M1bT3AnimatorStrideFrames;
     internal static ConfigEntry<bool> M1bSyncOfflineCulling;
@@ -107,52 +91,7 @@ internal static class ModConfig
     internal static ConfigEntry<int> M1cT3VisualPassStrideFrames;
     internal static ConfigEntry<float> M1cHitWakeDurationSec;
 
-    // 9. M2a/M2b: Synchronized T3 Non-Combat Brain & Delta-Accumulated Body Simulation Throttling
-    internal static ConfigEntry<bool> M2aEnable;
-    internal static ConfigEntry<bool> M2aThrottleCoreAgent;
-    internal static ConfigEntry<bool> M2bEnable;
-    internal static ConfigEntry<bool> M2bThrottleArmsUpdate;
-    internal static ConfigEntry<bool> M2bScaleT3CharControllerStep;
-    internal static ConfigEntry<bool> M2bDisableT3DepenetrationWorkaround;
-    internal static ConfigEntry<int> M2SimStrideFrames;
-    internal static ConfigEntry<float> M2MinThrottleDistance;
-    internal static ConfigEntry<float> M2HearWakeDurationSec;
-    internal static ConfigEntry<float> M2MaxAccumulatedDtSec;
-
-    // 10. M2c: Probe-A Async Combat Vision Raycast Batcher (RaycastCommand.ScheduleBatch)
-    internal static ConfigEntry<bool> M2cEnable;
-    internal static ConfigEntry<float> M2cMinAsyncDistance;
-    internal static ConfigEntry<float> M2cMaxCacheAgeSec;
-    internal static ConfigEntry<float> M2cMaxEndpointDriftMeters;
-    internal static ConfigEntry<float> M2cMaxOccludedCacheAgeSec;
-    internal static ConfigEntry<float> M2cMaxOccludedDriftMeters;
-    internal static ConfigEntry<int> M2cMinRaysToSchedule;
-    internal static ConfigEntry<int> M2cMinCommandsPerJob;
-
-    // 11. M3: WPR-Backed Surgical Optimizations (Zero AI IQ Loss)
-    internal static ConfigEntry<bool> M3aEnable;
-    internal static ConfigEntry<bool> M3aKeepT2NativeParallel;
-    internal static ConfigEntry<bool> M3aSkipT3ArmsAnimator;
-    internal static ConfigEntry<bool> M3aUseNativeBatchPulse;
-
-    internal static ConfigEntry<bool> M3bEnable;
-    internal static ConfigEntry<int> M3bJobWorkerCount;
-
-    internal static ConfigEntry<bool> M3cEnable;
-    internal static ConfigEntry<float> M3cNeighbourCacheMarginMeters;
-    internal static ConfigEntry<float> M3cNeighbourCacheMaxAgeSec;
-    internal static ConfigEntry<bool> M3cCacheMainPlayer;
-
-    internal static ConfigEntry<bool> M3dEnable;
-    internal static ConfigEntry<float> M3dCanStandCacheMaxAgeSec;
-    internal static ConfigEntry<float> M3dCanStandCacheMaxDriftMeters;
-
-    internal static ConfigEntry<bool> M3eEnable;
-    internal static ConfigEntry<float> M3eHostilityIntervalSec;
-
-    internal static ConfigEntry<bool> M3fEnable;
-
-    // 12. M4: Rust Native Inline Hooks (UnityPlayer.dll C++ & GameAssembly.dll)
+    // 9. M4 (v1): Rust Native Engine Hooks
     internal static ConfigEntry<bool> M4Enable;
     internal static ConfigEntry<bool> M4U1AnimParallel;
     internal static ConfigEntry<bool> M4U2JobQueueTso;
@@ -164,71 +103,80 @@ internal static class ModConfig
     internal static ConfigEntry<bool> M4G1cHostilityRust;
     internal static ConfigEntry<int> M4G1cHostilityIntervalMs;
 
+    // 10. V2: Verified Zero-Side-Effect BSG + Unity Native Takeovers
+    internal static ConfigEntry<bool> V2Enable;
+    internal static ConfigEntry<bool> V2P101SyncCoalesce;
+    internal static ConfigEntry<bool> V2P102CcGrounded;
+    internal static ConfigEntry<bool> V2P103AudioCullPos;
+    internal static ConfigEntry<bool> V2P104MuzzleCool;
+    internal static ConfigEntry<bool> V2P105PhysicsRust;
+    internal static ConfigEntry<bool> V2P107OverheatCold;
+    internal static ConfigEntry<bool> V2P108MiscCleanup;
+    internal static ConfigEntry<bool> V2P201CanStandFoliage;
+    internal static ConfigEntry<bool> V2P202HealLogFix;
+    internal static ConfigEntry<bool> V2P203aMeasureStep;
+    internal static ConfigEntry<bool> V2P204aAiTaskNoAlloc;
+    internal static ConfigEntry<bool> V2P207aNavMeshReuse;
+    internal static ConfigEntry<bool> V2P301Clouds10Hz;
+    internal static ConfigEntry<bool> V2P303Scope6mCull;
+    internal static ConfigEntry<bool> V2P305BlittableCache;
+    internal static ConfigEntry<bool> V2P306aSoftMask5Hz;
+    internal static ConfigEntry<bool> V2P309Weather10Hz;
+    internal static ConfigEntry<bool> V2P401FbbikFarSkip;
+    internal static ConfigEntry<bool> V2P402FlaresBatch;
+    internal static ConfigEntry<bool> V2DebugSpamNop;
+    // v2.1 precision cleanups
+    internal static ConfigEntry<bool> V21SetAimDedup;
+    internal static ConfigEntry<bool> V21FarDepenetrationSkip;
+    internal static ConfigEntry<bool> V21FarHealthStamina4Hz;
+    internal static ConfigEntry<bool> V21MalfunctionCache;
+    // v2.2 UnityPlayer.dll engine-core surgery
+    internal static ConfigEntry<bool> V22JobQueueSpin;
+    internal static ConfigEntry<bool> V22CullFlagsAvx2;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
-        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1a_Affinity && M1aEnable.Value;
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1aEnable.Value;
 
     internal static bool IsM1bActive =>
-        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1b_BodyLod && M1bEnable.Value;
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1bEnable.Value;
 
     internal static bool IsM1cActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1cEnable.Value;
 
-    internal static bool IsM2aBrainActive =>
-        IsM1cActive && M1Stage.Value >= M1StagePreset.M2a_BrainThrottle && M1Stage.Value <= M1StagePreset.M2c_FullM2 && M2aEnable.Value;
-
-    internal static bool IsM2bSimBodyActive =>
-        IsM2aBrainActive && M1Stage.Value >= M1StagePreset.M2b_SimBodyThrottle && M1Stage.Value <= M1StagePreset.M2c_FullM2 && M2bEnable.Value;
-
-    internal static bool IsM2cAsyncVisionActive =>
-        IsM1cActive && M1Stage.Value == M1StagePreset.M2c_FullM2 && M2cEnable.Value;
-
-    internal static bool IsM3Active =>
-        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M3_FullM3;
-
-    internal static bool IsM3aActive => IsM3Active && M3aEnable.Value;
-    internal static bool IsM3bActive => IsM3Active && M3bEnable.Value;
-    internal static bool IsM3cActive => IsM3Active && M3cEnable.Value;
-    internal static bool IsM3dActive => IsM3Active && M3dEnable.Value;
-    internal static bool IsM3eActive => IsM3Active && M3eEnable.Value;
-    internal static bool IsM3fActive => IsM3Active && M3fEnable.Value;
+    internal static bool IsM3bActive =>
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M4_v1 && M3bEnable.Value;
 
     internal static bool IsM4Active =>
-        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M4_FullM4 && M4Enable.Value;
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M4_v1 && M4Enable.Value;
+
+    internal static bool IsV2Active =>
+        IsM4Active && M1Stage.Value >= M1StagePreset.V2_Full && V2Enable.Value;
 
     internal static string ActiveM1SummaryTag()
     {
         if (!RuntimeActive.Value || M1Stage.Value == M1StagePreset.Off)
         {
-            return "M1_OFF";
+            return "OFF";
         }
 
         string tag = M1Stage.Value.ToString();
-        if (IsM4Active)
+        if (IsV2Active)
         {
-            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_Rust";
-            if (M4U1AnimParallel.Value) tag += "_U1ParAnim";
-            if (M4U2JobQueueTso.Value) tag += "_U2TSO";
-            if (M4U3LightO1.Value) tag += "_U3LtO1";
-            if (M4U4LodAvx2.Value) tag += "_U4AVX2";
-            if (M4G1aGroundRayCache.Value) tag += "_G1aRay";
-            if (M4G1bPoseConverge.Value) tag += "_G1bPose";
-            if (M4G1cHostilityRust.Value) tag += $"_G1cH{M4G1cHostilityIntervalMs.Value}ms";
+            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_RustV2";
+            if (V2P101SyncCoalesce.Value) tag += "_P101Sync";
+            if (V2P102CcGrounded.Value) tag += "_P102CC";
+            if (V2P105PhysicsRust.Value) tag += "_P105Phy";
+            if (V2P301Clouds10Hz.Value) tag += "_P301Cld";
+            if (V2P303Scope6mCull.Value) tag += "_P303Scp";
         }
-        else if (IsM3Active)
+        else if (IsM4Active)
         {
-            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}";
-            if (IsM3aActive) tag += M3aUseNativeBatchPulse.Value ? "_BatchAnim" : "_SyncAnim";
-            if (IsM3cActive) tag += "_PhyC";
-            if (IsM3dActive) tag += "_PoseC";
-            if (IsM3eActive) tag += "_Host4Hz";
-            if (IsM3fActive) tag += "_WpnF";
-        }
-        else if (IsM2aBrainActive)
-        {
-            tag += $"_S{M2SimStrideFrames.Value}";
-            if (IsM2bSimBodyActive) tag += "_BodyDt";
-            if (IsM2cAsyncVisionActive) tag += "_AsyncVis";
+            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_RustV1";
+            if (M4U1AnimParallel.Value) tag += "_U1";
+            if (M4U2JobQueueTso.Value) tag += "_U2";
+            if (M4U3LightO1.Value) tag += "_U3";
+            if (M4U4LodAvx2.Value) tag += "_U4";
         }
         else if (IsM1bActive)
         {
@@ -256,32 +204,32 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.M4_FullM4,
-            "优化阶段档位（默认 M4_FullM4：Rust 原生直击 UnityPlayer.dll C++ + GameAssembly.dll + 100% 满血高灵动 AI；局内按 Insert 在 Off -> M1c_FullM1 -> M3_FullM3 -> M4_FullM4 之间无损 A/B 热切换）");
+            M1StagePreset.V2_Full,
+            "优化阶段档位（默认 V2_Full：Rust v2.0 全量零副作用原版屎山接管 + M4 引擎底层优化 + 100% 满血 AI；局内按 Insert 在 Off -> M1c_FullM1 -> M4_v1 -> V2_Full 之间无损热切换）");
 
         ReportOutputDir = config.Bind(
             "1. General",
             "ReportOutputDir",
             defaultLogsDir,
-            "体检报告、120帧账本与 Probe 日志输出目录（默认写入项目 SPT-MultiCore-AI\\logs）");
+            "120帧 F8 性能报告与 CSV 输出目录（默认写入项目 SPT-MultiCore-AI\\logs）");
 
-        // === 2. Profiler (M0) ===
+        // === 2. Profiler (F8 / HUD) ===
         HookTier = config.Bind(
-            "2. Profiler (M0)",
+            "2. Profiler (F8 / HUD)",
             "HookTier",
             ProfilerHookTier.Off,
-            "启动时挂载的 Profiler Harmony 钩子级别（需重启生效）：Off=零钩子纯净压测（推荐日常游玩），Coarse=顶层根节点，Detailed=全部父子节点（含 M1 新增 VisualPass/PropUpdate/IkFullBodyStage）");
+            "启动时挂载的 Profiler Harmony 钩子级别（需重启生效）：Off=零钩子纯净游玩（默认），Coarse=顶层根节点，Detailed=全部父子节点");
 
         BaselineNoAiFrameMs = config.Bind(
-            "2. Profiler (M0)",
+            "2. Profiler (F8 / HUD)",
             "BaselineNoAiFrameMs",
             7.4f,
             new ConfigDescription(
-                "0-AI 基线帧耗时 (ms)，用于闭环估算 Native C++ 黑盒耗时 = (AvgFrameMs - Baseline) - ManagedAiMs",
+                "0-AI 基线帧耗时 (ms)，用于闭环估算 Native C++ 黑盒耗时",
                 new AcceptableValueRange<float>(1.0f, 30.0f)));
 
         WindowFrames = config.Bind(
-            "2. Profiler (M0)",
+            "2. Profiler (F8 / HUD)",
             "WindowFrames",
             120,
             new ConfigDescription(
@@ -289,33 +237,19 @@ internal static class ModConfig
                 new AcceptableValueRange<int>(30, 600)));
 
         AutoLogEveryNWindows = config.Bind(
-            "2. Profiler (M0)",
+            "2. Profiler (F8 / HUD)",
             "AutoLogEveryNWindows",
-            1,
+            0,
             new ConfigDescription(
-                "每隔 N 个窗口自动在 BepInEx 日志输出一行精简汇总（0=关闭自动日志，仅手动按 F8 导出）",
+                "每隔 N 个窗口自动在 BepInEx 日志输出一行精简汇总（默认 0=关闭自动日志，仅手动按 F8 导出）",
                 new AcceptableValueRange<int>(0, 20)));
-
-        AutoRunEngineAudit = config.Bind(
-            "2. Profiler (M0)",
-            "AutoRunEngineAudit",
-            true,
-            "进局检测到首批 AI 后自动执行一次引擎多核与默认状态体检并写入日志");
-
-        EngineAuditDelaySeconds = config.Bind(
-            "2. Profiler (M0)",
-            "EngineAuditDelaySeconds",
-            3.0f,
-            new ConfigDescription(
-                "检测到首批 AI 后延迟多少秒执行自动引擎体检（等待 AI 躯体初始化完毕）",
-                new AcceptableValueRange<float>(0.5f, 30.0f)));
 
         // === 3. HUD ===
         HudMode = config.Bind(
             "3. HUD",
             "HudMode",
-            HudDisplayMode.Compact,
-            "HUD 显示模式（局内按 F6 循环切换：Hidden / Compact / Detailed）");
+            HudDisplayMode.Hidden,
+            "HUD 显示模式（生产默认 Hidden 零 OnGUI 开销，局内按 F6 循环切换：Hidden / Compact / Detailed）");
 
         HudX = config.Bind(
             "3. HUD",
@@ -327,7 +261,7 @@ internal static class ModConfig
             "3. HUD",
             "HudY",
             210,
-            new ConfigDescription("HUD 左上角 Y 坐标（默认避开微星小飞机与 MyAILimit）", new AcceptableValueRange<int>(0, 2160)));
+            new ConfigDescription("HUD 左上角 Y 坐标", new AcceptableValueRange<int>(0, 2160)));
 
         // === 4. Hotkeys ===
         CycleHudKey = config.Bind(
@@ -352,75 +286,26 @@ internal static class ModConfig
             "4. Hotkeys",
             "CycleM1StageKey",
             KeyCode.Insert,
-            "局内实时步进 M1 单变量阶段（Off -> M1a_Affinity -> M1b_BodyLod -> M1c_FullM1），切换时自动重置 120 帧统计窗口");
+            "局内无损循环切换优化档位（Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> Off）");
 
-        ProbeModifierKey = config.Bind(
+        ModifierKey = config.Bind(
             "4. Hotkeys",
-            "ProbeModifierKey",
+            "ModifierKey",
             KeyCode.RightAlt,
-            "触发体检与 Probe 探针的组合修饰键（按住此键 + 对应功能键）");
-
-        EngineAuditKey = config.Bind(
-            "4. Hotkeys",
-            "EngineAuditKey",
-            KeyCode.F6,
-            "组合键 [ProbeModifierKey + 此键] 手动重跑引擎多核体检");
-
-        ProbeAKey = config.Bind(
-            "4. Hotkeys",
-            "ProbeAKey",
-            KeyCode.F7,
-            "组合键 [ProbeModifierKey + 此键] 触发 Probe-A（RaycastCommand.ScheduleBatch 冒烟验证）");
-
-        ProbeBKey = config.Bind(
-            "4. Hotkeys",
-            "ProbeBKey",
-            KeyCode.F8,
-            "组合键 [ProbeModifierKey + 此键] 触发 Probe-B1（NavWorld 主线程分片 icall 冒烟验证）");
-
-        ProbeBOffThreadKey = config.Bind(
-            "4. Hotkeys",
-            "ProbeBOffThreadKey",
-            KeyCode.F9,
-            "组合键 [ProbeModifierKey + 此键] 触发 Probe-B2（NavWorld .NET 10 后台线程并发安全测试）");
+            "组合功能键修饰键（配合 CycleWorkersKey 切换 JobWorkerCount）");
 
         CycleWorkersKey = config.Bind(
             "4. Hotkeys",
             "CycleWorkersKey",
             KeyCode.F10,
-            "组合键 [ProbeModifierKey + 此键] 局内实时循环切换 M3b JobWorkerCount（7 -> 6 -> 8 -> 11 -> 15）并重置 120 帧窗口，便于同点位压测甜点线程数");
+            "组合键 [ModifierKey + 此键] 局内实时循环切换 JobWorkerCount（7 -> 6 -> 8 -> 11 -> 15）");
 
-        // === 5. Probes (M0) ===
-        ProbeARayCount = config.Bind(
-            "5. Probes (M0)",
-            "ProbeARayCount",
-            256,
-            new ConfigDescription("Probe-A 每轮测试射线总数", new AcceptableValueRange<int>(32, 1024)));
-
-        ProbeARounds = config.Bind(
-            "5. Probes (M0)",
-            "ProbeARounds",
-            5,
-            new ConfigDescription("Probe-A 连续跨帧测试轮数", new AcceptableValueRange<int>(1, 20)));
-
-        ProbeAMinCommandsPerJob = config.Bind(
-            "5. Probes (M0)",
-            "ProbeAMinCommandsPerJob",
-            8,
-            new ConfigDescription("Probe-A ScheduleBatch minCommandsPerJob 参数", new AcceptableValueRange<int>(1, 64)));
-
-        ProbeBMaxNodesPerStep = config.Bind(
-            "5. Probes (M0)",
-            "ProbeBMaxNodesPerStep",
-            64,
-            new ConfigDescription("Probe-B 每次 ContinueFindPath 访问的最大节点数", new AcceptableValueRange<int>(8, 512)));
-
-        // === 6. M1a: CPU Affinity & Job Workers ===
+        // === 6. M1a / M3b: CPU Affinity & Job Workers ===
         M1aEnable = config.Bind(
             "6. M1a (Affinity & Jobs)",
             "Enable",
             true,
-            "启用 M1a 模块（当 M1Stage >= M1a_Affinity 时生效）");
+            "启用 CPU 亲和性解锁与 JobWorker 调优");
 
         M1aUnlockAllLogicalCores = config.Bind(
             "6. M1a (Affinity & Jobs)",
@@ -433,7 +318,21 @@ internal static class ModConfig
             "JobWorkerCount",
             0,
             new ConfigDescription(
-                "Unity JobWorkerCount 目标值（0=自动：仅锁核时下调防过载，全 16 核保持 15 满额；>0=手动指定）",
+                "M1c 档位 Unity JobWorkerCount 目标值（0=自动）",
+                new AcceptableValueRange<int>(0, 32)));
+
+        M3bEnable = config.Bind(
+            "6. M1a (Affinity & Jobs)",
+            "M3bSweetSpotEnable",
+            true,
+            "在 M4_v1 / V2_Full 档位启用黄金甜点 JobWorkerCount，消除 15-Worker 内核唤醒风暴");
+
+        M3bJobWorkerCount = config.Bind(
+            "6. M1a (Affinity & Jobs)",
+            "M3bJobWorkerCount",
+            8,
+            new ConfigDescription(
+                "M4_v1 / V2_Full 档位 Unity JobWorkerCount 目标值（默认 8，8C/16T 实测甜点；0=自动）",
                 new AcceptableValueRange<int>(0, 32)));
 
         // === 7. M1b: Dual-Frustum Parallel LOD & Native Animator/Trigger/Culling ===
@@ -441,391 +340,351 @@ internal static class ModConfig
             "7. M1b (Body LOD & Animators)",
             "Enable",
             true,
-            "启用 M1b 模块（当 M1Stage >= M1b_BodyLod 时生效）");
+            "启用双视锥四档 AI 躯体 LOD 与远距冗余组件裁剪");
 
         M1bUseBackgroundWorker = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "UseBackgroundWorker",
             true,
-            "将双视锥可见性+滞回四档 LOD 评估投递至 .NET 10 后台线程池（纯值类型数组，零 Unity/IL2CPP 跨线程访问）");
+            "超大局（>48 AI）时将双视锥 LOD 数学计算投递至 .NET 10 后台线程池（<=48 AI 零唤醒开销直接内联）");
 
         M1bT0MaxDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T0MaxDistance",
             30f,
-            new ConfigDescription("T0 全保真近距半径 (m)，范围内保持 100% 原版动画/IK/触发器", new AcceptableValueRange<float>(10f, 100f)));
+            new ConfigDescription("T0 全保真近距半径 (m)", new AcceptableValueRange<float>(10f, 100f)));
 
         M1bT1MaxDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T1MaxDistance",
             80f,
-            new ConfigDescription("T1 主视锥中距上限 (m)；开镜视锥内 AI 无论距离均强制保底 T1", new AcceptableValueRange<float>(30f, 250f)));
+            new ConfigDescription("T1 主视锥中距上限 (m)；开镜视锥内 AI 无论距离均保底 T1", new AcceptableValueRange<float>(30f, 250f)));
 
         M1bT3MinOffscreenDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3MinOffscreenDistance",
             50f,
-            new ConfigDescription("主+开镜双视锥均不可见时进入 T3 深度休眠的最小距离 (m)（拉远至 50m 保中近距 AI 100% 满帧灵动）", new AcceptableValueRange<float>(15f, 150f)));
+            new ConfigDescription("双视锥外进入 T3 的最小距离 (m)", new AcceptableValueRange<float>(15f, 150f)));
 
         M1bT3MinOccludedDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3MinOccludedDistance",
             45f,
-            new ConfigDescription("位于主视锥方向但已被 EFT 原生遮挡剔除（墙后/跨楼层）的 AI 进入 T3 动画降频的最小距离 (m)（拉远至 45m 消除墙后拐角顿挫）", new AcceptableValueRange<float>(20f, 200f)));
+            new ConfigDescription("主视锥内但被墙后遮挡剔除的 AI 进入 T3 的最小距离 (m)", new AcceptableValueRange<float>(20f, 200f)));
 
         M1bCombatT0MaxDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "CombatT0MaxDistance",
             85f,
-            new ConfigDescription("处于交战/受火力压制状态的 AI 在此距离内保底 T0（超过此距离保底 T1）", new AcceptableValueRange<float>(30f, 200f)));
+            new ConfigDescription("交战/受压制 AI 在此距离内保底 T0", new AcceptableValueRange<float>(30f, 200f)));
 
         M1bHysteresisMeters = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "HysteresisMeters",
             8f,
-            new ConfigDescription("距离降级滞回带宽 (m)，防止临界距离反复抖动", new AcceptableValueRange<float>(0f, 30f)));
+            new ConfigDescription("距离降级滞回带宽 (m)", new AcceptableValueRange<float>(0f, 30f)));
 
         M1bDowngradeCooldownSec = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "DowngradeCooldownSec",
             0.35f,
-            new ConfigDescription("升级后防抖降级冷却时间 (s)（升级零帧延迟，仅降级受冷却约束）", new AcceptableValueRange<float>(0f, 3.0f)));
+            new ConfigDescription("升级后防抖降级冷却时间 (s)", new AcceptableValueRange<float>(0f, 3.0f)));
 
         M1bStripEnabledAnimators = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "StripEnabledAnimators",
             true,
-            "按档位裁剪 EnabledAnimators（T1 去 FBBIK；T2/T3 仅留 Thirdperson，原生关闭 ProcessEffectors/FBBIK/14次GetCurveValue/骨骼IK）");
+            "按档位裁剪 EnabledAnimators（T1 去 FBBIK；T2/T3 仅留 Thirdperson）");
 
         M1bDisableFarTriggerSearcher = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "DisableFarTriggerSearcher",
             true,
-            "对 T1/T2/T3 远距 AI 关闭 TriggerColliderSearcher（直省 ~0.43ms/帧物理重叠探测）");
+            "对 T1/T2/T3 远距 AI 关闭 TriggerColliderSearcher");
 
         M1bT3AnimatorMode = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3AnimatorMode",
             T3AnimatorThrottleMode.ManualThrottle,
-            "T3 远距/不可见 AI 的原生 C++ Animator 抑制策略：Off=不动，CullCompletely=仅改剔除模式，ManualThrottle=关闭原生自动Tick并错峰手动步进（直击 10.63ms 黑盒）");
+            "T3 动画降频模式：Off=关闭，ManualThrottle=在 M4/V2 档走 Rust M4-U1 8核并行批处理（M1c 档自动回退串行步进）");
+
+        M1bKeepT2NativeParallel = config.Bind(
+            "7. M1b (Body LOD & Animators)",
+            "KeepT2NativeParallel",
+            true,
+            "保持 T2 远距可见 AI 留在 Unity 原生多核并行动画管线（动作丝滑无顿挫）");
 
         M1bT2AnimatorStrideFrames = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T2AnimatorStrideFrames",
             2,
-            new ConfigDescription("T2 远距主视锥（>80m 未开镜）AI 动画错峰步长（1=满帧不降频，2=半帧率 ~30-40Hz 错峰，开镜 0 帧瞬时升 T1 满帧）", new AcceptableValueRange<int>(1, 6)));
+            new ConfigDescription("仅在 KeepT2NativeParallel=false 时生效的 T2 动画步长", new AcceptableValueRange<int>(1, 6)));
 
         M1bT3AnimatorStrideFrames = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3AnimatorStrideFrames",
             4,
-            new ConfigDescription("T3 远距不可见/墙后 AI 动画错峰步进间隔帧数（4=约 20~25Hz，配合 M4-U1 原生 8 核并行批次零阻塞且动作更灵动）", new AcceptableValueRange<int>(2, 20)));
+            new ConfigDescription("T3 远距不可见/墙后 AI 动画错峰步长（4=约 20~25Hz）", new AcceptableValueRange<int>(2, 20)));
 
         M1bSyncOfflineCulling = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "SyncOfflineCulling",
             true,
-            "将双视锥结论同步至 LocalPlayer.botPlayerCulling（双视锥外 T3 设 Hidden，开镜目标强制 Visible，其余回 Auto）");
+            "将双视锥结论同步至 LocalPlayer.botPlayerCulling（双视锥外 T3 设 Hidden，开镜目标强制 Visible）");
 
         // === 8. M1c: LateUpdate VisualPass/PropUpdate Throttling & Wakeup Guards ===
         M1cEnable = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "Enable",
             true,
-            "启用 M1c 模块（当 M1Stage >= M1c_FullM1 时生效）");
+            "启用 T3 远距 VisualPass / PropUpdate 错峰与受击/死亡零帧唤醒守卫");
 
         M1cThrottleT3VisualPass = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "ThrottleT3VisualPass",
             true,
-            "对 T3 远距/不可见 AI 按错峰步长跳过 Player.VisualPass（保持 Player.LateUpdate 内 MovementContext/体力/IK配对计数 100% 完整）");
+            "对 T3 远距不可见 AI 错峰跳过 Player.VisualPass");
 
         M1cThrottleT3PropUpdate = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "ThrottleT3PropUpdate",
             true,
-            "对 T3 远距/不可见 AI 按错峰步长跳过 Player.PropUpdate 挂件骨骼拷贝");
+            "对 T3 远距不可见 AI 错峰跳过 Player.PropUpdate");
 
         M1cT3VisualPassStrideFrames = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "T3VisualPassStrideFrames",
             4,
-            new ConfigDescription("T3 VisualPass/PropUpdate 错峰步进间隔帧数（与 T3 动画步长 4 对齐，保证远距转向/朝向响应丝滑）", new AcceptableValueRange<int>(2, 20)));
+            new ConfigDescription("T3 VisualPass/PropUpdate 错峰步长", new AcceptableValueRange<int>(2, 20)));
 
         M1cHitWakeDurationSec = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "HitWakeDurationSec",
             3.5f,
-            new ConfigDescription("受击（ApplyShot）后强制保持 T0 全保真的时间 (s)", new AcceptableValueRange<float>(1.0f, 15.0f)));
+            new ConfigDescription("受击后强制保持 T0 全保真的时间 (s)", new AcceptableValueRange<float>(1.0f, 15.0f)));
 
-        // === 9. M2a/M2b: Experimental T3 Brain & Body Throttling (Default OFF to preserve 100% AI reactivity) ===
-        M2aEnable = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2aEnable",
-            false,
-            "【实验项，默认关闭以保持 100% AI 满血智商与反应】启用 M2a 模块（T3 远距非交战 AI 错峰跳过 BotOwner.UpdateManual 与 AICoreAgent；实测仅省 ~0.6ms 但会导致 45m+ AI 转身/记忆变慢）");
-
-        M2aThrottleCoreAgent = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2aThrottleCoreAgent",
-            true,
-            "在 AICoreController.Update 中对处于跳过帧的 T3 远距非交战 AI 同步跳过决策树（直切 0.43ms Brain.Unattributed）");
-
-        M2bEnable = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2bEnable",
-            false,
-            "【实验项，默认关闭】启用 M2b 模块（与 M2a 同相跳过 LocalPlayer.ManualUpdate 并累时传回 deltaTime）");
-
-        M2bThrottleArmsUpdate = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2bThrottleArmsUpdate",
-            true,
-            "与 LocalPlayer.ManualUpdate 同相累时步进 T3 非交战 AI 的 Player.ArmsUpdate(deltaTime)");
-
-        M2bScaleT3CharControllerStep = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2bScaleT3CharControllerStep",
-            true,
-            "在 M2b 累时步进期间，按步长同比放大 T3 远距 AI 的 SimpleCharacterController._fixedDeltaDistance（钳制 <= 0.28m，小于胶囊半径），防止单步越线触发 3~4 次 SingleMove 子步回退；唤醒/关停即时还原原值");
-
-        M2bDisableT3DepenetrationWorkaround = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "M2bDisableT3DepenetrationWorkaround",
-            true,
-            "对 M2b 降频中的 T3 远距非交战 AI 暂闭 SimpleCharacterController._resolveHuunityDepenetrationBug 额外射线回退，唤醒/关停即时还原原值");
-
-        M2SimStrideFrames = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "SimStrideFrames",
-            4,
-            new ConfigDescription("T3 远距非交战 AI 大脑与位移同相错峰步长（4=整除 T3AnimStride=8，在 80-90 FPS 下保持 ~20-23Hz 流畅巡逻且零互质冗余帧）", new AcceptableValueRange<int>(2, 8)));
-
-        M2MinThrottleDistance = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "MinThrottleDistance",
-            45f,
-            new ConfigDescription("允许进入 M2 模拟降频的最小距离 (m)；小于此距离即使在墙后也保持 100% 满帧模拟", new AcceptableValueRange<float>(20f, 150f)));
-
-        M2HearWakeDurationSec = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "HearWakeDurationSec",
-            3.0f,
-            new ConfigDescription("听觉唤醒（BotHearingSensor.SoundHeared wasHeard=true）后强制满帧响应的时间 (s)", new AcceptableValueRange<float>(0.5f, 10.0f)));
-
-        M2MaxAccumulatedDtSec = config.Bind(
-            "9. M2a/b (Sim & Brain Throttle)",
-            "MaxAccumulatedDtSec",
-            0.12f,
-            new ConfigDescription("累时步进传入 ManualUpdate/ArmsUpdate 的最大单步 deltaTime 安全上限 (s)，防止大步穿模", new AcceptableValueRange<float>(0.05f, 0.25f)));
-
-        // === 10. M2c: Probe-A Async Combat Vision Raycast Batcher (Experimental, Default OFF) ===
-        M2cEnable = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "M2cEnable",
-            false,
-            "【实验项，默认关闭】启用 M2c 异步视觉射线批处理（严格探头防滞阈值下实测命中率仅 3.4%，日常保持原版瞬时同步 Linecast 以确保零探头延迟）");
-
-        M2cMinAsyncDistance = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MinAsyncDistance",
-            22f,
-            new ConfigDescription("低于此距离 (m) 的近战/走廊视觉射线无条件走原版瞬时同步 Linecast", new AcceptableValueRange<float>(5f, 80f)));
-
-        M2cMaxCacheAgeSec = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MaxCacheAgeSec",
-            0.40f,
-            new ConfigDescription("无遮挡异步视觉射线结果最大有效年龄 (s)", new AcceptableValueRange<float>(0.05f, 0.80f)));
-
-        M2cMaxEndpointDriftMeters = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MaxEndpointDriftMeters",
-            0.65f,
-            new ConfigDescription("无遮挡射线起点或目标点相对异步结果位移超过此阈值 (m) 时立刻回退原版同步检测", new AcceptableValueRange<float>(0.20f, 3.0f)));
-
-        M2cMaxOccludedCacheAgeSec = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MaxOccludedCacheAgeSec",
-            0.20f,
-            new ConfigDescription("被墙体/掩体遮挡结果的严格最大有效年龄 (s)，防止掩体后探头出现半秒反应延迟", new AcceptableValueRange<float>(0.05f, 0.50f)));
-
-        M2cMaxOccludedDriftMeters = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MaxOccludedDriftMeters",
-            0.28f,
-            new ConfigDescription("被墙体/掩体遮挡结果的严格位移漂移阈值 (m)：Q/E 探头或横移 >0.28m 即 0 帧回退原版瞬时 Linecast", new AcceptableValueRange<float>(0.10f, 1.0f)));
-
-        M2cMinRaysToSchedule = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MinRaysToSchedule",
-            2,
-            new ConfigDescription("单帧至少积攒多少条 >=15m 视觉射线才提交 RaycastCommand.ScheduleBatch（避免 0~1 条射线低负载帧的额外调度开销）", new AcceptableValueRange<int>(1, 16)));
-
-        M2cMinCommandsPerJob = config.Bind(
-            "10. M2c (Async Vision Raycasts)",
-            "MinCommandsPerJob",
-            4,
-            new ConfigDescription("RaycastCommand.ScheduleBatch minCommandsPerJob 粒度", new AcceptableValueRange<int>(1, 32)));
-
-        // === 11. M3: WPR-Backed Surgical Optimizations (Zero AI IQ Loss) ===
-        M3aEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3aEnable",
-            true,
-            "启用 M3a 动画并行批处理修复（WPR 实测原 StepThrottledAnimators 主线程同步阻塞高达 9.2%）");
-
-        M3aKeepT2NativeParallel = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3aKeepT2NativeParallel",
-            true,
-            "M3a：让 T2 远距可见 AI 留在 Unity 原生多核并行 DirectorUpdateAnimation 管线（比主线程同步 ManualThrottle 快 2.5 倍且动画更丝滑）");
-
-        M3aSkipT3ArmsAnimator = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3aSkipT3ArmsAnimator",
-            false,
-            "【默认关闭】对 T3 AI 停跑 ArmsAnimator 会导致霰弹枪 Scav 装弹时丢失 UtilityOperationEvent 并刷红字报错，切勿开启");
-
-        M3aUseNativeBatchPulse = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3aUseNativeBatchPulse",
-            false,
-            "【实验项，默认关闭】T3 BodyAnimator 改用单帧 enabled=true/false 脉冲（每帧频繁触发 Unity Animator::AddToManager 重绑，可能抵消 M3c~f 收益；默认保持 M1b 低开销 ManualThrottle）");
-
-        M3bEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3bEnable",
-            true,
-            "启用 M3b JobWorkerCount 黄金甜点调优（保持 0xFFFF 全 16 线程亲和性，消除 W=15 引发的每秒 1.54 万次内核唤醒风暴）");
-
-        M3bJobWorkerCount = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3bJobWorkerCount",
-            8,
-            new ConfigDescription(
-                "M3b Unity JobWorkerCount 目标值（默认 8，8C/16T 实测零抖动甜点；0=自动；局内按 RightAlt+F10 可在 7/6/8/11/15 间实时循环实测）",
-                new AcceptableValueRange<int>(0, 32)));
-
-        M3cEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3cEnable",
-            true,
-            "启用 M3c BSG 物理邻居缓存与 4合1 get_bounds() 修复（SimpleCharacterController.UpdateNeighboursColliders 2.5% + ColliderExtrusion.RefreshNeighbours 4.7%）");
-
-        M3cNeighbourCacheMarginMeters = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3cNeighbourCacheMarginMeters",
-            0.45f,
-            new ConfigDescription("M3c 邻居检索球保守外扩安全余量 (m)（满足三角不等式严格超集 + 满容自动回退，零穿模）", new AcceptableValueRange<float>(0.10f, 1.0f)));
-
-        M3cNeighbourCacheMaxAgeSec = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3cNeighbourCacheMaxAgeSec",
-            0.10f,
-            new ConfigDescription("M3c 物理邻居缓存最大有效年龄 (s)（默认 0.10s = 10Hz 刷新，兼顾高命中率与动态门/障碍物实时性）", new AcceptableValueRange<float>(0.02f, 0.25f)));
-
-        M3cCacheMainPlayer = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3cCacheMainPlayer",
-            false,
-            "M3c 是否也对主玩家启用 SimpleCharacterController 邻居位移缓存（默认 false：主玩家仅应用 4合1 get_bounds 修复以保持 100% 逐子步原生手感）");
-
-        M3dEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3dEnable",
-            true,
-            "启用 M3d MovementContext.CanStandAt AI 位置+高度单调空间缓存（WPR 实测 BotMover 渐近蹲起每帧空跑 OverlapBoxNonAlloc 占主线程 3.8%；仅对 AI 生效，主玩家完全不干预）");
-
-        M3dCanStandCacheMaxAgeSec = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3dCanStandCacheMaxAgeSec",
-            0.16f,
-            new ConfigDescription("M3d AI CanStandAt 空间缓存最大有效年龄 (s)", new AcceptableValueRange<float>(0.04f, 0.50f)));
-
-        M3dCanStandCacheMaxDriftMeters = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3dCanStandCacheMaxDriftMeters",
-            0.15f,
-            new ConfigDescription("M3d AI CanStandAt 位移超过此阈值 (m) 立即失效重算", new AcceptableValueRange<float>(0.05f, 0.50f)));
-
-        M3eEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3eEnable",
-            true,
-            "启用 M3e BotGroupHostility.UpdateHostilityStatusForAllPlayers 错峰 4Hz + 事件零延迟标脏（WPR 实测每帧 LINQ 占主线程 3.7%，交火/死亡/刷人时 0 帧立刻重算）");
-
-        M3eHostilityIntervalSec = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3eHostilityIntervalSec",
-            0.25f,
-            new ConfigDescription("M3e 静态无事件时同一 AI 小队阵营敌对判定最小刷新间隔 (s)（默认 0.25s = 4Hz，受击/击杀/人数变化立即 0 帧刷新）", new AcceptableValueRange<float>(0.05f, 1.0f)));
-
-        M3fEnable = config.Bind(
-            "11. M3 (WPR Surgical)",
-            "M3fEnable",
-            true,
-            "启用 M3f FirearmController.WeaponOverlapping 远距 AI 守卫（WPR 实测 1.0%；主玩家与 T0 近战 AI 保持 100% 满帧，T1/T2/T3 远距非收枪 AI 跳过多余射线）");
-
-        // === 12. M4: Rust Native Inline Hooks (UnityPlayer.dll C++ & GameAssembly.dll) ===
+        // === 9. M4 (v1): Rust Native Engine Hooks ===
         M4Enable = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4Enable",
             true,
-            "启用 M4 Rust 原生伴生 DLL（SPTMultiCoreAI_Native.dll）底层直击优化总开关");
+            "启用 Rust 原生伴生 DLL（SPTMultiCoreAI_Native.dll）底层直击总开关");
 
         M4U1AnimParallel = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4U1AnimParallel",
             true,
-            "M4-U1 [UnityPlayer.dll]: 原生 Hook UP!0x8EFD20 (Animator::UpdateAvatars) + UP!0x10CEAD0 (PlayableGraph::PrepareFrameJob)，彻底删除串行 StepThrottledAnimators (8.2%) 并将 T3 动画送入 Unity 8 核并行管线");
+            "M4-U1 [UnityPlayer]: UP!0x08EFD20 + UP!0x10CEAD0 8核并行 T3 动画批处理");
 
         M4U2JobQueueTso = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4U2JobQueueTso",
             true,
-            "M4-U2 [UnityPlayer.dll]: 可逆 16 字节原子热补丁消除 JobQueue::Steal (UP!0x14DC704/0x14DC901) 中两处 x86-64 TSO 硬件冗余 Load-Load lock or 屏障（直击 3.5% 主线程 + 4.7% Worker 自耗时）");
+            "M4-U2 [UnityPlayer]: 消除 JobQueue::Steal 两处 x86-64 TSO 硬件冗余 lock or 屏障");
 
         M4U3LightO1 = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4U3LightO1",
             true,
-            "M4-U3 [UnityPlayer.dll]: 首帧探针校验 [LightManager+0x1C] 后，将 Camera.Cull 灯光链表 O(N) 指针追逐计数 (UP!0x143AEA3, 1.5%) 替换为 O(1) 读取");
+            "M4-U3 [UnityPlayer]: Camera.Cull 灯光链表 O(N) 计数替换为 O(1) 读取（带运行期探针校验）");
 
         M4U4LodAvx2 = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4U4LodAvx2",
             true,
-            "M4-U4 [UnityPlayer.dll]: 原生 Hook UP!0x12E9340 (LODGroupManager::CalculateLODsJob)，用 Rust AVX2+FMA 8 路向量化替代 59,542 个 LODGroup 的标量 sqrtss 循环（直击 2.2% 主线程 + Worker）");
+            "M4-U4 [UnityPlayer]: LODGroupManager::CalculateLODsJob AVX2+FMA 8 路向量化");
 
         M4G1aGroundRayCache = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4G1aGroundRayCache",
             true,
-            "M4-G1a [GameAssembly.dll]: Rust 零桥接 Hook GroundCollisionRaycast (GA!0x888A90, 3.7%)，仅对站稳平地的 AI 启用 5ns 空间缓存（主角 100% 不碰）");
+            "M4-G1a [GameAssembly]: AI 平地 GroundCollisionRaycast 零桥接空间缓存（主角 100% 原版）");
 
         M4G1aGroundCacheMaxAgeMs = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4G1aGroundCacheMaxAgeMs",
             80,
-            new ConfigDescription("M4-G1a AI 平地 GroundCollisionRaycast 空间缓存最大有效寿命 (ms)", new AcceptableValueRange<int>(15, 200)));
+            new ConfigDescription("M4-G1a AI 平地地面射线缓存寿命 (ms)", new AcceptableValueRange<int>(15, 200)));
 
         M4G1bPoseConverge = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4G1bPoseConverge",
             true,
-            "M4-G1b [GameAssembly.dll]: Rust 零桥接 Hook BotMover.ManualUpdate (GA!0x1AC4C90, 2.8%)，一步收敛指数渐近姿态尾流并对低矮掩体受阻防抖，根治 CanStandAt + 室内白算灌木 FoliageIntersectionSystem 刷屏");
+            "M4-G1b [GameAssembly]: BotMover 姿态渐近收敛（v2.0 已修复 <0.002 芝诺尾流漏洞 + 低矮掩体防抖）");
 
         M4G1cHostilityRust = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4G1cHostilityRust",
             true,
-            "M4-G1c [GameAssembly.dll]: Rust 零桥接 Hook BotGroupHostility.UpdateHostilityStatusForAllPlayers (GA!0x1BA5A40)，高频 16Hz (60ms) + 交火/死亡/刷人 0 帧立刻刷新，消除 0.25s 延迟担忧并去除托管桥接");
+            "M4-G1c [GameAssembly]: BotGroupHostility 零桥接 10Hz + 交火/死亡/刷人 0 帧立即标脏");
 
         M4G1cHostilityIntervalMs = config.Bind(
-            "12. M4 (Rust Native Engine Hooks)",
+            "9. M4 (Rust Native v1)",
             "M4G1cHostilityIntervalMs",
-            100,
-            new ConfigDescription("M4-G1c Rust 阵营敌对刷新间隔 (ms)（默认 100ms = 10Hz + 交火/死亡/刷人 0 帧立刻刷新，0=100% 每帧原版）", new AcceptableValueRange<int>(0, 500)));
+            250,
+            new ConfigDescription("M4-G1c 阵营敌对稳态刷新间隔 (ms)（v2.1 默认 250ms = 4Hz + 交火/死亡/刷人 0 帧立即刷新，0=100%每帧原版）", new AcceptableValueRange<int>(0, 500)));
+
+        // === 10. V2: Verified Zero-Side-Effect BSG + Unity Native Takeovers ===
+        V2Enable = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2Enable",
+            true,
+            "启用 V2 全量零副作用原版瓶颈接管（当 M1Stage == V2_Full 时生效）");
+
+        V2P101SyncCoalesce = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P101SyncCoalesce",
+            true,
+            "V2 P1-01 [UnityPlayer]: 合并单帧 50~100 次隐式 Physics.SyncTransformsIfAutoSyncEnabled（弹道/主角持枪/每帧首调/4ms兜底必同步，显式 SyncTransforms/Simulate 不受影响；如遇开门或上下楼梯碰撞异常可单独关闭此项）");
+
+        V2P102CcGrounded = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P102CcGrounded",
+            true,
+            "V2 P1-02 [GameAssembly]: SimpleCharacterController.Move 中段桩修复（_isGrounded=true 时直接跳过重复的 GroundSphereCast 与绝对着地判定）");
+
+        V2P103AudioCullPos = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P103AudioCullPos",
+            true,
+            "V2 P1-03 [GameAssembly]: AudioSourceCullingHandler.GetPosition 250ms 位置缓存（消除每帧数千次音频源位置跨界查询）");
+
+        V2P104MuzzleCool = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P104MuzzleCool",
+            true,
+            "V2 P1-04 [GameAssembly]: MuzzleManager 冷枪停火 3 秒后跳过枪口火焰/烟雾空轮询");
+
+        V2P105PhysicsRust = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P105PhysicsRust",
+            true,
+            "V2 P1-05 [GameAssembly]: 全 Rust 零桥接接管 ColliderExtrusion + SimpleCC.UpdateNeighbours + FirearmController.WeaponOverlapping（含高密度货架自适应余量收敛，彻底淘汰 C# Harmony 物理钩子）");
+
+        V2P107OverheatCold = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P107OverheatCold",
+            true,
+            "V2 P1-07 [GameAssembly]: WeaponOverHeatSystem 预扫冷枪跳过材质/Shader 热辐射空更新");
+
+        V2P108MiscCleanup = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P108MiscCleanup",
+            true,
+            "V2 P1-08 [GameAssembly]: 局内藏身处 1Hz（带 dt 累加）+ 剔除音频源 BetterSource 20Hz + 弹匣弹簧可视 8Hz");
+
+        V2P201CanStandFoliage = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P201CanStandFoliage",
+            true,
+            "V2 P2-01 [GameAssembly]: MovementContext.CanStandAt 三重 AI 守卫空间缓存（彻底绕过 SPT _isBot=0 陷阱）+ FoliageIntersectionSystem 80ms 降频");
+
+        V2P202HealLogFix = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P202HealLogFix",
+            true,
+            "V2 P2-02 [GameAssembly]: HealNode 失败 100ms 退避 + BotSurgicalKit 失败日志中段桩（零 Enum.ToString / String.Format GC 垃圾）");
+
+        V2P203aMeasureStep = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P203aMeasureStep",
+            true,
+            "V2 P2-03a [GameAssembly]: 绕过 AICoreAgent.MeasureStep 生产环境遗留 Stopwatch QPC 计时包装（100% 满帧执行原 AI 逻辑）");
+
+        V2P204aAiTaskNoAlloc = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P204aAiTaskNoAlloc",
+            true,
+            "V2 P2-04a [GameAssembly]: AIRegularTaskGroup.UpdateGroup 零闭包堆分配原生循环重写（100% 满帧精确执行全部 AI 常规任务）");
+
+        V2P207aNavMeshReuse = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P207aNavMeshReuse",
+            true,
+            "V2 P2-07a [GameAssembly]: BotPathFinderCorePoints.FindPath 复用单个常驻 NavMeshPath（消除每次寻路 C++ 对象分配与 GC 终结器风暴）");
+
+        V2P301Clouds10Hz = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P301Clouds10Hz",
+            true,
+            "V2 P3-01 [GameAssembly]: Clouds.LateUpdate 天空云烘焙完成后降至 10Hz 更新（消除每帧材质块重传与冗余太阳光计算）");
+
+        V2P303Scope6mCull = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P303Scope6mCull",
+            true,
+            "V2 P3-03 [GameAssembly]: ScopeOverlayRenderer 6.5m 近平面深度剔除 + 同 Pass 掩码/准星去重（消除全图 100+ 把 AI 枪全息镜空渲染）");
+
+        V2P305BlittableCache = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P305BlittableCache",
+            true,
+            "V2 P3-05 [GameAssembly]: UnsafeUtility.IsArrayBlittable 64 槽无锁类型缓存");
+
+        V2P306aSoftMask5Hz = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P306aSoftMask5Hz",
+            true,
+            "V2 P3-06a [GameAssembly]: 局内 UISoftMask (CanvasViewChangeTrigger) 5Hz 视图矩阵检查（大厅/菜单保持 100% 原版）");
+
+        V2P309Weather10Hz = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P309Weather10Hz",
+            true,
+            "V2 P3-09 [GameAssembly]: 局内 WeatherControllerRs.ControlComponents 10Hz 更新");
+
+        V2P401FbbikFarSkip = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P401FbbikFarSkip",
+            true,
+            "V2 P4-01a [GameAssembly]: Player.FBBIKUpdate 对 >15m 远距 AI 直接跳过批处理管线注册（零 TransformAccessArray 同步税）");
+
+        V2P402FlaresBatch = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2P402FlaresBatch",
+            true,
+            "V2 P4-02 [GameAssembly]: Flares.CalculateInstantBatches 两趟并行 Schedule/Complete（消除循环内主线程同步死等并完整保留 LightStorage 清理）");
+
+        V2DebugSpamNop = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V2DebugSpamNop",
+            true,
+            "V2 P1-06 + P3-08-Log [GameAssembly]: 可逆原子热补丁消除正式版遗留的 Debug.DrawRay 与 LootItem.RegisterInCullingObject 日志格式化开销");
+
+        V21SetAimDedup = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V21SetAimDedup",
+            true,
+            "v2.1 [GameAssembly]: FirearmController.SetAim(false) AI 奔跑去重（AI 已处于非开镜态时跳过 85Hz 重复 SetAim(false) 调用；主角与开镜 100% 原版瞬时穿透）");
+
+        V21FarDepenetrationSkip = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V21FarDepenetrationSkip",
+            true,
+            "v2.1 [GameAssembly]: SimpleCharacterController.ResolveUnityDepenetrationBug 仅对 T2/T3 远距非交战 AI 跳过额外补救射线（主角与 T0/T1 保持 100% 原版）");
+
+        V21FarHealthStamina4Hz = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V21FarHealthStamina4Hz",
+            true,
+            "v2.1 [GameAssembly]: Player.HealthControllerUpdate + Physical.Update 仅对 T2/T3 远距非交战 AI 启用 4Hz 精确累时步进（交火/受击/进入近距 0 帧冲刷完整 dt，数学零误差）");
+
+        V21MalfunctionCache = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V21MalfunctionCache",
+            true,
+            "v2.1 [GameAssembly]: MalfunctionLayer.ShallUseNow 150ms 无卡壳快速缓存（已处于排障状态直接 2ns 返回 true，削减 92% 冗余 get_CurrentWeapon 查询）");
+
+        V22JobQueueSpin = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V22JobQueueSpin",
+            true,
+            "v2.2 [UnityPlayer.dll]: JobQueue 两段式自适应自旋（局内延长 Worker 空转窗口 10->127 次 + WaitOnAddress 前 60us 用户态自旋，大幅压灭每秒 2.5 万次内核休眠与主线程 WakeByAddress 唤醒风暴；退局/大厅自动还原零功耗）");
+
+        V22CullFlagsAvx2 = config.Bind(
+            "10. V2 (Rust BSG Takeovers)",
+            "V22CullFlagsAvx2",
+            true,
+            "v2.2 [UnityPlayer.dll]: Camera.Cull 全图 9 万渲染器标志字节扫描 (UP!0x1470390) 改用 32 路 AVX2 vpcmpeqb 向量化（100% 数学等价，32x 扫描吞吐）");
     }
 }

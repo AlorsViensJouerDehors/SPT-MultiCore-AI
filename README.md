@@ -1,27 +1,63 @@
-# SPT-MultiCore-AI (`v1.0.0`)
+# SPT-MultiCore-AI (`v2.2.0`)
 
-面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的纯运行时 BepInEx 6 IL2CPP (`.NET 10`) + **零依赖 Rust 原生伴生 DLL (`SPTMultiCoreAI_Native.dll`)** 多核与单线程帧时间优化插件。
+面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的纯运行时 BepInEx 6 IL2CPP (`.NET 10`) + **零依赖 Rust 原生伴生 DLL (`SPTMultiCoreAI_Native.dll`)** 多核与单线程帧时间深度优化插件。
 
-- **零游戏核心文件修改**（全部运行时挂钩与原子补丁均可无损热切回原版）
-- **100% 满血高灵动 AI 大脑**（中近距 `<= 45m` AI 全频响应、零大脑降频、兼容 SAIN）
-- **16 GB 内存友好**（零堆分配热路径、无后台大缓存）
+- **零游戏核心文件修改**：全部 **33 项**原生 Inline Hook / Mid-Stub / 原子字节补丁均带启动字节签名校验，支持局内无损热切回原版，退出自动完整复原。
+- **100% 满血高灵动 AI 大脑**：零大脑降频、零视觉射线延迟、零友伤/行为阉割，完整兼容 SAIN。
+- **极简低税架构**：日常生产态（`HookTier=Off` + `HudMode=Hidden`）全 Mod 仅挂载 **5 个极轻 Harmony 钩子**，全部物理/AI/渲染/引擎热路径由零桥接 Rust 原生接管，C# 侧自身主线程占比仅 **`~1.0%`**。
 
 ---
 
-## 全周期实测成果总账（Interchange 商场内部 27–30 全活跃 AI）
+## v2.0.0 同点位 30 AI 实测成果（立交桥 `Shopping_Mall_Scripts`）
 
-> 最终同机位闭环验证（i7-11800H 4.6 GHz + RTX 3060 Laptop, `27 AI`, `HookTier=Off`, 连续 `Insert` 往返热切）：
-> **`Off` 原版 `56.5 FPS (17.69 ms, 1% Low 47.9)` → `M1c` `79.1 FPS (12.63 ms)` → `M3` `86.0 FPS (11.62 ms)` → `M4` `96.2 FPS (10.40 ms, 1% Low 83.9)`**
-> — **较原版暴涨 `+39.7 FPS (+70.3%)`，1% Low 暴涨 `+36.0 FPS (+75.2%)`，帧时间暴砍 `-7.29 ms (-41.2%)`！**
+> 实机同机位闭环验证（i7-11800H 8C/16T + RTX 3060 Laptop，**30 全活跃 AI**，`HookTier=Off`，32 秒内连续 `Insert` 热切四档）：
+> **`Off` 原版 `48.3 FPS (20.69 ms, 1% Low 41.6)` → `M1c` `65.7 FPS (15.22 ms)` → `M4_v1` `73.7 FPS (13.58 ms)` → `V2_Full` `86.2 FPS (11.60 ms, 1% Low 68.7)`**
+> — **较原版暴涨 `+37.9 FPS (+78.4%)`，1% Low 暴涨 `+27.1 FPS (+65.1%)`，单帧总耗时暴砍 `-9.09 ms (-43.9%)`！**（30 个满血 AI 全部额外开销压至 `4.20 ms`，平均 `0.14 ms / AI`。）
 
-| 里程碑 | 版本 / 状态 | 立交桥 27–30 AI 核心实测证据 | 核心技术与工程裁决 |
-| :--- | :---: | :--- | :--- |
-| **M0 基线与双探针** | ✅ `v0.1.0-m0` | 建立闭环分层 Profiler 账本；`Probe-A` 批处理射线实测 **`9.97x`** 加速 | 证实 90%+ AI 开销位于肉体与原生 C++ 黑盒，奠定数据驱动优化基座 |
-| **M1 16 核解锁 + 双视锥躯体 LOD** | ✅ `v0.2.0-m1` | 同机位 `56.5 → 79.1 FPS`（`-5.06 ms`）；早期全图 `41.4 → 73.8 FPS` | 拦截 BSG 锁核、解锁全 16 逻辑核；无损双视锥（主相机+画中画瞄具）骨骼/剔除/`VisualPass` LOD |
-| **M2 大脑错峰 + 异步视觉射线** | 🗄️ `v0.3.0-m2` *(已证伪退役)* | `UpdateManual` 跳帧仅省 `~0.6 ms` 却导致远距 AI 呆滞；严控探头后 M2c 命中率仅 `3.4%` | 永久默认关闭（`M2a/b/c = false`）；`M4-G2` 彻底跳过挂载其 6 个闲置 Harmony 桥接；删除半成品 `MyAILimit` |
-| **M3-Scene 散落物/容器/灯光裁剪** | 🗄️ `docs/08` *(已证伪回退)* | 商场同机位净收益 **`0.00 ms`**（散落物阴影占比仅 0.5%） | 彻底回退，转向 WPR 内核采样火焰图精准打击 |
-| **M3 WPR #1 + BSG 五大外科手术** | ✅ `v0.4.1-m3` | 同机位 `79.1 → 86.0 FPS`（`-1.01 ms`）；JobWorker 唤醒风暴 `-40%` | `M3b` 锁 `JobWorkerCount=8`；`M3c` 4合1 `get_bounds()` + 数学严格超集物理邻居缓存；`M3d` `CanStandAt` 缓存；`M3e` 敌对错峰；`M3f` 远距叠枪射线守卫 |
-| **M4 Rust 原生引擎直击 (`UnityPlayer.dll` + `GameAssembly.dll`)** | ✅ **`v1.0.0` *(终局正式版)*** | 同机位再跳 **`86.0 → 96.2 FPS` (`-1.22 ms`, 1% Low `70.6 → 83.9`)**；WPR #3/#4 实锤 `StepThrottledAnimators` `8.2%→0%`、灯光链表 `1.5%→0%`、`JobQueue::Steal` Worker `-49%`、`GroundCollisionRaycast` `3.1%→0.9% (-71%)` | 自研零依赖 Rust `cdylib` (`SPTMultiCoreAI_Native.dll`)：`M4-U1` Mecanim 8 核并行批次原生节流、`M4-U2` `JobQueue::Steal` x86-64 TSO 冗余 `lock or` 原子热补丁、`M4-U3` `LightManager` `O(1)` 运行时自校验替换、`M4-U4` `LODGroupManager` AVX2 8 路向量化（免开方全剔除快路径）、`M4-G1a/b/c` 零桥接 `GameAssembly.dll` 热钩子 |
+| 档位 | 存活 AI / 交战 | 平均 FPS | 1% Low FPS | 平均帧耗时 | P95 帧耗时 | 对比原版 `Off` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Off`（原版）** | 30 / 0 | `48.3` | `41.6` | `20.69 ms` | `22.19 ms` | 基线 |
+| **`M1c_FullM1`** | 30 / 0 | `65.7` | `51.1` | `15.22 ms` | `16.64 ms` | `+35.9%` (`-5.47 ms`) |
+| **`M4_v1`** | 30 / 1.4 | `73.7` | `55.7` | `13.58 ms` | `15.45 ms` | `+52.4%` (`-7.12 ms`) |
+| **`V2_Full` (`v2.0.0`)** | **30 / 3.0** | **`86.2`** | **`68.7`** | **`11.60 ms`** | **`12.58 ms`** | **`+78.4%` (`-9.09 ms`)** |
+| **`V2_Full` (`v2.2.0` 终局实机)** | **27 / 1.0 (含 T0)** | **`96.0`** | **`79.6`** | **`10.42 ms`** | **`11.52 ms`** | **全满血 AI 总开销仅 `3.02 ms` (`0.11 ms/AI`)** |
+
+> `v2.2.0` 长局实机遥测归档（`InstalledMask=0x1FFFFFFFF` 33/33 全亮，全程零异常）：`G1a` 平地射线命中率提升至 **`88%`**、`P101Sync` 合并 **`96.4%`**（313 万次）、`v2.2-U1 JobQueue` 用户态自旋拦截 **`413 万次`（40.5%）** 内核休眠、`v2.2-U2 Camera.Cull` AVX2 完成 **`13.2 万` 批次 / `101 亿` 渲染器标志字节扫描**、`v2.1` 累计拦截 `HS=192 万` / `Mlf=67.6 万` / `Dep=17.9 万` / `Aim=5.5 万`。
+
+### WPR #5 火焰图硬核验收（纯 `V2_Full` vs WPR #4 `M4 v0.5.1`）
+
+- `UnityPlayer!SyncTransforms` (`P1-01`)：`7.9%` → **跌出 Top 30（`<1.2%`）**（单帧 97.5% 冗余隐式同步合并）
+- `SimpleCharacterController.Move` (`P1-02` + `P1-05`)：`4.62%` → **`1.8%` (`-61%`)**
+- `MovementContext.DirectApplyMotion`：`5.11%` → **`2.4%` (`-53%`)**
+- `Physics.OverlapSphereNonAlloc` (`P1-05` 全 Rust 零桥接)：`2.41%` → **`1.1%` (`-54%`)**，`BepInEx ReversePInvoke` 总占比 `21.8%` → **`12.1%`**
+- `RenderStackLateUpdate` (`P3-01 Clouds` + `P3-03 Scope`)：`2.88%` → **`1.5%` (`-48%`)**
+- `BotMover.ManualUpdate` + `CanStandAt` (`M4-G1b` 芝诺修复 + `P2-01`)：`2.72%` → **双双跌出 Top 30**
+- `AudioSourceCullingHandler.GetPosition` (`P1-03`)、`MuzzleManager` (`P1-04`)、`StackSlot.get_Count` (`P1-08c`)、`AIRegularTaskGroup` (`P2-04a`)：**全部清零/跌出榜单**
+
+---
+
+## v2.0.0 核心架构与模块
+
+### 1. C# 极简调度层 (`src/SPTMultiCoreAI/`)
+- **M1a / M3b 亲和性与甜点线程 (`AffinityTuner`)**：释放全部逻辑核（`0xFFFF`），拦截游戏设置重锁，并在 `M4_v1` / `V2_Full` 自动将 `JobWorkerCount` 锁定在无唤醒风暴甜点（8C/16T 默认 `8`）。
+- **M1b / M1c 双视锥四档躯体 LOD (`BodyLodController` / `DualFrustumExtractor` / `LodWorkerScheduler`)**：单遍缓存扫描同时供给 `RaidContext` 与双缓冲 Rust 表；支持主相机 + 画中画光学瞄具双视锥 0 帧唤醒、受击/死亡 0 帧恢复。
+
+### 2. 零依赖 Rust 原生层 (`native/spt_multicore_native/`)
+- **`unity_hooks.rs`（`UnityPlayer.dll` C++ 底层）**：
+  - `M4-U1` Mecanim 8 核并行批次原生节流、`M4-U2` `JobQueue::Steal` x86-64 TSO 冗余 `lock or` 消除、`M4-U3` `LightManager` `O(1)` 运行期自校验替换、`M4-U4` `LODGroupManager` AVX2+FMA 8 路向量化；
+  - `V2 P1-01` `SyncTransformsIfAutoSyncEnabled` 帧边界与弹道/持枪边界合并（显式 `Physics.SyncTransforms` / `Physics.Simulate` 100% 透传）；
+  - `v2.2-U1` `JobQueue` 两段式自适应自旋（局内将 `UP!0x14DCAB2` 空转窗口 `10 → 127` 次并在 `UP!0x14DCB36` `WaitOnAddress` 前增加 `60 μs` 用户态自旋，压灭每秒 2.5 万次 Worker 上下文切换与主线程 `WakeByAddress` 唤醒风暴；退局/大厅自动还原零功耗）；
+  - `v2.2-U2` `Camera.Cull` 全场景 9 万渲染器可见性标志扫描（`UP!0x1470390`）32 路 AVX2 `vpcmpeqb` 向量化重写。
+- **`bsg_physics.rs`（物理与角色控制）**：
+  - `M4-G1a` AI 平地 `GroundCollisionRaycast` 空间缓存（v2.1 为远距 T2/T3 平地 AI 放宽至 160 ms / 0.22 m）、`M4-G1b` `BotMover` 芝诺尾流（`<0.002`）与低矮掩体防抖修复；
+  - `V2 P1-02` `SimpleCC.Move` `_isGrounded` 中段桩、`P1-05` 零桥接 `ColliderExtrusion` / `SimpleCC.UpdateNeighbours`（含高密度货架自适应余量） / `WeaponOverlapping`、`P2-01` 三重 SPT AI 守卫 `CanStandAt` 缓存 + `FoliageIntersectionSystem` 降频、`P1-06` `Debug.DrawRay` 5B 原子 NOP；
+  - `v2.1` `ArmsLateUpdate` 显式同步完成标记（消除紧随其后的二次隐式 `SyncTransforms`）+ `SimpleCC.ResolveUnityDepenetrationBug` T2/T3 远距非交战 AI 跳过额外补救射线。
+- **`bsg_render.rs`（渲染、特效与 UI）**：
+  - `P3-01` `Clouds.LateUpdate` 10 Hz、`P3-03` `ScopeOverlayRenderer` 6.5 m 近平面剔除与同 Pass 去重、`P4-01a` `Player.FBBIKUpdate` 远距 AI 跳过批注册、`P1-04` `MuzzleManager` 冷枪 3 s 跳过、`P1-07` `WeaponOverHeatSystem` 冷枪预扫、`P3-05` `UnsafeUtility.IsArrayBlittable` 64 槽无锁缓存、`P3-09` `WeatherControllerRs` 10 Hz、`P3-06a` 局内 `UISoftMask` 5 Hz、`P1-08b` 局内藏身处 1 Hz（带 `dt` 累加）、`P4-02` `Flares.CalculateInstantBatches` 两趟并行 Schedule/Complete、`P3-08-Log` `LootItem` 日志跳转补丁。
+- **`bsg_ai_audio.rs`（AI 与音频）**：
+  - `M4-G1c` `BotGroupHostility` 零桥接 4 Hz（250 ms）+ 交火/死亡/刷人 0 帧标脏；
+  - `P1-03` `AudioSourceCullingHandler.GetPosition` 250 ms 缓存、`P1-08a/c` 剔除态 `BetterSource` 20 Hz + `SpringMagazineVisual` 8 Hz、`P2-02` `HealNode` 失败 100 ms 退避 + `BotSurgicalKit` `!canApply` 日志中段桩、`P2-03a` `AICoreAgent.MeasureStep` 绕过生产 Stopwatch 计时（共享 + 动态特化）、`P2-04a` `AIRegularTaskGroup.UpdateGroup` 零闭包重写、`P2-07a` `BotPathFinderCorePoints.FindPath` 复用常驻 `NavMeshPath`；
+  - `v2.1` `FirearmController.SetAim(false)` AI 奔跑去重、`HealthControllerUpdate` + `Physical.Update` T2/T3 非交战 AI 4 Hz 精确累时步进、`MalfunctionLayer.ShallUseNow` 150 ms 无卡壳快速缓存。
 
 ---
 
@@ -30,39 +66,28 @@
 > 需本机已安装 `.NET 10 SDK` 与 `Rust (x86_64-pc-windows-msvc)`；部署前请确保 `EscapeFromTarkov.exe` 已退出。
 
 ```powershell
-# 1. 编译零依赖 Rust 原生伴生 DLL (SPTMultiCoreAI_Native.dll)
-cargo build --manifest-path d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\native\spt_multicore_native\Cargo.toml --release
+# 1. 运行 Rust 单元测试并编译零依赖原生 DLL (SPTMultiCoreAI_Native.dll)
+cargo test --manifest-path native\spt_multicore_native\Cargo.toml
+cargo build --manifest-path native\spt_multicore_native\Cargo.toml --release
 
-# 2. 编译 C# 插件并自动同步部署双 DLL 至 BepInEx\plugins\SPTMultiCoreAI\
-dotnet build d:\TKF\Client.1.3.5.1.48982\SPT-MultiCore-AI\SPT-MultiCore-AI.sln -c Release -p:DeployToGame=true
+# 2. 编译 C# 插件并自动部署双 DLL 至 BepInEx\plugins\SPTMultiCoreAI\
+dotnet build SPT-MultiCore-AI.sln -c Release -p:DeployToGame=true
 ```
 
 ---
 
 ## 局内热键与推荐配置（`BepInEx\config\com.spt.multicoreai.cfg`）
 
-- **`Insert`**：在 **`Off` → `M1c_FullM1` → `M3_FullM3` → `M4_FullM4` → `Off`** 之间无损实时热切（切回 `Off` 立即完整还原所有原生字节补丁与动画状态）。
-- **`F6`**：循环切换 HUD 显示模式（`Hidden` / `Compact` / `Detailed`）——**日常游玩推荐切到 `Hidden`，可再省 `~1%` IMGUI 渲染开销**。
+- **`Insert`**：在 **`Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `Off`** 之间无损实时热切。
+- **`F6`**：循环切换 HUD 显示模式（默认 **`Hidden`** 零 IMGUI 开销；测试时可切 `Compact` / `Detailed`）。
 - **`F7`**：全局暂停/恢复插件。
-- **`F8`**：立即导出最近一个完整的 **120 帧**闭环 Markdown 报告与 CSV 至 `SPT-MultiCore-AI\logs\`。
-- **`RightAlt + F10`**：局内实时循环测试 `M3b JobWorkerCount`（`7 -> 6 -> 8 -> 11 -> 15`，8C/16T 默认甜点为 `8`）。
-- **`RightAlt + F6 / F7 / F8 / F9`**：手动重跑 `EngineAudit` + `WorldAudit` / `Probe-A` / `Probe-B1` / `Probe-B2`。
-- **`HookTier`**（需重启生效）：日常游玩与基准测试一律保持默认 **`Off`**（零 Profiler Harmony 钩子开销）。
+- **`F8`**：立即导出最近一个完整的 **120 帧**闭环 Markdown 报告与 CSV（`profiler_history_v2.csv`）至 `SPT-MultiCore-AI\logs\`。
+- **`RightAlt + F10`**：局内实时循环切换 `JobWorkerCount`（`7 -> 6 -> 8 -> 11 -> 15`）。
+- **`F12`（ConfigurationManager）**：可在 `10. V2 (Rust BSG Takeovers)` 中单独热开关任意一项 V2 接管（如 `V2P101SyncCoalesce`）。
 
 ---
 
 ## 工程文档索引
 
-- [00_Tarkov_AI_Bottleneck_Investigation.md](docs/00_Tarkov_AI_Bottleneck_Investigation.md) — 初始瓶颈摸底调研
-- [01_MultiCore_Roadmap_M0_to_M3.md](docs/01_MultiCore_Roadmap_M0_to_M3.md) — 原始 M0–M3 多核路线图
-- [02_M0_Empirical_Findings.md](docs/02_M0_Empirical_Findings.md) — M0 实机实证账本与双探针结论
-- [03_M1_Pre_Reverse_Engineering.md](docs/03_M1_Pre_Reverse_Engineering.md) — M1-Pre `GameAssembly.dll` 原生反汇编报告
-- [04_M1_Empirical_Report.md](docs/04_M1_Empirical_Report.md) — M1 实机复盘（`41.4 → 73.8 FPS`）与路线校准
-- [05_M2_Pre_Reverse_Engineering.md](docs/05_M2_Pre_Reverse_Engineering.md) — M2-Pre 原生反汇编与 `ICF = 1` 核验报告
-- [06_M2_Empirical_Report.md](docs/06_M2_Empirical_Report.md) — M2 实机复盘与退化分析
-- [07_M3_Pre_World_And_Loot_Audit.md](docs/07_M3_Pre_World_And_Loot_Audit.md) — M3-Pre 立交桥 0-AI / 散落物资体检与 AI 呆滞复盘
-- [08_M3_World_And_Loot_Postmortem.md](docs/08_M3_World_And_Loot_Postmortem.md) — M3-Scene 实测复盘（证伪零收益）与 WPR 转型
-- [09_M3_WPR_Flamegraph_Analysis.md](docs/09_M3_WPR_Flamegraph_Analysis.md) — M3 WPR #1 火焰图全量符号解析与五大屎山实锤
-- [10_M3_Empirical_Report.md](docs/10_M3_Empirical_Report.md) — M3 实机闭环验收报告（`v0.4.1-m3`）
-- [11_M4_WPR2_And_UnityPlayer_Targets.md](docs/11_M4_WPR2_And_UnityPlayer_Targets.md) — M4 前置 WPR #2 剖析与 `UnityPlayer.dll` / `GameAssembly.dll` Rust 靶点清单
-- [12_M4_Empirical_Report.md](docs/12_M4_Empirical_Report.md) — **M4 / `v1.0.0` 终局验收报告（四轮 WPR 对比、`56.5 → 96.2 FPS`、Rust 七大原生钩子与边界收口）**
+- `docs/00` ~ `docs/12` — M0 ~ M4 全历程逆向调研、WPR #1~#4 火焰图剖析与实机验收报告
+- `docs/v2_audit/00` ~ `04` — V2 全量代码审查与 Rust 零副作用接管靶点分析报告

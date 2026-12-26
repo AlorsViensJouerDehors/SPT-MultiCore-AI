@@ -1,0 +1,1094 @@
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::bsg_common::{
+    GA_BASE, HOSTILITY_INTERVAL_MS, IN_RAID, SHARED_NAVMESH_PATH_PTR, Vec3, is_ai_player,
+    is_physical_t23, is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
+};
+use crate::hook::{InlineHook, MidStubHook, RelaySlab, StubBuilder};
+
+// ==================== Verified GameAssembly.dll AI & Audio RVAs ====================
+const RVA_HOSTILITY_UPDATE_ALL: usize = 0x1BA5A40; // BotGroupHostility.UpdateHostilityStatusForAllPlayers (ICF=1)
+const RVA_AUDIO_CULL_GET_POS: usize = 0x22328D0;   // AudioSourceCullingHandler.GetPosition (ICF=1)
+const RVA_BETTER_SOURCE_MANUAL: usize = 0x1E390A0; // BetterSource.ManualUpdate (ICF=1)
+const RVA_SPRING_MAG_UPDATE: usize = 0x08659C0;    // SpringMagazineVisual.Update/CheckDiff (ICF=2!)
+const RVA_HEAL_NODE_UPDATE: usize = 0x1CD83A0;     // HealNode.UpdateNodeByBrain (ICF=1, verified caller!)
+const RVA_SURG_KIT_MID: usize = 0x1ABC6C0 + 0x0215;     // GA!0x1ABC8D5 movzx ebp,al; call AILogger.get_Instance
+const RVA_SURG_KIT_RET: usize = 0x1ABC6C0 + 0x032F;     // GA!0x1ABC9EF fail epilogue
+const RVA_AI_LOGGER_INSTANCE: usize = 0x1E7C570;        // AILogger.get_Instance
+const RVA_MEASURE_STEP_SHARED: usize = 0x3180100;  // AICoreAgent`1.MeasureStep (shared generic)
+const RVA_AI_TASK_UPDATE_GROUP: usize = 0x1B97740; // AIRegularTaskGroup.UpdateGroup (ICF=1)
+const RVA_FIND_PATH: usize = 0x1AE27C0;            // BotPathFinderCorePoints.FindPath (ICF=1)
+// v2.1 verified ICF=1 RVAs
+const RVA_FIREARM_SET_AIM: usize = 0x0782010;      // EFT.Player+FirearmController.SetAim(bool)
+const RVA_HEALTH_CTRL_UPDATE: usize = 0x25F1210;   // EFT.Player.HealthControllerUpdate(float)
+const RVA_PHYSICAL_UPDATE: usize = 0x1D5A140;      // Physical.Update(float)
+const RVA_MALFUNCTION_SHALL_USE: usize = 0x1577AD0; // MalfunctionLayer.ShallUseNow()
+
+// Helper RVAs verified from disassembly
+const RVA_AI_TASK_INIT_FLAG: usize = 0x75E9ECF;
+const RVA_TIME_DELTATIME_SLOT: usize = 0x76007D8;
+const RVA_CEIL_TO_INT: usize = 0x07003F0;
+const RVA_GET_CURRENT_TIME: usize = 0x1211E50;
+const RVA_INTERFACE_CALL_FLOAT: usize = 0x000F9A0;
+const RVA_AI_TASK_IFACE_META: usize = 0x72E7418;
+
+const RVA_FIND_PATH_INIT_FLAG: usize = 0x75E9B12;
+const RVA_NAVMESH_CLEAR_CORNERS: usize = 0x545CD60;
+const RVA_NAVMESH_CALC_SLOT: usize = 0x75FD258;
+const RVA_NAVMESH_STATUS_SLOT: usize = 0x75FD2C8;
+const RVA_NAVMESH_GET_CORNERS: usize = 0x545CEB0;
+const RVA_GC_WBARRIER_FLAG: usize = 0x75E1EC0;
+const RVA_GC_WRITE_BARRIER: usize = 0x05D32F0;
+
+// Exact verified byte signatures (dumped directly from GameAssembly.dll)
+const SIG_HOSTILITY_UPDATE: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10];
+const SIG_AUDIO_CULL_GET_POS: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x10];
+const SIG_BETTER_SOURCE_MANUAL: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x10];
+const SIG_SPRING_MAG_UPDATE: [u8; 6] = [0x40, 0x55, 0x48, 0x83, 0xEC, 0x30];
+const SIG_HEAL_NODE_UPDATE: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+const SIG_SURG_KIT_MID: [u8; 8] = [0x0F, 0xB6, 0xE8, 0xE8, 0x93, 0xFC, 0x3B, 0x00];
+const SIG_MEASURE_STEP_SHARED: [u8; 7] = [0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20];
+const SIG_AI_TASK_UPDATE_GROUP: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
+const SIG_FIND_PATH: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+const SIG_FIREARM_SET_AIM: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x18];
+const SIG_HEALTH_CTRL_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
+const SIG_PHYSICAL_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
+const SIG_MALFUNCTION_SHALL_USE: [u8; 8] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x28];
+
+// ==================== Feature Gates ====================
+pub static ENABLE_G1C_HOSTILITY_RUST: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P103_AUDIO_CULL_POS: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P108_AUDIO_MAG_CLEANUP: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P202_HEAL_LOG_FIX: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P203A_MEASURE_STEP: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P204A_AI_TASK_NOALLOC: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_P207A_NAVMESH_REUSE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V21_SET_AIM_DEDUP: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V21_FAR_HEALTH_STAMINA: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V21_MALFUNCTION_CACHE: AtomicBool = AtomicBool::new(false);
+
+static HOSTILITY_DIRTY_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+// ==================== Telemetry ====================
+pub static STAT_G1C_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_G1C_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P103_AUDIO_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P108_BETTER_SRC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P108_SPRING_MAG_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P202_HEAL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P202_SURG_LOG_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P203A_MEASURE_BYPASSED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P204A_NOALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_P207A_NAVMESH_REUSED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V21_SET_AIM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V21_HEALTH_STAMINA_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V21_MALFUNCTION_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+// ==================== Hooks ====================
+static mut HOOK_HOSTILITY: InlineHook = InlineHook::empty();
+static mut HOOK_AUDIO_CULL_POS: InlineHook = InlineHook::empty();
+static mut HOOK_BETTER_SOURCE: InlineHook = InlineHook::empty();
+static mut HOOK_SPRING_MAG: InlineHook = InlineHook::empty();
+static mut HOOK_HEAL_NODE: InlineHook = InlineHook::empty();
+static mut HOOK_SURG_KIT_MID: MidStubHook = MidStubHook::empty();
+static mut HOOK_MEASURE_STEP_SHARED: InlineHook = InlineHook::empty();
+static mut HOOK_MEASURE_STEP_SPEC: InlineHook = InlineHook::empty();
+static mut HOOK_AI_TASK_GROUP: InlineHook = InlineHook::empty();
+static mut HOOK_FIND_PATH: InlineHook = InlineHook::empty();
+static mut HOOK_FIREARM_SET_AIM: InlineHook = InlineHook::empty();
+static mut HOOK_HEALTH_CTRL_UPDATE: InlineHook = InlineHook::empty();
+static mut HOOK_PHYSICAL_UPDATE: InlineHook = InlineHook::empty();
+static mut HOOK_MALFUNCTION_SHALL_USE: InlineHook = InlineHook::empty();
+
+// ==================== Fixed-Size Caches ====================
+const HOSTILITY_SLOTS: usize = 128;
+#[derive(Clone, Copy)]
+struct HostilityCacheEntry {
+    ptr: usize,
+    epoch: u32,
+    next_qpc: i64,
+}
+impl HostilityCacheEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, epoch: 0, next_qpc: 0 }
+    }
+}
+static mut HOSTILITY_CACHE: [HostilityCacheEntry; HOSTILITY_SLOTS] =
+    [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
+static mut HOSTILITY_STAGGER: u32 = 0;
+
+const AUDIO_POS_SLOTS: usize = 1024;
+#[derive(Clone, Copy)]
+struct AudioPosEntry {
+    src_ptr: usize,
+    native_ptr: usize,
+    pos: Vec3,
+    last_qpc: i64,
+}
+impl AudioPosEntry {
+    const fn empty() -> Self {
+        Self { src_ptr: 0, native_ptr: 0, pos: Vec3::ZERO, last_qpc: 0 }
+    }
+}
+static mut AUDIO_POS_CACHE: [AudioPosEntry; AUDIO_POS_SLOTS] =
+    [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
+
+const BETTER_SRC_SLOTS: usize = 512;
+#[derive(Clone, Copy)]
+struct BetterSrcEntry {
+    ptr: usize,
+    last_qpc: i64,
+}
+impl BetterSrcEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_qpc: 0 }
+    }
+}
+static mut BETTER_SRC_CACHE: [BetterSrcEntry; BETTER_SRC_SLOTS] =
+    [BetterSrcEntry::empty(); BETTER_SRC_SLOTS];
+
+const SPRING_MAG_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct SpringMagEntry {
+    ptr: usize,
+    last_qpc: i64,
+}
+impl SpringMagEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_qpc: 0 }
+    }
+}
+static mut SPRING_MAG_CACHE: [SpringMagEntry; SPRING_MAG_SLOTS] =
+    [SpringMagEntry::empty(); SPRING_MAG_SLOTS];
+
+const HEAL_NODE_SLOTS: usize = 128;
+#[derive(Clone, Copy)]
+struct HealNodeEntry {
+    node_ptr: usize,
+    retry_qpc: i64,
+}
+impl HealNodeEntry {
+    const fn empty() -> Self {
+        Self { node_ptr: 0, retry_qpc: 0 }
+    }
+}
+static mut HEAL_NODE_CACHE: [HealNodeEntry; HEAL_NODE_SLOTS] =
+    [HealNodeEntry::empty(); HEAL_NODE_SLOTS];
+
+const SET_AIM_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct SetAimEntry {
+    fc_ptr: usize,
+    last_false_qpc: i64,
+}
+impl SetAimEntry {
+    const fn empty() -> Self {
+        Self { fc_ptr: 0, last_false_qpc: 0 }
+    }
+}
+static mut SET_AIM_CACHE: [SetAimEntry; SET_AIM_SLOTS] = [SetAimEntry::empty(); SET_AIM_SLOTS];
+
+const DT_ACCUM_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct DtAccumEntry {
+    ptr: usize,
+    last_flush_qpc: i64,
+    accum_dt: f32,
+}
+impl DtAccumEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_flush_qpc: 0, accum_dt: 0.0 }
+    }
+}
+static mut HEALTH_ACCUM: [DtAccumEntry; DT_ACCUM_SLOTS] = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+static mut PHYSICAL_ACCUM: [DtAccumEntry; DT_ACCUM_SLOTS] = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+
+const MALF_SLOTS: usize = 128;
+#[derive(Clone, Copy)]
+struct MalfEntry {
+    layer_ptr: usize,
+    last_false_qpc: i64,
+}
+impl MalfEntry {
+    const fn empty() -> Self {
+        Self { layer_ptr: 0, last_false_qpc: 0 }
+    }
+}
+static mut MALF_CACHE: [MalfEntry; MALF_SLOTS] = [MalfEntry::empty(); MALF_SLOTS];
+
+// ==================== Install / Uninstall / Reset ====================
+
+pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
+    let mut mask: u64 = 0;
+
+    // Bit 6: M4-G1c BotGroupHostility
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_HOSTILITY_UPDATE_ALL, detour_hostility_update as *const () as usize, &SIG_HOSTILITY_UPDATE)
+    } {
+        unsafe { HOOK_HOSTILITY = h };
+        mask |= 1u64 << 6;
+    }
+
+    // Bit 9: V2 P1-03 AudioSourceCullingHandler.GetPosition
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_AUDIO_CULL_GET_POS, detour_audio_cull_get_pos as *const () as usize, &SIG_AUDIO_CULL_GET_POS)
+    } {
+        unsafe { HOOK_AUDIO_CULL_POS = h };
+        mask |= 1u64 << 9;
+    }
+
+    // Bit 15: V2 P2-02 HealNode + BotSurgicalKit mid-stub
+    let mut p202_ok = false;
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_HEAL_NODE_UPDATE, detour_heal_node_update as *const () as usize, &SIG_HEAL_NODE_UPDATE)
+    } {
+        unsafe { HOOK_HEAL_NODE = h };
+        p202_ok = true;
+    }
+    if let Ok(h) = unsafe { install_surg_kit_mid_stub(ga_base, slab) } {
+        unsafe { HOOK_SURG_KIT_MID = h };
+        p202_ok = true;
+    }
+    if p202_ok {
+        mask |= 1u64 << 15;
+    }
+
+    // Bit 21 (audio/mag parts): BetterSource + SpringMagazineVisual
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_BETTER_SOURCE_MANUAL, detour_better_source_manual as *const () as usize, &SIG_BETTER_SOURCE_MANUAL)
+    } {
+        unsafe { HOOK_BETTER_SOURCE = h };
+        mask |= 1u64 << 21;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_SPRING_MAG_UPDATE, detour_spring_mag_update as *const () as usize, &SIG_SPRING_MAG_UPDATE)
+    } {
+        unsafe { HOOK_SPRING_MAG = h };
+    }
+
+    // Bit 23: V2 P2-03a AICoreAgent`1.MeasureStep (shared generic; C# can also register value-type specialization!)
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_MEASURE_STEP_SHARED, detour_measure_step_shared as *const () as usize, &SIG_MEASURE_STEP_SHARED)
+    } {
+        unsafe { HOOK_MEASURE_STEP_SHARED = h };
+        mask |= 1u64 << 23;
+    }
+
+    // Bit 24: V2 P2-04a AIRegularTaskGroup.UpdateGroup zero-closure rewrite
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_AI_TASK_UPDATE_GROUP, detour_ai_task_update_group as *const () as usize, &SIG_AI_TASK_UPDATE_GROUP)
+    } {
+        unsafe { HOOK_AI_TASK_GROUP = h };
+        mask |= 1u64 << 24;
+    }
+
+    // Bit 25: V2 P2-07a BotPathFinderCorePoints.FindPath static NavMeshPath reuse
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_FIND_PATH, detour_find_path as *const () as usize, &SIG_FIND_PATH)
+    } {
+        unsafe { HOOK_FIND_PATH = h };
+        mask |= 1u64 << 25;
+    }
+
+    // Bit 27: v2.1 FirearmController.SetAim(false) AI dedup (GA!0x0782010)
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_FIREARM_SET_AIM, detour_firearm_set_aim as *const () as usize, &SIG_FIREARM_SET_AIM)
+    } {
+        unsafe { HOOK_FIREARM_SET_AIM = h };
+        mask |= 1u64 << 27;
+    }
+
+    // Bit 29: v2.1 Player.HealthControllerUpdate + Physical.Update T2/T3 4Hz delta-accumulated
+    let mut hs_ok = 0u32;
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_HEALTH_CTRL_UPDATE, detour_health_ctrl_update as *const () as usize, &SIG_HEALTH_CTRL_UPDATE)
+    } {
+        unsafe { HOOK_HEALTH_CTRL_UPDATE = h };
+        hs_ok |= 1;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_PHYSICAL_UPDATE, detour_physical_update as *const () as usize, &SIG_PHYSICAL_UPDATE)
+    } {
+        unsafe { HOOK_PHYSICAL_UPDATE = h };
+        hs_ok |= 2;
+    }
+    if hs_ok == 3 {
+        mask |= 1u64 << 29;
+    }
+
+    // Bit 30: v2.1 MalfunctionLayer.ShallUseNow 150ms no-jam fast cache (GA!0x1577AD0)
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_MALFUNCTION_SHALL_USE, detour_malfunction_shall_use as *const () as usize, &SIG_MALFUNCTION_SHALL_USE)
+    } {
+        unsafe { HOOK_MALFUNCTION_SHALL_USE = h };
+        mask |= 1u64 << 30;
+    }
+
+    mask
+}
+
+/// Dynamically hooks the value-type specialized `AICoreAgent<BotLogicDecision>.MeasureStep` discovered by C#.
+/// Validates a clean non-RIP-relative x64 prologue before attaching.
+pub unsafe fn install_specialized_measure_step(fn_addr: usize, slab: &RelaySlab) -> bool {
+    if fn_addr < 0x10000 {
+        return false;
+    }
+    unsafe {
+        if HOOK_MEASURE_STEP_SPEC.installed || fn_addr == HOOK_MEASURE_STEP_SHARED.target {
+            return true;
+        }
+        let b = core::slice::from_raw_parts(fn_addr as *const u8, 12);
+        // Check standard MSVC x64 IL2CPP prologues (zero RIP-relative bytes!)
+        let stolen_len = if b[0] == 0x48 && b[1] == 0x8B && b[2] == 0xC4 && b[3] == 0x4C && b[4] == 0x89 {
+            7 // `mov rax, rsp; mov [rax+20h], r9`
+        } else if b[0] == 0x48 && b[1] == 0x89 && (b[2] == 0x5C || b[2] == 0x4C) && b[3] == 0x24 {
+            5 // `mov [rsp+imm8], rbx/rcx`
+        } else if b[0] == 0x40 && (b[1] == 0x53 || b[1] == 0x55 || b[1] == 0x56 || b[1] == 0x57)
+            && b[2] == 0x48 && b[3] == 0x83 && b[4] == 0xEC
+        {
+            6 // `push reg; sub rsp, imm8`
+        } else {
+            return false;
+        };
+
+        if let Ok(h) = InlineHook::install(
+            slab,
+            fn_addr,
+            detour_measure_step_spec as *const () as usize,
+            &b[..stolen_len],
+        ) {
+            HOOK_MEASURE_STEP_SPEC = h;
+            return true;
+        }
+    }
+    false
+}
+
+pub unsafe fn uninstall_all() {
+    ENABLE_G1C_HOSTILITY_RUST.store(false, Ordering::SeqCst);
+    ENABLE_P103_AUDIO_CULL_POS.store(false, Ordering::SeqCst);
+    ENABLE_P108_AUDIO_MAG_CLEANUP.store(false, Ordering::SeqCst);
+    ENABLE_P202_HEAL_LOG_FIX.store(false, Ordering::SeqCst);
+    ENABLE_P203A_MEASURE_STEP.store(false, Ordering::SeqCst);
+    ENABLE_P204A_AI_TASK_NOALLOC.store(false, Ordering::SeqCst);
+    ENABLE_P207A_NAVMESH_REUSE.store(false, Ordering::SeqCst);
+    ENABLE_V21_SET_AIM_DEDUP.store(false, Ordering::SeqCst);
+    ENABLE_V21_FAR_HEALTH_STAMINA.store(false, Ordering::SeqCst);
+    ENABLE_V21_MALFUNCTION_CACHE.store(false, Ordering::SeqCst);
+    unsafe {
+        HOOK_HOSTILITY.uninstall();
+        HOOK_AUDIO_CULL_POS.uninstall();
+        HOOK_BETTER_SOURCE.uninstall();
+        HOOK_SPRING_MAG.uninstall();
+        HOOK_HEAL_NODE.uninstall();
+        HOOK_SURG_KIT_MID.uninstall();
+        HOOK_MEASURE_STEP_SHARED.uninstall();
+        HOOK_MEASURE_STEP_SPEC.uninstall();
+        HOOK_AI_TASK_GROUP.uninstall();
+        HOOK_FIND_PATH.uninstall();
+        HOOK_FIREARM_SET_AIM.uninstall();
+        HOOK_HEALTH_CTRL_UPDATE.uninstall();
+        HOOK_PHYSICAL_UPDATE.uninstall();
+        HOOK_MALFUNCTION_SHALL_USE.uninstall();
+    }
+}
+
+pub unsafe fn reset_caches() {
+    unsafe {
+        HOSTILITY_CACHE = [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
+        HOSTILITY_STAGGER = 0;
+        AUDIO_POS_CACHE = [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
+        BETTER_SRC_CACHE = [BetterSrcEntry::empty(); BETTER_SRC_SLOTS];
+        SPRING_MAG_CACHE = [SpringMagEntry::empty(); SPRING_MAG_SLOTS];
+        HEAL_NODE_CACHE = [HealNodeEntry::empty(); HEAL_NODE_SLOTS];
+        SET_AIM_CACHE = [SetAimEntry::empty(); SET_AIM_SLOTS];
+        HEALTH_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+        PHYSICAL_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+        MALF_CACHE = [MalfEntry::empty(); MALF_SLOTS];
+    }
+    HOSTILITY_DIRTY_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn mark_hostility_dirty() {
+    HOSTILITY_DIRTY_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+// ==================== V2 P2-02b: BotSurgicalKit.ApplyToCurrentPart Mid-Stub ====================
+// Verified exact bytes at GA!0x1ABC8D5 (+0x0215): `0F B6 E8` (movzx ebp, al) + `E8 93 FC 3B 00` (call AILogger.get_Instance).
+// Note: `rcx` was zeroed at +0x0213 (`xor ecx, ecx`) and MUST be preserved for AILogger.get_Instance!
+// If ENABLE_P202_HEAL_LOG_FIX != 0 && canApply (al/bpl) == 0 -> jump straight to +0x032F (GA!0x1ABC9EF),
+// skipping Enum.ToString + String.Format + AILogger.Log entirely!
+unsafe fn install_surg_kit_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<MidStubHook, &'static str> {
+    let target = ga_base + RVA_SURG_KIT_MID;
+    let resume_orig = (target + SIG_SURG_KIT_MID.len()) as u64; // GA!0x1ABC8DD (+0x021D)
+    let fail_ret = (ga_base + RVA_SURG_KIT_RET) as u64;         // GA!0x1ABC9EF (+0x032F)
+    let logger_fn = (ga_base + RVA_AI_LOGGER_INSTANCE) as u64;
+    let enable_addr = &ENABLE_P202_HEAL_LOG_FIX as *const AtomicBool as u64;
+    let stat_addr = &STAT_P202_SURG_LOG_SKIPPED as *const AtomicU64 as u64;
+
+    let mut sb = StubBuilder::new();
+    // movzx ebp, al (0F B6 E8)
+    sb.push(&[0x0F, 0xB6, 0xE8]);
+    // mov rax, enable_addr; cmp byte ptr [rax], 0; je orig
+    sb.emit_mov_rax_u64(enable_addr);
+    sb.push(&[0x80, 0x38, 0x00, 0x74, 0x00]);
+    let je_orig_1 = sb.pos() - 1;
+    // test bpl, bpl (40 84 ED); jne orig (only skip on !canApply!)
+    sb.push(&[0x40, 0x84, 0xED, 0x75, 0x00]);
+    let jne_orig_2 = sb.pos() - 1;
+    // !canApply -> inc stat; jmp fail_ret
+    sb.emit_mov_rax_u64(stat_addr);
+    sb.push(&[0x48, 0xFF, 0x00]);
+    sb.emit_abs_jmp(fail_ret);
+
+    let orig_lbl = sb.pos();
+    sb.patch_rel8(je_orig_1, orig_lbl);
+    sb.patch_rel8(jne_orig_2, orig_lbl);
+    // Original path: call AILogger.get_Instance() (rcx is already 0, stack 16B aligned!)
+    sb.emit_mov_rax_u64(logger_fn);
+    sb.push(&[0xFF, 0xD0]); // call rax
+    sb.emit_abs_jmp(resume_orig);
+
+    unsafe { MidStubHook::install(slab, target, &SIG_SURG_KIT_MID, sb.as_slice()) }
+}
+
+// ==================== M4-G1c: GA!0x1BA5A40 BotGroupHostility ====================
+
+type VoidThisFn = unsafe extern "C" fn(*mut u8, *const u8);
+
+unsafe extern "C" fn detour_hostility_update(hostility: *mut u8, method_info: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_HOSTILITY.trampoline) };
+    if !ENABLE_G1C_HOSTILITY_RUST.load(Ordering::Relaxed) || hostility.is_null() {
+        unsafe { orig(hostility, method_info) };
+        return;
+    }
+
+    let interval_ms = HOSTILITY_INTERVAL_MS.load(Ordering::Relaxed);
+    if interval_ms == 0 {
+        unsafe { orig(hostility, method_info) };
+        return;
+    }
+
+    unsafe {
+        STAT_G1C_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let now = now_qpc();
+        let interval_ticks = (interval_ms as i64) * qpc_ticks_per_ms();
+        let epoch = HOSTILITY_DIRTY_EPOCH.load(Ordering::Acquire);
+        let slot = ptr_slot(hostility as usize, HOSTILITY_SLOTS - 1);
+        let entry = &mut HOSTILITY_CACHE[slot];
+
+        if entry.ptr == hostility as usize && entry.epoch == epoch && now < entry.next_qpc {
+            STAT_G1C_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let stagger = if entry.ptr != hostility as usize {
+            let s = HOSTILITY_STAGGER & 7;
+            HOSTILITY_STAGGER = HOSTILITY_STAGGER.wrapping_add(1);
+            (s as i64) * (interval_ticks / 8)
+        } else {
+            0
+        };
+
+        entry.ptr = hostility as usize;
+        entry.epoch = epoch;
+        entry.next_qpc = now + interval_ticks + stagger;
+        orig(hostility, method_info);
+    }
+}
+
+// ==================== V2 P1-03: GA!0x22328D0 AudioSourceCullingHandler.GetPosition ====================
+// Verified Win64 ABI: rcx = hidden *mut Vec3, rdx = this, r8 = AudioSource*, r9 = MethodInfo*; returns rcx.
+
+type AudioGetPosFn = unsafe extern "C" fn(*mut Vec3, *mut u8, *mut u8, *const u8) -> *mut Vec3;
+
+unsafe extern "C" fn detour_audio_cull_get_pos(
+    ret_out: *mut Vec3,
+    this: *mut u8,
+    src: *mut u8,
+    method: *const u8,
+) -> *mut Vec3 {
+    let orig: AudioGetPosFn = unsafe { core::mem::transmute(HOOK_AUDIO_CULL_POS.trampoline) };
+    if !ENABLE_P103_AUDIO_CULL_POS.load(Ordering::Relaxed) || ret_out.is_null() || src.is_null() {
+        return unsafe { orig(ret_out, this, src, method) };
+    }
+
+    unsafe {
+        let native_ptr = *(src.add(0x10) as *const usize);
+        if native_ptr < 0x10000 {
+            return orig(ret_out, this, src, method);
+        }
+
+        let now = now_qpc();
+        let slot = ptr_slot(src as usize, AUDIO_POS_SLOTS - 1);
+        let entry = &mut AUDIO_POS_CACHE[slot];
+        if entry.src_ptr == src as usize
+            && entry.native_ptr == native_ptr
+            && (now - entry.last_qpc) < 250 * qpc_ticks_per_ms()
+        {
+            *ret_out = entry.pos;
+            STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
+            return ret_out;
+        }
+
+        let out = orig(ret_out, this, src, method);
+        *entry = AudioPosEntry {
+            src_ptr: src as usize,
+            native_ptr,
+            pos: *out,
+            last_qpc: now,
+        };
+        out
+    }
+}
+
+// ==================== V2 P1-08a: GA!0x1E390A0 BetterSource.ManualUpdate ====================
+
+unsafe extern "C" fn detour_better_source_manual(this: *mut u8, method: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_BETTER_SOURCE.trampoline) };
+    if !ENABLE_P108_AUDIO_MAG_CLEANUP.load(Ordering::Relaxed) || this.is_null() {
+        unsafe { orig(this, method) };
+        return;
+    }
+
+    unsafe {
+        // !IsActive (+0x110) -> vanilla immediately returns!
+        if *this.add(0x110) == 0 {
+            return;
+        }
+        // Culled audio source (+0x118 IsCulled != 0 && +0x11C _cullingMode != 0) without pending fade/stop:
+        // throttle to 20Hz (50ms) so playback completion/release stays responsive while skipping 75%+ get_gameObject!
+        let is_culled = *this.add(0x118) != 0 && *(this.add(0x11C) as *const i32) != 0;
+        let has_fade_or_stop = *this.add(0x98) != 0 || *this.add(0x99) != 0;
+        if is_culled && !has_fade_or_stop {
+            let now = now_qpc();
+            let slot = ptr_slot(this as usize, BETTER_SRC_SLOTS - 1);
+            let entry = &mut BETTER_SRC_CACHE[slot];
+            if entry.ptr == this as usize && (now - entry.last_qpc) < 50 * qpc_ticks_per_ms() {
+                STAT_P108_BETTER_SRC_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            entry.ptr = this as usize;
+            entry.last_qpc = now;
+        }
+        orig(this, method);
+    }
+}
+
+// ==================== V2 P1-08c: GA!0x08659C0 SpringMagazineVisual.Update/CheckDiff (ICF=2) ====================
+
+unsafe extern "C" fn detour_spring_mag_update(this: *mut u8, method: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_SPRING_MAG.trampoline) };
+    if !ENABLE_P108_AUDIO_MAG_CLEANUP.load(Ordering::Relaxed)
+        || !IN_RAID.load(Ordering::Relaxed)
+        || this.is_null()
+    {
+        unsafe { orig(this, method) };
+        return;
+    }
+
+    unsafe {
+        let now = now_qpc();
+        let slot = ptr_slot(this as usize, SPRING_MAG_SLOTS - 1);
+        let entry = &mut SPRING_MAG_CACHE[slot];
+        // Safe ~8Hz (120ms) rate limit: respects ICF=2 shared with CheckDiff() while cutting 90% StackSlot.get_Count!
+        if entry.ptr == this as usize && (now - entry.last_qpc) < 120 * qpc_ticks_per_ms() {
+            STAT_P108_SPRING_MAG_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        entry.ptr = this as usize;
+        entry.last_qpc = now;
+        orig(this, method);
+    }
+}
+
+// ==================== V2 P2-02a: GA!0x1CD83A0 HealNode.UpdateNodeByBrain ====================
+
+type HealNodeFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8);
+
+unsafe extern "C" fn detour_heal_node_update(node: *mut u8, data: *mut u8, method: *const u8) {
+    let orig: HealNodeFn = unsafe { core::mem::transmute(HOOK_HEAL_NODE.trampoline) };
+    if !ENABLE_P202_HEAL_LOG_FIX.load(Ordering::Relaxed) || node.is_null() {
+        unsafe { orig(node, data, method) };
+        return;
+    }
+
+    unsafe {
+        let owner = *(node.add(0x10) as *const *const u8);
+        if owner.is_null() {
+            orig(node, data, method);
+            return;
+        }
+        let med = *(owner.add(0x2C8) as *const *const u8);
+        if med.is_null() {
+            orig(node, data, method);
+            return;
+        }
+
+        // If BotMedecine.Using (+0x34) is already true, vanilla exits early cleanly; pass through.
+        if *med.add(0x34) != 0 {
+            orig(node, data, method);
+            return;
+        }
+
+        let now = now_qpc();
+        let slot = ptr_slot(node as usize, HEAL_NODE_SLOTS - 1);
+        let entry = &mut HEAL_NODE_CACHE[slot];
+        if entry.node_ptr == node as usize && now < entry.retry_qpc {
+            STAT_P202_HEAL_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        orig(node, data, method);
+
+        // If after attempting HealNode the bot is STILL not using medicine, back off 100ms (85Hz -> 10Hz)
+        if *med.add(0x34) == 0 {
+            entry.node_ptr = node as usize;
+            entry.retry_qpc = now + 100 * qpc_ticks_per_ms();
+        } else {
+            entry.retry_qpc = 0;
+        }
+    }
+}
+
+// ==================== V2 P2-03a: AICoreAgent.MeasureStep (Bypass Production Stopwatch QPC) ====================
+
+type MeasureStepFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *const u8);
+type ActionInvokeFn = unsafe extern "C" fn(*mut u8, *const u8);
+
+#[inline(always)]
+unsafe fn invoke_action_direct(action: *mut u8) -> bool {
+    if action.is_null() {
+        return false;
+    }
+    unsafe {
+        // Verified exact IL2CPP Action layout from GA!0x3180100 +0x0132..+0x013E:
+        //   method_ptr  = [action + 0x18]
+        //   method_info = [action + 0x28]
+        //   target      = [action + 0x40]
+        let fn_ptr = *(action.add(0x18) as *const usize);
+        if fn_ptr < 0x10000 {
+            return false;
+        }
+        let m_info = *(action.add(0x28) as *const *const u8);
+        let target = *(action.add(0x40) as *const *mut u8);
+        let invoke: ActionInvokeFn = core::mem::transmute(fn_ptr);
+        invoke(target, m_info);
+        true
+    }
+}
+
+unsafe extern "C" fn detour_measure_step_shared(
+    this: *mut u8,
+    step_name: *mut u8,
+    action: *mut u8,
+    method: *const u8,
+) {
+    if ENABLE_P203A_MEASURE_STEP.load(Ordering::Relaxed) && unsafe { invoke_action_direct(action) } {
+        STAT_P203A_MEASURE_BYPASSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let orig: MeasureStepFn = unsafe { core::mem::transmute(HOOK_MEASURE_STEP_SHARED.trampoline) };
+    unsafe { orig(this, step_name, action, method) };
+}
+
+unsafe extern "C" fn detour_measure_step_spec(
+    this: *mut u8,
+    step_name: *mut u8,
+    action: *mut u8,
+    method: *const u8,
+) {
+    if ENABLE_P203A_MEASURE_STEP.load(Ordering::Relaxed) && unsafe { invoke_action_direct(action) } {
+        STAT_P203A_MEASURE_BYPASSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let orig: MeasureStepFn = unsafe { core::mem::transmute(HOOK_MEASURE_STEP_SPEC.trampoline) };
+    unsafe { orig(this, step_name, action, method) };
+}
+
+// ==================== V2 P2-04a: GA!0x1B97740 AIRegularTaskGroup.UpdateGroup (Zero-Closure) ====================
+
+type UpdateGroupFn = unsafe extern "C" fn(*mut u8, i32, *const u8);
+type FloatNoArgFn = unsafe extern "C" fn() -> f32;
+type FloatOneNullFn = unsafe extern "C" fn(*const u8) -> f32;
+type CeilToIntFn = unsafe extern "C" fn(f32) -> i32;
+type InterfaceFloatCallFn = unsafe extern "C" fn(i32, *const u8, *mut u8, f32);
+
+unsafe extern "C" fn detour_ai_task_update_group(group: *mut u8, group_type: i32, method: *const u8) {
+    let orig: UpdateGroupFn = unsafe { core::mem::transmute(HOOK_AI_TASK_GROUP.trampoline) };
+    let ga = GA_BASE.load(Ordering::Relaxed);
+    if !ENABLE_P204A_AI_TASK_NOALLOC.load(Ordering::Relaxed) || group.is_null() || ga == 0 {
+        unsafe { orig(group, group_type, method) };
+        return;
+    }
+
+    unsafe {
+        if *((ga + RVA_AI_TASK_INIT_FLAG) as *const u8) == 0 {
+            orig(group, group_type, method);
+            return;
+        }
+        let dt_icall_ptr = *((ga + RVA_TIME_DELTATIME_SLOT) as *const usize);
+        if dt_icall_ptr < 0x10000 {
+            orig(group, group_type, method);
+            return;
+        }
+
+        let datas = *(group.add(0x20) as *const *const u8);
+        if datas.is_null() {
+            orig(group, group_type, method);
+            return;
+        }
+        let count = *(datas.add(0x18) as *const i32);
+        if count <= 0 {
+            return;
+        }
+        let items = *(datas.add(0x10) as *const *const u8);
+        if items.is_null() || *(items.add(0x18) as *const i32) < count {
+            orig(group, group_type, method);
+            return;
+        }
+
+        // Pre-scan for any pending IsRemoved (+0x24) tasks; delegate rare removal frames to vanilla!
+        for i in 0..(count as usize) {
+            let td = *(items.add(0x20 + i * 8) as *const *const u8);
+            if td.is_null() || *td.add(0x24) != 0 {
+                orig(group, group_type, method);
+                return;
+            }
+        }
+
+        // Exact math from GA!0x1B97740 +0x00AF..+0x0152
+        let avg_cnt = *(group.add(0x14) as *const i32);
+        let default_period = *(group.add(0x10) as *const f32);
+        let max_period = *(group.add(0x18) as *const f32);
+        let ratio = if count > avg_cnt && avg_cnt > 0 {
+            (count as f32) / (avg_cnt as f32)
+        } else {
+            1.0
+        };
+        let period = (ratio * default_period).min(max_period);
+
+        let get_dt: FloatNoArgFn = core::mem::transmute(dt_icall_ptr);
+        let frame_dt = get_dt();
+        if frame_dt <= 0.0 || period <= 0.0 {
+            orig(group, group_type, method);
+            return;
+        }
+        let ceil_fn: CeilToIntFn = core::mem::transmute(ga + RVA_CEIL_TO_INT);
+        let mut remaining = ceil_fn((count as f32) / (period / frame_dt));
+
+        let last_idx = *(group.add(0x34) as *const i32);
+        let mut idx = if last_idx + 1 < count { last_idx + 1 } else { 0 };
+        let get_time: FloatOneNullFn = core::mem::transmute(ga + RVA_GET_CURRENT_TIME);
+        let iface_call: InterfaceFloatCallFn = core::mem::transmute(ga + RVA_INTERFACE_CALL_FLOAT);
+        let iface_meta = *((ga + RVA_AI_TASK_IFACE_META) as *const *const u8);
+
+        for _ in 0..count {
+            if remaining <= 0 {
+                break;
+            }
+            // Re-read items/count safely in case a task callback mutated the list
+            let cur_count = *(datas.add(0x18) as *const i32);
+            let cur_items = *(datas.add(0x10) as *const *const u8);
+            if idx < 0 || idx >= cur_count || cur_items.is_null() {
+                break;
+            }
+            let td = *(cur_items.add(0x20 + (idx as usize) * 8) as *const *mut u8);
+            if td.is_null() || *td.add(0x24) != 0 {
+                break;
+            }
+
+            let now_t = get_time(core::ptr::null());
+            let dt_task = now_t - *(td.add(0x20) as *const f32);
+            if dt_task >= period {
+                remaining -= 1;
+                let updatable = *(td.add(0x18) as *const *mut u8);
+                if !updatable.is_null() {
+                    iface_call(0, iface_meta, updatable, dt_task);
+                }
+                *(td.add(0x20) as *mut f32) = get_time(core::ptr::null());
+            }
+
+            *(group.add(0x34) as *mut i32) = idx;
+            let cur_count_after = *(datas.add(0x18) as *const i32);
+            idx = if idx + 1 < cur_count_after { idx + 1 } else { 0 };
+        }
+
+        STAT_P204A_NOALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ==================== V2 P2-07a: GA!0x1AE27C0 BotPathFinderCorePoints.FindPath ====================
+// Reuses a single persistent C#-owned NavMeshPath* instead of allocating a native C++ NavMeshPath
+// + GC finalizer on every single pathfinding call!
+
+type FindPathFn = unsafe extern "C" fn(*const Vec3, *const Vec3, *mut *mut u8, *const u8) -> u8;
+type CalcPathInjectedFn = unsafe extern "C" fn(*const Vec3, *const Vec3, i32, usize) -> u8;
+type GetStatusInjectedFn = unsafe extern "C" fn(usize) -> i32;
+type GetCornersFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type GcWriteBarrierFn = unsafe extern "C" fn(*mut *mut u8);
+
+unsafe extern "C" fn detour_find_path(
+    from: *const Vec3,
+    to: *const Vec3,
+    out_corners: *mut *mut u8,
+    method: *const u8,
+) -> u8 {
+    let orig: FindPathFn = unsafe { core::mem::transmute(HOOK_FIND_PATH.trampoline) };
+    let ga = GA_BASE.load(Ordering::Relaxed);
+    let shared_path = SHARED_NAVMESH_PATH_PTR.load(Ordering::Acquire);
+    if !ENABLE_P207A_NAVMESH_REUSE.load(Ordering::Relaxed)
+        || from.is_null()
+        || to.is_null()
+        || out_corners.is_null()
+        || ga == 0
+        || shared_path < 0x10000
+    {
+        return unsafe { orig(from, to, out_corners, method) };
+    }
+
+    unsafe {
+        if *((ga + RVA_FIND_PATH_INIT_FLAG) as *const u8) == 0 {
+            return orig(from, to, out_corners, method);
+        }
+        let native_path = *((shared_path + 0x10) as *const usize);
+        let calc_ptr = *((ga + RVA_NAVMESH_CALC_SLOT) as *const usize);
+        let status_ptr = *((ga + RVA_NAVMESH_STATUS_SLOT) as *const usize);
+        if native_path < 0x10000 || calc_ptr < 0x10000 || status_ptr < 0x10000 {
+            return orig(from, to, out_corners, method);
+        }
+
+        let clear_fn: VoidThisFn = core::mem::transmute(ga + RVA_NAVMESH_CLEAR_CORNERS);
+        clear_fn(shared_path as *mut u8, core::ptr::null());
+
+        let f_local = *from;
+        let t_local = *to;
+        let calc_fn: CalcPathInjectedFn = core::mem::transmute(calc_ptr);
+        let status_fn: GetStatusInjectedFn = core::mem::transmute(status_ptr);
+        let wb_fn: GcWriteBarrierFn = core::mem::transmute(ga + RVA_GC_WRITE_BARRIER);
+
+        STAT_P207A_NAVMESH_REUSED.fetch_add(1, Ordering::Relaxed);
+
+        if calc_fn(&f_local, &t_local, -1, native_path) != 0 && status_fn(native_path) == 0 {
+            let get_corners: GetCornersFn = core::mem::transmute(ga + RVA_NAVMESH_GET_CORNERS);
+            let corners = get_corners(shared_path as *mut u8, core::ptr::null());
+            *out_corners = corners;
+            if *((ga + RVA_GC_WBARRIER_FLAG) as *const i32) != 0 {
+                wb_fn(out_corners);
+            }
+            return 1;
+        }
+
+        *out_corners = core::ptr::null_mut();
+        if *((ga + RVA_GC_WBARRIER_FLAG) as *const i32) != 0 {
+            wb_fn(out_corners);
+        }
+        0
+    }
+}
+
+// ==================== v2.1 Bit 27: GA!0x0782010 FirearmController.SetAim(Boolean) ====================
+// Eliminates BotOwner.Sprint -> SetAim(false) 85Hz spam when AI is already not aiming!
+// MainPlayer and SetAim(true) ALWAYS pass through instantaneously.
+
+type SetAimFn = unsafe extern "C" fn(*mut u8, u8, *const u8);
+
+unsafe extern "C" fn detour_firearm_set_aim(fc: *mut u8, value: u8, method: *const u8) {
+    let orig: SetAimFn = unsafe { core::mem::transmute(HOOK_FIREARM_SET_AIM.trampoline) };
+    if !ENABLE_V21_SET_AIM_DEDUP.load(Ordering::Relaxed) || fc.is_null() {
+        unsafe { orig(fc, value, method) };
+        return;
+    }
+
+    unsafe {
+        let player = *(fc.add(0x80) as *const usize);
+        if !is_ai_player(player) {
+            orig(fc, value, method);
+            return;
+        }
+
+        let slot = ptr_slot(fc as usize, SET_AIM_SLOTS - 1);
+        let entry = &mut SET_AIM_CACHE[slot];
+
+        if value != 0 {
+            if entry.fc_ptr == fc as usize {
+                entry.last_false_qpc = 0;
+            }
+            orig(fc, value, method);
+            return;
+        }
+
+        // Verified FirearmController fields: +0x114 AimingInterruptedByOverlap, +0x115 _isAiming,
+        // +0x116 _inChangeAimingAnimationState, +0x170 _blindfire
+        let already_idle = *fc.add(0x114) == 0
+            && *fc.add(0x115) == 0
+            && *fc.add(0x116) == 0
+            && *fc.add(0x170) == 0;
+        let now = now_qpc();
+
+        if already_idle
+            && entry.fc_ptr == fc as usize
+            && entry.last_false_qpc != 0
+            && (now - entry.last_false_qpc) < 500 * qpc_ticks_per_ms()
+        {
+            STAT_V21_SET_AIM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        orig(fc, value, method);
+        if *fc.add(0x114) == 0 && *fc.add(0x115) == 0 && *fc.add(0x116) == 0 {
+            entry.fc_ptr = fc as usize;
+            entry.last_false_qpc = now;
+        } else if entry.fc_ptr == fc as usize {
+            entry.last_false_qpc = 0;
+        }
+    }
+}
+
+// ==================== v2.1 Bit 29: HealthControllerUpdate + Physical.Update 4Hz (T2/T3 AI) ====================
+// Exact deltaTime accumulation for far/offscreen non-combat AI only; flushes immediately on combat/T0/T1!
+
+type FloatThisFn = unsafe extern "C" fn(*mut u8, f32, *const u8);
+
+unsafe extern "C" fn detour_health_ctrl_update(player: *mut u8, dt: f32, method: *const u8) {
+    let orig: FloatThisFn = unsafe { core::mem::transmute(HOOK_HEALTH_CTRL_UPDATE.trampoline) };
+    if player.is_null() {
+        unsafe { orig(player, dt, method) };
+        return;
+    }
+
+    unsafe {
+        let slot = ptr_slot(player as usize, DT_ACCUM_SLOTS - 1);
+        let entry = &mut HEALTH_ACCUM[slot];
+        let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_player_t23(player as usize);
+
+        if !active {
+            let flush = if entry.ptr == player as usize && entry.accum_dt > 0.0 {
+                let acc = entry.accum_dt;
+                entry.accum_dt = 0.0;
+                entry.last_flush_qpc = 0;
+                (dt + acc).min(0.35)
+            } else {
+                dt
+            };
+            orig(player, flush, method);
+            return;
+        }
+
+        let now = now_qpc();
+        if entry.ptr == player as usize
+            && entry.last_flush_qpc != 0
+            && (now - entry.last_flush_qpc) < 250 * qpc_ticks_per_ms()
+            && entry.accum_dt < 0.28
+        {
+            entry.accum_dt += dt;
+            STAT_V21_HEALTH_STAMINA_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let total_dt = if entry.ptr == player as usize {
+            (dt + entry.accum_dt).min(0.35)
+        } else {
+            dt
+        };
+        entry.ptr = player as usize;
+        entry.accum_dt = 0.0;
+        entry.last_flush_qpc = now;
+        orig(player, total_dt, method);
+    }
+}
+
+unsafe extern "C" fn detour_physical_update(phys: *mut u8, dt: f32, method: *const u8) {
+    let orig: FloatThisFn = unsafe { core::mem::transmute(HOOK_PHYSICAL_UPDATE.trampoline) };
+    if phys.is_null() {
+        unsafe { orig(phys, dt, method) };
+        return;
+    }
+
+    unsafe {
+        let slot = ptr_slot(phys as usize, DT_ACCUM_SLOTS - 1);
+        let entry = &mut PHYSICAL_ACCUM[slot];
+        let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_physical_t23(phys as usize);
+
+        if !active {
+            let flush = if entry.ptr == phys as usize && entry.accum_dt > 0.0 {
+                let acc = entry.accum_dt;
+                entry.accum_dt = 0.0;
+                entry.last_flush_qpc = 0;
+                (dt + acc).min(0.35)
+            } else {
+                dt
+            };
+            orig(phys, flush, method);
+            return;
+        }
+
+        let now = now_qpc();
+        if entry.ptr == phys as usize
+            && entry.last_flush_qpc != 0
+            && (now - entry.last_flush_qpc) < 250 * qpc_ticks_per_ms()
+            && entry.accum_dt < 0.28
+        {
+            entry.accum_dt += dt;
+            STAT_V21_HEALTH_STAMINA_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let total_dt = if entry.ptr == phys as usize {
+            (dt + entry.accum_dt).min(0.35)
+        } else {
+            dt
+        };
+        entry.ptr = phys as usize;
+        entry.accum_dt = 0.0;
+        entry.last_flush_qpc = now;
+        orig(phys, total_dt, method);
+    }
+}
+
+// ==================== v2.1 Bit 30: GA!0x1577AD0 MalfunctionLayer.ShallUseNow ====================
+// Fast direct check of active malfunction fix flag (+0x28 -> +0x308 -> +0x68 -> +0x20),
+// and 150ms (~7Hz) cache when weapon is NOT jammed, cutting ~92% of get_CurrentWeapon calls!
+
+type BoolThisFn = unsafe extern "C" fn(*mut u8, *const u8) -> u8;
+
+unsafe extern "C" fn detour_malfunction_shall_use(layer: *mut u8, method: *const u8) -> u8 {
+    let orig: BoolThisFn = unsafe { core::mem::transmute(HOOK_MALFUNCTION_SHALL_USE.trampoline) };
+    if !ENABLE_V21_MALFUNCTION_CACHE.load(Ordering::Relaxed) || layer.is_null() {
+        return unsafe { orig(layer, method) };
+    }
+
+    unsafe {
+        let owner = *(layer.add(0x28) as *const *const u8);
+        if !owner.is_null() {
+            let wm = *(owner.add(0x308) as *const *const u8);
+            if !wm.is_null() {
+                let malf = *(wm.add(0x68) as *const *const u8);
+                if !malf.is_null() && *malf.add(0x20) != 0 {
+                    // Already fixing a malfunction -> immediate true in 2ns!
+                    return 1;
+                }
+            }
+        }
+
+        let now = now_qpc();
+        let slot = ptr_slot(layer as usize, MALF_SLOTS - 1);
+        let entry = &mut MALF_CACHE[slot];
+        if entry.layer_ptr == layer as usize
+            && entry.last_false_qpc != 0
+            && (now - entry.last_false_qpc) < 150 * qpc_ticks_per_ms()
+        {
+            STAT_V21_MALFUNCTION_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+
+        let res = orig(layer, method);
+        if res == 0 {
+            entry.layer_ptr = layer as usize;
+            entry.last_false_qpc = now;
+        } else if entry.layer_ptr == layer as usize {
+            entry.last_false_qpc = 0;
+        }
+        res
+    }
+}

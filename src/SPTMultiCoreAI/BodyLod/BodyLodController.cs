@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using AnimationSystem;
 using EFT;
+using EFT.HealthSystem;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
@@ -35,7 +38,15 @@ internal static class BodyLodController
         public Player Player;
         public LocalPlayer LocalPlayer;
         public BotOwner BotOwner;
+        public BotMemory CachedBotMemory;
+        public MovementContext CachedMC;
+        public IHealthController CachedHealth;
+        public BasePlayerCulling CachedCulling;
         public SimpleCharacterController SimpleCC;
+        public bool CachedIsStationary;
+        public bool CachedIsDead;
+        public Player.EAnimatorMask LastAppliedEnabledMask;
+        public bool HasAppliedEnabledMask;
         public long BotPtrKey;
         public long AgentPtrKey;
         public IAnimator BodyAnimator;
@@ -44,6 +55,7 @@ internal static class BodyLodController
         public UnityAnimatorWrapper ArmsWrapper;
         public bool BodyIsUnityWrapper;
         public bool ArmsIsUnityWrapper;
+        public IntPtr NativeBodyAnimatorPtr;
         public float OrigBodySpeed;
         public bool PulsedBodyThisFrame;
 
@@ -91,6 +103,7 @@ internal static class BodyLodController
     private static readonly Dictionary<long, int> _botPtrToSlot = new(Capacity);
     private static readonly Dictionary<long, int> _agentPtrToSlot = new(Capacity);
     private static readonly int[] _frameSlotOrder = new int[Capacity];
+    private static readonly NativeAnimThrottleInput[] _nativeAnimInputs = new NativeAnimThrottleInput[Capacity];
 
     private static int _frameCounter;
     private static bool _wasM1bActive;
@@ -141,11 +154,19 @@ internal static class BodyLodController
             s.Player = null;
             s.LocalPlayer = null;
             s.BotOwner = null;
+            s.CachedBotMemory = null;
+            s.CachedMC = null;
+            s.CachedHealth = null;
+            s.CachedCulling = null;
             s.SimpleCC = null;
+            s.CachedIsStationary = false;
+            s.CachedIsDead = false;
+            s.HasAppliedEnabledMask = false;
             s.BodyAnimator = null;
             s.ArmsAnimator = null;
             s.BodyWrapper = null;
             s.ArmsWrapper = null;
+            s.NativeBodyAnimatorPtr = IntPtr.Zero;
             s.OrigBodySpeed = 1f;
             s.PulsedBodyThisFrame = false;
             s.HasCapturedOriginals = false;
@@ -163,6 +184,7 @@ internal static class BodyLodController
         }
 
         DualFrustumExtractor.Reset();
+        NativeBridge.SyncAnimTable(null, 0);
         _wasM1bActive = false;
         _loggedSampleCcDefaults = false;
         _frameCounter = 0;
@@ -178,6 +200,7 @@ internal static class BodyLodController
 
     internal static void RestoreAllTrackedToVanilla(string reason)
     {
+        NativeBridge.SyncAnimTable(null, 0);
         int restored = 0;
         for (int i = 0; i < Capacity; i++)
         {
@@ -273,32 +296,49 @@ internal static class BodyLodController
 
             Vector3 pos = p.Position;
             st.LastPos = pos;
+
+            // Cache BotOwner/BotMemory/MC/Health/Culling handles once per slot to cut ~250 IL2CPP crossings/frame!
             bool isCombat = false;
-            var bot = p.AIData?.BotOwner;
+            var bot = st.BotOwner;
+            if (bot == null)
+            {
+                bot = p.AIData?.BotOwner;
+                if (bot != null)
+                {
+                    EnsureBotAndAgentRegistration(st, bot);
+                }
+            }
             if (bot != null)
             {
-                EnsureBotAndAgentRegistration(st, bot);
-                var mem = bot.Memory;
+                var mem = st.CachedBotMemory;
+                if (mem == null)
+                {
+                    mem = bot.Memory;
+                    st.CachedBotMemory = mem;
+                }
                 if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
                 {
                     isCombat = true;
                 }
             }
 
-            bool isStationary = false;
-            var mc = p.MovementContext;
-            if (mc != null && mc.IsStationaryWeaponInHands)
+            // Slow-changing flags (stationary weapon / dead) polled every 4th frame; OnDead prefix wakes in 0 frames!
+            if (((_frameCounter + st.StableSlot) & 3) == 0)
             {
-                isStationary = true;
-            }
+                var mc = st.CachedMC ?? (st.CachedMC = p.MovementContext);
+                st.CachedIsStationary = mc != null && mc.IsStationaryWeaponInHands;
 
-            bool isDead = p.HealthController != null && !p.HealthController.IsAlive;
+                var hc = st.CachedHealth ?? (st.CachedHealth = p.HealthController);
+                st.CachedIsDead = hc != null && !hc.IsAlive;
+            }
+            bool isStationary = st.CachedIsStationary;
+            bool isDead = st.CachedIsDead;
 
             // Only trust native EFT occlusion culler's !IsVisible when it is actually in Auto mode
             // (not when WE forced Hidden in a previous frame!)
             bool nativeHidden = false;
-            var bpc = st.LocalPlayer?.botPlayerCulling;
-            if (bpc != null && bpc.Mode == BasePlayerCulling.EMode.Auto && !bpc.IsVisible)
+            var bpc = st.CachedCulling ?? (st.CachedCulling = st.LocalPlayer?.botPlayerCulling);
+            if (bpc != null && !st.CullingForcedByUs && !bpc.IsVisible)
             {
                 nativeHidden = true;
             }
@@ -371,6 +411,8 @@ internal static class BodyLodController
         T3AnimatorThrottleMode animMode = ModConfig.M1bT3AnimatorMode.Value;
         bool syncCulling = ModConfig.M1bSyncOfflineCulling.Value;
         bool m2aActive = ModConfig.IsM2aBrainActive;
+        bool u1NativeParallel = NativeBridge.IsU1AnimParallelActiveNow;
+        int nativeAnimCount = 0;
 
         for (int i = 0; i < count; i++)
         {
@@ -411,7 +453,17 @@ internal static class BodyLodController
                 default: c3++; break;
             }
 
-            ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, ref animThrottled, ref forcedHidden);
+            ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, u1NativeParallel, ref animThrottled, ref forcedHidden, ref nativeAnimCount);
+        }
+
+        // Single zero-GC P/Invoke flush to Rust M4-U1 double-buffered throttle table
+        if (u1NativeParallel)
+        {
+            NativeBridge.SyncAnimTable(_nativeAnimInputs, nativeAnimCount);
+        }
+        else if (NativeBridge.IsLoaded)
+        {
+            NativeBridge.SyncAnimTable(null, 0);
         }
 
         if (needPhysicsSyncForOpticWake)
@@ -443,8 +495,10 @@ internal static class BodyLodController
         bool disableFarTrigger,
         T3AnimatorThrottleMode animMode,
         bool syncCulling,
+        bool u1NativeParallel,
         ref int animThrottled,
-        ref int forcedHidden)
+        ref int forcedHidden,
+        ref int nativeAnimCount)
     {
         var p = st.Player;
 
@@ -458,14 +512,23 @@ internal static class BodyLodController
                 _ => MaskT2T3
             };
 
-            if (p.EnabledAnimators != desiredMask)
+            if (!st.HasAppliedEnabledMask || st.LastAppliedEnabledMask != desiredMask || ((_frameCounter + st.StableSlot) & 15) == 0)
             {
-                p.EnabledAnimators = desiredMask;
+                if (p.EnabledAnimators != desiredMask)
+                {
+                    p.EnabledAnimators = desiredMask;
+                }
+                st.LastAppliedEnabledMask = desiredMask;
+                st.HasAppliedEnabledMask = true;
             }
         }
-        else if (p.EnabledAnimators != st.OrigEnabledAnimators)
+        else if (st.HasAppliedEnabledMask && st.LastAppliedEnabledMask != st.OrigEnabledAnimators)
         {
-            p.EnabledAnimators = st.OrigEnabledAnimators;
+            if (p.EnabledAnimators != st.OrigEnabledAnimators)
+            {
+                p.EnabledAnimators = st.OrigEnabledAnimators;
+            }
+            st.LastAppliedEnabledMask = st.OrigEnabledAnimators;
         }
 
         // 2. TriggerColliderSearcher (saves ~0.435ms/frame on far AI)
@@ -494,7 +557,40 @@ internal static class BodyLodController
             (tier == BodyLodTier.T3_OffscreenOrOccluded ||
              (tier == BodyLodTier.T2_FarVisible && allowT2Throttle));
 
-        if (wantThrottle)
+        if (u1NativeParallel && wantThrottle && st.NativeBodyAnimatorPtr != IntPtr.Zero)
+        {
+            // M4-U1: Keep BOTH BodyAnimator & ArmsAnimator permanently enabled (ZERO AddToManager rebinds,
+            // ZERO serial StepThrottledAnimators, ZERO UtilityOperationEvent errors!).
+            // Rust UP!0x8EFD20 + UP!0x10CEAD0 filter skipped T3 BodyAnimators out of Unity's native batch and
+            // execute due T3 BodyAnimators IN PARALLEL on all 8 Job Workers inside DirectorUpdateAnimation!
+            if (st.AnimatorsDisabledByUs)
+            {
+                DisengageManualAnimatorThrottle(st, flushPose: false);
+            }
+
+            animThrottled++;
+            st.PendingAnimDt += dt;
+
+            bool runNow = st.RunAnimTickThisFrame;
+            float speedScale = 1.0f;
+            if (runNow)
+            {
+                float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                st.PendingAnimDt = 0f;
+                speedScale = Math.Clamp(stepDt / Math.Max(dt, 0.004f), 1.0f, 6.0f);
+            }
+
+            if (nativeAnimCount < Capacity)
+            {
+                _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
+                {
+                    AnimatorPtr = st.NativeBodyAnimatorPtr,
+                    SpeedScale = speedScale,
+                    ShouldRun = runNow ? (byte)1 : (byte)0
+                };
+            }
+        }
+        else if (wantThrottle)
         {
             if (!st.AnimatorsDisabledByUs)
             {
@@ -557,7 +653,7 @@ internal static class BodyLodController
         }
 
         // 4. OfflinePlayerCulling Mode sync
-        var bpc = st.LocalPlayer?.botPlayerCulling;
+        var bpc = st.CachedCulling ?? (st.CachedCulling = st.LocalPlayer?.botPlayerCulling);
         if (bpc != null)
         {
             if (syncCulling)
@@ -580,7 +676,12 @@ internal static class BodyLodController
                     targetMode = BasePlayerCulling.EMode.Auto;
                 }
 
-                if (!st.CullingForcedByUs || st.LastForcedCullingMode != targetMode || bpc.Mode != targetMode)
+                bool needRecheck = ((_frameCounter + st.StableSlot) & 15) == 0;
+                if (!st.CullingForcedByUs && targetMode == BasePlayerCulling.EMode.Auto && !needRecheck)
+                {
+                    // Already Auto
+                }
+                else if (st.LastForcedCullingMode != targetMode || (needRecheck && bpc.Mode != targetMode))
                 {
                     bpc.SetMode(targetMode);
                     st.LastForcedCullingMode = targetMode;
@@ -950,13 +1051,21 @@ internal static class BodyLodController
                 st.Player = player;
                 st.LocalPlayer = player.TryCast<LocalPlayer>();
                 st.BotOwner = null;
+                st.CachedBotMemory = null;
+                st.CachedMC = null;
+                st.CachedHealth = null;
+                st.CachedCulling = null;
                 st.SimpleCC = null;
+                st.CachedIsStationary = false;
+                st.CachedIsDead = false;
+                st.HasAppliedEnabledMask = false;
                 st.BodyAnimator = null;
                 st.ArmsAnimator = null;
                 st.BodyWrapper = null;
                 st.ArmsWrapper = null;
                 st.BodyIsUnityWrapper = false;
                 st.ArmsIsUnityWrapper = false;
+                st.NativeBodyAnimatorPtr = IntPtr.Zero;
                 st.OrigBodySpeed = 1f;
                 st.PulsedBodyThisFrame = false;
                 st.HasCapturedOriginals = false;
@@ -1031,11 +1140,19 @@ internal static class BodyLodController
         st.Player = null;
         st.LocalPlayer = null;
         st.BotOwner = null;
+        st.CachedBotMemory = null;
+        st.CachedMC = null;
+        st.CachedHealth = null;
+        st.CachedCulling = null;
         st.SimpleCC = null;
+        st.CachedIsStationary = false;
+        st.CachedIsDead = false;
+        st.HasAppliedEnabledMask = false;
         st.BodyAnimator = null;
         st.ArmsAnimator = null;
         st.BodyWrapper = null;
         st.ArmsWrapper = null;
+        st.NativeBodyAnimatorPtr = IntPtr.Zero;
         st.OrigBodySpeed = 1f;
         st.PulsedBodyThisFrame = false;
         st.HasCapturedOriginals = false;
@@ -1084,6 +1201,17 @@ internal static class BodyLodController
                     {
                         float spd = st.BodyWrapper.speed;
                         st.OrigBodySpeed = (spd > 0.05f && spd < 4.0f) ? spd : 1.0f;
+                        // Resolve native Unity C++ Animator* directly via verified offsets:
+                        // UnityAnimatorWrapper + 0x10 = UnityEngine.Animator (_animator), UnityEngine.Object + 0x10 = m_CachedPtr
+                        IntPtr wrapperPtr = st.BodyWrapper.Pointer;
+                        if (wrapperPtr != IntPtr.Zero)
+                        {
+                            IntPtr managedAnimPtr = Marshal.ReadIntPtr(wrapperPtr, 0x10);
+                            if (managedAnimPtr != IntPtr.Zero)
+                            {
+                                st.NativeBodyAnimatorPtr = Marshal.ReadIntPtr(managedAnimPtr, 0x10);
+                            }
+                        }
                     }
                 }
             }

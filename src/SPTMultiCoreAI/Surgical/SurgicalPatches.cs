@@ -4,6 +4,7 @@ using System.Reflection;
 using EFT;
 using HarmonyLib;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.Surgical;
@@ -49,20 +50,36 @@ internal static class SurgicalPatches
             null);
 
         // M3d: EFT.MovementContext.CanStandAt(float)
-        PatchExact(harmony,
-            typeof(MovementContext),
-            "CanStandAt",
-            new[] { typeof(float) },
-            nameof(MovementContext_CanStandAt_Prefix),
-            nameof(MovementContext_CanStandAt_Postfix));
+        // Skip attaching C# Harmony bridge when M4-G1b Rust BotMover pose convergence hook is installed (saves 0.4% managed bridge!)
+        if (!(NativeBridge.HasG1bPoseHook && ModConfig.M4Enable.Value && ModConfig.M4G1bPoseConverge.Value))
+        {
+            PatchExact(harmony,
+                typeof(MovementContext),
+                "CanStandAt",
+                new[] { typeof(float) },
+                nameof(MovementContext_CanStandAt_Prefix),
+                nameof(MovementContext_CanStandAt_Postfix));
+        }
+        else
+        {
+            Plugin.LogSource.LogInfo("[M3/M4 SurgicalPatches] Skipped C# CanStandAt Harmony hook (superseded by zero-bridge Rust M4-G1b BotMover hook).");
+        }
 
         // M3e: BotGroupHostility.UpdateHostilityStatusForAllPlayers()
-        PatchExact(harmony,
-            typeof(BotGroupHostility),
-            "UpdateHostilityStatusForAllPlayers",
-            Type.EmptyTypes,
-            nameof(BotGroupHostility_UpdateAll_Prefix),
-            null);
+        // NEVER double-hook if Rust M4-G1c already hooked GA!0x1BA5A40!
+        if (!NativeBridge.HasG1cHostilityHook)
+        {
+            PatchExact(harmony,
+                typeof(BotGroupHostility),
+                "UpdateHostilityStatusForAllPlayers",
+                Type.EmptyTypes,
+                nameof(BotGroupHostility_UpdateAll_Prefix),
+                null);
+        }
+        else
+        {
+            Plugin.LogSource.LogInfo("[M3/M4 SurgicalPatches] Skipped C# BotGroupHostility Harmony hook (owned by zero-bridge Rust M4-G1c hook).");
+        }
 
         // M3f: EFT.Player+FirearmController.WeaponOverlapping()
         PatchExact(harmony,

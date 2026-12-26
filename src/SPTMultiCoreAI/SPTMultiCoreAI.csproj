@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>SPTMultiCoreAI</AssemblyName>
     <RootNamespace>SPTMultiCoreAI</RootNamespace>
-    <Version>0.3.0</Version>
+    <Version>0.5.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -17,6 +17,7 @@
     <BepInExInteropDir>$(GameDir)\BepInEx\interop</BepInExInteropDir>
     <DeployToGame Condition="'$(DeployToGame)' == ''">true</DeployToGame>
     <PluginDeployDir>$(GameDir)\BepInEx\plugins\SPTMultiCoreAI</PluginDeployDir>
+    <NativeDllPath>$(MSBuildProjectDirectory)\..\..\native\spt_multicore_native\target\release\SPTMultiCoreAI_Native.dll</NativeDllPath>
   </PropertyGroup>
 
   <ItemGroup>
@@ -101,6 +102,7 @@
     <MakeDir Directories="$(PluginDeployDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PluginDeployDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFolder="$(PluginDeployDir)" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
-    <Message Importance="High" Text="[SPTMultiCoreAI] Deployed $(TargetFileName) -> $(PluginDeployDir)" />
+    <Copy SourceFiles="$(NativeDllPath)" DestinationFolder="$(PluginDeployDir)" SkipUnchangedFiles="true" Condition="Exists('$(NativeDllPath)')" />
+    <Message Importance="High" Text="[SPTMultiCoreAI] Deployed $(TargetFileName) + SPTMultiCoreAI_Native.dll -> $(PluginDeployDir)" />
   </Target>
 </Project>

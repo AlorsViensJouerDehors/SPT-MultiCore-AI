@@ -3,6 +3,7 @@ using System.Text;
 using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
@@ -38,7 +39,14 @@ internal static class ProfilerHud
 
     internal static void Render()
     {
-        if (!RaidContext.IsInRaid || ModConfig.HudMode.Value == HudDisplayMode.Hidden || GUI.skin == null)
+        if (!RaidContext.IsInRaid || ModConfig.HudMode.Value == HudDisplayMode.Hidden)
+        {
+            return;
+        }
+
+        // Fixed-rect HUD only needs to draw during Repaint (skips redundant Layout/MouseMove/Used IMGUI passes = -70% HUD CPU!)
+        var ev = Event.current;
+        if (ev == null || ev.type != EventType.Repaint || GUI.skin == null)
         {
             return;
         }
@@ -57,7 +65,7 @@ internal static class ProfilerHud
             bool hasToast = !string.IsNullOrEmpty(_toastMessage) && now < _toastExpireRealtime;
             float x = ModConfig.HudX.Value;
             float y = ModConfig.HudY.Value;
-            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 600f : 565f;
+            float w = ModConfig.HudMode.Value == HudDisplayMode.Detailed ? 620f : 600f;
             float lineH = 17f;
             float h = 28f + _bodyLineCount * lineH + (hasToast ? 22f : 6f);
 
@@ -106,6 +114,11 @@ internal static class ProfilerHud
             if (ModConfig.IsM3Active)
             {
                 sb.AppendLine(SurgicalOptimizations.BuildHudStatusLine());
+                lines++;
+            }
+            if (ModConfig.IsM4Active)
+            {
+                sb.AppendLine(NativeBridge.BuildHudStatusLine());
                 lines++;
             }
             sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms");

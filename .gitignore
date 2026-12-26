@@ -1,6 +1,7 @@
-# .NET / C# build outputs
+# .NET / C# / Rust build outputs
 bin/
 obj/
+target/
 *.user
 *.suo
 *.userosscache

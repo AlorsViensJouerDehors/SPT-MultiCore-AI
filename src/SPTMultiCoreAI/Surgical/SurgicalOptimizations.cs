@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using EFT;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.Surgical;
@@ -115,6 +116,7 @@ internal static class SurgicalOptimizations
         {
             _lastAlivePlayerCount = alivePlayerCount;
             _hostilityDirtyEpoch++;
+            NativeBridge.MarkHostilityDirty();
         }
 
         // Guard against unbounded growth across long multi-wave raids
@@ -127,6 +129,7 @@ internal static class SurgicalOptimizations
     internal static void MarkAllHostilityDirty()
     {
         _hostilityDirtyEpoch++;
+        NativeBridge.MarkHostilityDirty();
     }
 
     private static long GetMainPlayerCcPtr()

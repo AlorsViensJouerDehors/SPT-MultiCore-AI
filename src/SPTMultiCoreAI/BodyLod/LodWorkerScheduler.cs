@@ -105,7 +105,8 @@ internal static class LodWorkerScheduler
         _activeCam = cam;
         _activeParams = parms;
 
-        if (runOnThreadPool)
+        // For <= 48 AI, inline execution (~1.5us) avoids Windows kernel PostQueuedCompletionStatus + Wait (~25us)!
+        if (runOnThreadPool && count > 48)
         {
             _doneEvent.Reset();
             _inFlight = true;

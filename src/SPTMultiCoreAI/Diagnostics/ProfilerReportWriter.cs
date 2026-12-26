@@ -5,6 +5,7 @@ using System.Text;
 using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Surgical;
 
 namespace SPTMultiCoreAI.Diagnostics;
@@ -68,6 +69,11 @@ internal static class ProfilerReportWriter
         sb.AppendLine($"- **Optimization Stage**: `{ModConfig.M1Stage.Value}` (`{s.M1StageTag}`) | **Affinity**: `{AffinityTuner.StatusShort}`");
         sb.AppendLine($"- **LOD Avg Distribution**: `T0={s.AvgT0:F1}` | `T1={s.AvgT1:F1}` | `T2={s.AvgT2:F1}` | `T3={s.AvgT3:F1}` | `SimThrottled={BodyLodController.CountM2SimThrottled}` | `OpticWakes={BodyLodController.CountOpticWakes}` | `HitWakes={BodyLodController.CountHitWakes}` | `HearWakes={BodyLodController.CountHearWakes}`");
         sb.AppendLine($"- **M3 Surgical**: `{SurgicalOptimizations.BuildHudStatusLine()}` (`CC={SurgicalOptimizations.CcCacheHits}/{SurgicalOptimizations.CcCallsTotal}`, `Ext={SurgicalOptimizations.ExtCacheHits}/{SurgicalOptimizations.ExtCallsTotal}`, `Pose={SurgicalOptimizations.CanStandCacheHits}/{SurgicalOptimizations.CanStandCallsTotal}`, `Host={SurgicalOptimizations.HostilitySkipped}/{SurgicalOptimizations.HostilityCallsTotal}`, `Wpn={SurgicalOptimizations.WeaponOverlapSkipped}/{SurgicalOptimizations.WeaponOverlapCallsTotal}`)");
+        if (NativeBridge.IsLoaded)
+        {
+            var ns = NativeBridge.GetStats();
+            sb.AppendLine($"- **M4 Rust Native (`0x{ns.InstalledMask:X2}` / Flags=`0x{NativeBridge.ActiveFlags:X2}`)**: `{NativeBridge.BuildHudStatusLine()}` (`U1Anim={ns.U1AnimSkipped}skip/{ns.U1AnimStepped}step`, `U1Graph={ns.U1GraphSkipped}skip/{ns.U1GraphStepped}step`, `U2TSO={ns.U2Patched}`, `U3Light={ns.U3Patched}({ns.U3ListCount}/{ns.U3DenseCount})`, `U4AVX2={ns.U4LodBatches}b/{ns.U4LodAvx2Fast}fast/{ns.U4LodFallback}fb`, `G1aGnd={ns.G1aGroundHits}/{ns.G1aGroundTotal}`, `G1bPose={ns.G1bPoseSnapped}snap/{ns.G1bPoseBlockedSkipped}blk/{ns.G1bPoseTotal}`, `G1cHost={ns.G1cHostilitySkipped}/{ns.G1cHostilityTotal}`)");
+        }
         sb.AppendLine($"- **M2c AsyncVision**: `Queries={AsyncVisionBatcher.TotalQueries}` | `CacheHits={AsyncVisionBatcher.TotalCacheHits}` (`{AsyncVisionBatcher.CacheHitRatePct:F1}%`) | `SyncFallbacks={AsyncVisionBatcher.TotalSyncFallbacks}` | `Batches={AsyncVisionBatcher.TotalBatchesScheduled}`");
         sb.AppendLine($"- **HookTier**: `{s.HookTier}` (`{s.AttachedHooks}/{s.AttemptedHooks}` profiler hooks) | **Total Hook Calls/Frame**: `{s.TotalHookCallsPerFrame:F1}`");
         sb.AppendLine($"- **AI Avg Counts**: `Alive={s.AvgAliveAi:F1}` | `Combat={s.AvgCombatAi:F1}` | `StandByPaused={s.AvgPausedAi:F1}` | `CulledHidden={s.AvgCulledAi:F1}`");

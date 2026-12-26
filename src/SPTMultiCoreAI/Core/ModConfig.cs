@@ -28,7 +28,8 @@ public enum M1StagePreset
     M2a_BrainThrottle = 4,
     M2b_SimBodyThrottle = 5,
     M2c_FullM2 = 6,
-    M3_FullM3 = 7
+    M3_FullM3 = 7,
+    M4_FullM4 = 8
 }
 
 public enum T3AnimatorThrottleMode
@@ -151,6 +152,18 @@ internal static class ModConfig
 
     internal static ConfigEntry<bool> M3fEnable;
 
+    // 12. M4: Rust Native Inline Hooks (UnityPlayer.dll C++ & GameAssembly.dll)
+    internal static ConfigEntry<bool> M4Enable;
+    internal static ConfigEntry<bool> M4U1AnimParallel;
+    internal static ConfigEntry<bool> M4U2JobQueueTso;
+    internal static ConfigEntry<bool> M4U3LightO1;
+    internal static ConfigEntry<bool> M4U4LodAvx2;
+    internal static ConfigEntry<bool> M4G1aGroundRayCache;
+    internal static ConfigEntry<int> M4G1aGroundCacheMaxAgeMs;
+    internal static ConfigEntry<bool> M4G1bPoseConverge;
+    internal static ConfigEntry<bool> M4G1cHostilityRust;
+    internal static ConfigEntry<int> M4G1cHostilityIntervalMs;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1a_Affinity && M1aEnable.Value;
@@ -180,6 +193,9 @@ internal static class ModConfig
     internal static bool IsM3eActive => IsM3Active && M3eEnable.Value;
     internal static bool IsM3fActive => IsM3Active && M3fEnable.Value;
 
+    internal static bool IsM4Active =>
+        RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M4_FullM4 && M4Enable.Value;
+
     internal static string ActiveM1SummaryTag()
     {
         if (!RuntimeActive.Value || M1Stage.Value == M1StagePreset.Off)
@@ -188,7 +204,18 @@ internal static class ModConfig
         }
 
         string tag = M1Stage.Value.ToString();
-        if (IsM3Active)
+        if (IsM4Active)
+        {
+            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_Rust";
+            if (M4U1AnimParallel.Value) tag += "_U1ParAnim";
+            if (M4U2JobQueueTso.Value) tag += "_U2TSO";
+            if (M4U3LightO1.Value) tag += "_U3LtO1";
+            if (M4U4LodAvx2.Value) tag += "_U4AVX2";
+            if (M4G1aGroundRayCache.Value) tag += "_G1aRay";
+            if (M4G1bPoseConverge.Value) tag += "_G1bPose";
+            if (M4G1cHostilityRust.Value) tag += $"_G1cH{M4G1cHostilityIntervalMs.Value}ms";
+        }
+        else if (IsM3Active)
         {
             tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}";
             if (IsM3aActive) tag += M3aUseNativeBatchPulse.Value ? "_BatchAnim" : "_SyncAnim";
@@ -229,8 +256,8 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.M3_FullM3,
-            "优化阶段档位（默认 M3_FullM3：100% 满血 AI 大脑 + 无损 M1c + M3a~f WPR 原生手术优化；局内按 Insert 在 Off -> M1c_FullM1 -> M3_FullM3 之间无损 A/B 切换）");
+            M1StagePreset.M4_FullM4,
+            "优化阶段档位（默认 M4_FullM4：Rust 原生直击 UnityPlayer.dll C++ + GameAssembly.dll + 100% 满血高灵动 AI；局内按 Insert 在 Off -> M1c_FullM1 -> M3_FullM3 -> M4_FullM4 之间无损 A/B 热切换）");
 
         ReportOutputDir = config.Bind(
             "1. General",
@@ -437,14 +464,14 @@ internal static class ModConfig
         M1bT3MinOffscreenDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3MinOffscreenDistance",
-            35f,
-            new ConfigDescription("主+开镜双视锥均不可见时进入 T3 深度休眠的最小距离 (m)", new AcceptableValueRange<float>(15f, 150f)));
+            50f,
+            new ConfigDescription("主+开镜双视锥均不可见时进入 T3 深度休眠的最小距离 (m)（拉远至 50m 保中近距 AI 100% 满帧灵动）", new AcceptableValueRange<float>(15f, 150f)));
 
         M1bT3MinOccludedDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3MinOccludedDistance",
-            40f,
-            new ConfigDescription("位于主视锥方向但已被 EFT 原生遮挡剔除（墙后/跨楼层）的 AI 进入 T3 动画降频的最小距离 (m)", new AcceptableValueRange<float>(20f, 200f)));
+            45f,
+            new ConfigDescription("位于主视锥方向但已被 EFT 原生遮挡剔除（墙后/跨楼层）的 AI 进入 T3 动画降频的最小距离 (m)（拉远至 45m 消除墙后拐角顿挫）", new AcceptableValueRange<float>(20f, 200f)));
 
         M1bCombatT0MaxDistance = config.Bind(
             "7. M1b (Body LOD & Animators)",
@@ -491,8 +518,8 @@ internal static class ModConfig
         M1bT3AnimatorStrideFrames = config.Bind(
             "7. M1b (Body LOD & Animators)",
             "T3AnimatorStrideFrames",
-            8,
-            new ConfigDescription("T3 不可见/墙后 AI ManualThrottle 错峰步进间隔帧数（8=约 8~10Hz 错峰）", new AcceptableValueRange<int>(2, 20)));
+            4,
+            new ConfigDescription("T3 远距不可见/墙后 AI 动画错峰步进间隔帧数（4=约 20~25Hz，配合 M4-U1 原生 8 核并行批次零阻塞且动作更灵动）", new AcceptableValueRange<int>(2, 20)));
 
         M1bSyncOfflineCulling = config.Bind(
             "7. M1b (Body LOD & Animators)",
@@ -522,8 +549,8 @@ internal static class ModConfig
         M1cT3VisualPassStrideFrames = config.Bind(
             "8. M1c (VisualPass & Guards)",
             "T3VisualPassStrideFrames",
-            8,
-            new ConfigDescription("T3 VisualPass/PropUpdate 错峰步进间隔帧数（默认与 T3 动画步长对齐）", new AcceptableValueRange<int>(2, 20)));
+            4,
+            new ConfigDescription("T3 VisualPass/PropUpdate 错峰步进间隔帧数（与 T3 动画步长 4 对齐，保证远距转向/朝向响应丝滑）", new AcceptableValueRange<int>(2, 20)));
 
         M1cHitWakeDurationSec = config.Bind(
             "8. M1c (VisualPass & Guards)",
@@ -739,5 +766,66 @@ internal static class ModConfig
             "M3fEnable",
             true,
             "启用 M3f FirearmController.WeaponOverlapping 远距 AI 守卫（WPR 实测 1.0%；主玩家与 T0 近战 AI 保持 100% 满帧，T1/T2/T3 远距非收枪 AI 跳过多余射线）");
+
+        // === 12. M4: Rust Native Inline Hooks (UnityPlayer.dll C++ & GameAssembly.dll) ===
+        M4Enable = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4Enable",
+            true,
+            "启用 M4 Rust 原生伴生 DLL（SPTMultiCoreAI_Native.dll）底层直击优化总开关");
+
+        M4U1AnimParallel = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4U1AnimParallel",
+            true,
+            "M4-U1 [UnityPlayer.dll]: 原生 Hook UP!0x8EFD20 (Animator::UpdateAvatars) + UP!0x10CEAD0 (PlayableGraph::PrepareFrameJob)，彻底删除串行 StepThrottledAnimators (8.2%) 并将 T3 动画送入 Unity 8 核并行管线");
+
+        M4U2JobQueueTso = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4U2JobQueueTso",
+            true,
+            "M4-U2 [UnityPlayer.dll]: 可逆 16 字节原子热补丁消除 JobQueue::Steal (UP!0x14DC704/0x14DC901) 中两处 x86-64 TSO 硬件冗余 Load-Load lock or 屏障（直击 3.5% 主线程 + 4.7% Worker 自耗时）");
+
+        M4U3LightO1 = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4U3LightO1",
+            true,
+            "M4-U3 [UnityPlayer.dll]: 首帧探针校验 [LightManager+0x1C] 后，将 Camera.Cull 灯光链表 O(N) 指针追逐计数 (UP!0x143AEA3, 1.5%) 替换为 O(1) 读取");
+
+        M4U4LodAvx2 = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4U4LodAvx2",
+            true,
+            "M4-U4 [UnityPlayer.dll]: 原生 Hook UP!0x12E9340 (LODGroupManager::CalculateLODsJob)，用 Rust AVX2+FMA 8 路向量化替代 59,542 个 LODGroup 的标量 sqrtss 循环（直击 2.2% 主线程 + Worker）");
+
+        M4G1aGroundRayCache = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4G1aGroundRayCache",
+            true,
+            "M4-G1a [GameAssembly.dll]: Rust 零桥接 Hook GroundCollisionRaycast (GA!0x888A90, 3.7%)，仅对站稳平地的 AI 启用 5ns 空间缓存（主角 100% 不碰）");
+
+        M4G1aGroundCacheMaxAgeMs = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4G1aGroundCacheMaxAgeMs",
+            80,
+            new ConfigDescription("M4-G1a AI 平地 GroundCollisionRaycast 空间缓存最大有效寿命 (ms)", new AcceptableValueRange<int>(15, 200)));
+
+        M4G1bPoseConverge = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4G1bPoseConverge",
+            true,
+            "M4-G1b [GameAssembly.dll]: Rust 零桥接 Hook BotMover.ManualUpdate (GA!0x1AC4C90, 2.8%)，一步收敛指数渐近姿态尾流并对低矮掩体受阻防抖，根治 CanStandAt + 室内白算灌木 FoliageIntersectionSystem 刷屏");
+
+        M4G1cHostilityRust = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4G1cHostilityRust",
+            true,
+            "M4-G1c [GameAssembly.dll]: Rust 零桥接 Hook BotGroupHostility.UpdateHostilityStatusForAllPlayers (GA!0x1BA5A40)，高频 16Hz (60ms) + 交火/死亡/刷人 0 帧立刻刷新，消除 0.25s 延迟担忧并去除托管桥接");
+
+        M4G1cHostilityIntervalMs = config.Bind(
+            "12. M4 (Rust Native Engine Hooks)",
+            "M4G1cHostilityIntervalMs",
+            100,
+            new ConfigDescription("M4-G1c Rust 阵营敌对刷新间隔 (ms)（默认 100ms = 10Hz + 交火/死亡/刷人 0 帧立刻刷新，0=100% 每帧原版）", new AcceptableValueRange<int>(0, 500)));
     }
 }

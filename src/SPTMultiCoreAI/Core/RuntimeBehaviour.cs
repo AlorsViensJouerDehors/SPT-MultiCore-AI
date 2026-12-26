@@ -3,6 +3,7 @@ using System.Diagnostics;
 using SPTMultiCoreAI.AsyncVision;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
+using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Surgical;
 using UnityEngine;
 
@@ -13,6 +14,7 @@ public class RuntimeBehaviour : MonoBehaviour
     private long _lastFrameTimestamp;
     private bool _auditCompletedThisRaid;
     private bool _worldAuditCompletedThisRaid;
+    private bool _lightO1ProbedThisRaid;
     private float _raidEnterRealtime;
 
     private void Awake()
@@ -29,6 +31,7 @@ public class RuntimeBehaviour : MonoBehaviour
         AsyncVisionBatcher.AbortAndDispose("RuntimeBehaviour.OnDestroy");
         SurgicalOptimizations.ResetAll();
         BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
+        NativeBridge.Shutdown();
         AffinityTuner.ShutdownAndRestore();
         ProbeARaycastBatch.AbortAndDispose("RuntimeBehaviour.OnDestroy");
         ProbeBNavWorld.AbortAndDispose("RuntimeBehaviour.OnDestroy");
@@ -39,23 +42,32 @@ public class RuntimeBehaviour : MonoBehaviour
     {
         _auditCompletedThisRaid = false;
         _worldAuditCompletedThisRaid = false;
+        _lightO1ProbedThisRaid = false;
         _raidEnterRealtime = Time.realtimeSinceStartup;
         AsyncVisionBatcher.AbortAndDispose("OnRaidEnter");
         AsyncVisionBatcher.ResetStats();
         SurgicalOptimizations.ResetAll();
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
+        NativeBridge.SetMainPlayer(RaidContext.MainPlayerPtr);
+        NativeBridge.ResetRaidCaches();
+        NativeBridge.ResetStats();
+        NativeBridge.ApplyCurrentPolicy("OnRaidEnter");
         AffinityTuner.ApplyCurrentPolicy("OnRaidEnter");
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
-        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M3, RAlt+F10:Workers", 8.0f);
+        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M3/M4, RAlt+F10:Workers", 8.0f);
     }
 
     private void HandleRaidExit()
     {
         _auditCompletedThisRaid = false;
         _worldAuditCompletedThisRaid = false;
+        _lightO1ProbedThisRaid = false;
         AsyncVisionBatcher.AbortAndDispose("OnRaidExit");
         SurgicalOptimizations.ResetAll();
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
+        NativeBridge.SetMainPlayer(IntPtr.Zero);
+        NativeBridge.RestoreLightO1ForMenu();
+        NativeBridge.ResetRaidCaches();
         ProbeARaycastBatch.AbortAndDispose("OnRaidExit");
         ProbeBNavWorld.AbortAndDispose("OnRaidExit");
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
@@ -103,6 +115,17 @@ public class RuntimeBehaviour : MonoBehaviour
         {
             _auditCompletedThisRaid = true;
             EngineAudit.RunAndSave("Auto");
+        }
+
+        // M4-U3 LightManager O(1) probe: runs once per raid after 2.0s once scene lights are registered
+        if (!_lightO1ProbedThisRaid &&
+            ModConfig.IsM4Active &&
+            ModConfig.M4U3LightO1.Value &&
+            NativeBridge.HasU3LightSig &&
+            (Time.realtimeSinceStartup - _raidEnterRealtime) >= 2.0f)
+        {
+            _lightO1ProbedThisRaid = true;
+            NativeBridge.TryProbeAndEnableLightO1("RaidAuto2s");
         }
 
         // Auto WorldAudit (M3-Pre): runs once per raid after 6s (works in BOTH 0-AI and 30-AI raids!)
@@ -191,11 +214,12 @@ public class RuntimeBehaviour : MonoBehaviour
                 M1StagePreset next;
                 if (!anyM2Enabled)
                 {
-                    // Clean production A/B cycle: Off -> M1c_FullM1 -> M3_FullM3 -> Off
+                    // Clean production A/B cycle: Off -> M1c_FullM1 -> M3_FullM3 -> M4_FullM4 -> Off
                     next = ModConfig.M1Stage.Value switch
                     {
                         M1StagePreset.Off => M1StagePreset.M1c_FullM1,
                         M1StagePreset.M1c_FullM1 => M1StagePreset.M3_FullM3,
+                        M1StagePreset.M3_FullM3 => M1StagePreset.M4_FullM4,
                         _ => M1StagePreset.Off
                     };
                 }
@@ -210,6 +234,7 @@ public class RuntimeBehaviour : MonoBehaviour
                         M1StagePreset.M2a_BrainThrottle => M1StagePreset.M2b_SimBodyThrottle,
                         M1StagePreset.M2b_SimBodyThrottle => M1StagePreset.M2c_FullM2,
                         M1StagePreset.M2c_FullM2 => M1StagePreset.M3_FullM3,
+                        M1StagePreset.M3_FullM3 => M1StagePreset.M4_FullM4,
                         _ => M1StagePreset.Off
                     };
                 }

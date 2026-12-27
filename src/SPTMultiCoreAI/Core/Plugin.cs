@@ -15,7 +15,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "2.5.1";
+    public const string PluginVersion = "2.6.1";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -53,7 +53,8 @@ public class Plugin : BasePlugin
             $"RustV2={(NativeBridge.IsLoaded ? $"Mask=0x{NativeBridge.InstalledMask:X7}/Flags=0x{NativeBridge.ActiveFlags:X7}" : "OFF")} | " +
             $"M1Hooks={BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount} | " +
             $"ProfilerTier={ModConfig.HookTier.Value} ({ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}) | " +
-            $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage(Off/M1c/M4_v1/V2_Full), {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump, {ModConfig.ModifierKey.Value}+{ModConfig.CycleWorkersKey.Value}=Workers");
+            $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage, {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump | " +
+            $"{ModConfig.ModifierKey.Value}+[F5:SpinUs F6:StealSpin F7:Iso F8:Win120/600 F9:T2Par F10:Wrk F11:NativeVP]");
     }
 
     private static void HookLiveConfigChanges()
@@ -141,13 +142,21 @@ public class Plugin : BasePlugin
         ModConfig.V25MetaXrStaticThrottle.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25LodSmartCombatCull.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.V25P302ThrottleT3ArmsAnim.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V26ThrottleT1ArmsAnim.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.V25M4U1ThrottleT2Parallel.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V25NativeVisualProp.SettingChanged += OnNativeConfigChanged;
         ModConfig.M1cEnable.SettingChanged += OnNativeConfigChanged;
         ModConfig.M1cThrottleT3VisualPass.SettingChanged += OnNativeConfigChanged;
         ModConfig.M1cThrottleT3PropUpdate.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25P401SceneIkDirect.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25CoreIsolationMode.SettingChanged += OnAffinitySettingChanged;
         ModConfig.V25JobQueueSpinUs.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V26JobQueueStealSpinPatch.SettingChanged += OnNativeConfigChanged;
+        ModConfig.WindowFrames.SettingChanged += (_, _) =>
+        {
+            HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+            ProfilerHud.ForceRefresh();
+        };
         ModConfig.V25LightCullOpt.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25OpticLodCache.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25OpticShadowMode.SettingChanged += (_, _) =>

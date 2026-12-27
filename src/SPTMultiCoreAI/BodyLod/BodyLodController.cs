@@ -93,6 +93,7 @@ internal static class BodyLodController
     private static int _frameCounter;
     private static bool _wasM1bActive;
     private static int _lastFrameCount;
+    private static float _lastShotHostilityDirtyRealtime = -10f;
 
     // Live telemetry for HUD / Reports
     internal static int CountT0 { get; private set; }
@@ -616,15 +617,15 @@ internal static class BodyLodController
             (tier == BodyLodTier.T3_OffscreenOrOccluded ||
              (tier == BodyLodTier.T2_FarVisible && (u1NativeParallel ? allowT2ParallelBody : allowT2SerialBody)));
 
-        // v2.5.1 P3-02: Both T2 and T3 already have EAnimatorMask.Arms stripped (Thirdperson only).
-        // Feeding BOTH T2 and T3 ArmsAnimator into M4-U1 8-core parallel throttle (stride=4) eliminates
-        // 85Hz far-AI weapon-hands PlayableGraph evaluation on outdoor maps; 0-frame wake on view/optic/hit!
+        // v2.5.1 P3-02 + v2.6.1: T2/T3 ArmsAnimator runs at stride=4; T1 (30..80m visible) optionally runs
+        // ArmsAnimator (invisible first-person viewmodel hands) at stride=2 while keeping third-person BodyAnimator 100% full-rate!
         bool wantArmsThrottle =
             u1NativeParallel &&
-            ModConfig.V25P302ThrottleT3ArmsAnim.Value &&
-            (tier == BodyLodTier.T3_OffscreenOrOccluded || tier == BodyLodTier.T2_FarVisible) &&
             st.NativeArmsAnimatorPtr != IntPtr.Zero &&
-            st.NativeArmsAnimatorPtr != st.NativeBodyAnimatorPtr;
+            st.NativeArmsAnimatorPtr != st.NativeBodyAnimatorPtr &&
+            ((ModConfig.V25P302ThrottleT3ArmsAnim.Value &&
+              (tier == BodyLodTier.T3_OffscreenOrOccluded || tier == BodyLodTier.T2_FarVisible)) ||
+             (ModConfig.V26ThrottleT1ArmsAnim.Value && tier == BodyLodTier.T1_MidOrOptic));
 
         if (u1NativeParallel && (wantBodyThrottle || wantArmsThrottle))
         {
@@ -797,11 +798,17 @@ internal static class BodyLodController
     }
 
     /// <summary>
-    /// Guard 2: Called in EFT.Player.ApplyShot Prefix. Promotes AI to T0 immediately & invalidates Rust hostility cache.
+    /// Guard 2: Called in EFT.Player.ApplyShot Prefix. Promotes AI to T0 immediately & invalidates Rust hostility cache
+    /// with 100ms full-auto burst coalescing (first shot in any firefight still refreshes hostility in 0 frames).
     /// </summary>
     internal static void OnApplyShotWakeup(Player player)
     {
-        NativeBridge.MarkHostilityDirty();
+        float now = Time.realtimeSinceStartup;
+        if (now - _lastShotHostilityDirtyRealtime >= 0.10f)
+        {
+            _lastShotHostilityDirtyRealtime = now;
+            NativeBridge.MarkHostilityDirty();
+        }
 
         if (player == null || !RaidContext.IsInRaid) return;
 
@@ -820,7 +827,6 @@ internal static class BodyLodController
             return;
         }
 
-        float now = Time.realtimeSinceStartup;
         st.ForceWakeUntil = now + ModConfig.M1cHitWakeDurationSec.Value;
         st.LastPromoteTime = now;
 

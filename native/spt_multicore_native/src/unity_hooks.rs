@@ -78,11 +78,12 @@ pub static ENABLE_U3_LIGHT_O1: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_U4_LOD_AVX2: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P101_SYNC_COALESCE: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V22_JOBQUEUE_SPIN: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V26_JOBQUEUE_STEAL_SPIN: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V22_CULL_FLAGS_AVX2: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V25_LIGHT_CULL_OPT: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V25_OPTIC_LOD_CACHE: AtomicBool = AtomicBool::new(false);
 pub static OPTIC_ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
-pub static V25_SPIN_BUDGET_US: AtomicU32 = AtomicU32::new(60);
+pub static V25_SPIN_BUDGET_US: AtomicU32 = AtomicU32::new(0);
 
 // P1-01 boundary sync trigger (set by BallisticsTick, MainPlayer.ArmsLateUpdate, or new frame)
 static FORCE_NEXT_IMPLICIT_SYNC: AtomicBool = AtomicBool::new(true);
@@ -107,6 +108,7 @@ pub static STAT_P101_SYNC_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P101_SYNC_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_SPIN_WAKES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_SPIN_SLEEPS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V26_SPIN_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_CULL_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_CULL_AVX2_SCANNED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_LIGHT_FAST_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -349,8 +351,9 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
         mask |= 1u64 << 13;
     }
 
-    // V2.2-U1: JobQueue two-stage Spin-before-Sleep (UP!0x14DCAB2 + UP!0x14DCB36) -> bit 31
-    let mut spin_ok = false;
+    // V2.6 split of V2.2-U1 JobQueue two-stage Spin-before-Sleep:
+    //   bit 38: Unity JobQueue::Steal spin limit patch (UP!0x14DCAB2: cmp eax, 0x0A -> 0x7F)
+    //   bit 31: Rust WaitOnAddress user-mode spin detour (UP!0x14DCB36)
     if let Ok(p) = unsafe {
         AtomicCodePatch::verify(
             up_base + RVA_JOBQUEUE_SPIN_CMP,
@@ -359,7 +362,7 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
         )
     } {
         unsafe { PATCH_JOBQUEUE_SPIN = p };
-        spin_ok = true;
+        mask |= 1u64 << 38;
     }
     if let Ok(thunk) = slab.alloc_chunk(16) {
         let mut sb = StubBuilder::new();
@@ -375,12 +378,9 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
                 AtomicCodePatch::verify(call_site, &SIG_JOBQUEUE_WAIT_CALL, &call_bytes)
             } {
                 unsafe { PATCH_JOBQUEUE_WAIT_CALL = p };
-                spin_ok = true;
+                mask |= 1u64 << 31;
             }
         }
-    }
-    if spin_ok {
-        mask |= 1u64 << 31;
     }
 
     // V2.2-U2: Camera.Cull 90k-renderer flag byte-scan 32-wide AVX2 -> bit 32
@@ -413,13 +413,19 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
     mask
 }
 
-/// Synchronizes the hardware code patches for V2.2-U1 JobQueue Spin-before-Sleep.
-/// Only keeps the extended 127-iter spin active IN-RAID (zero idle menu power/CPU tax!).
+/// Synchronizes the hardware code patches for JobQueue two-layer spin (V26-P0-1 split):
+/// - `PATCH_JOBQUEUE_SPIN` (bit 38): Unity `JobQueue::Steal` 0x0A -> 0x7F limit patch
+/// - `PATCH_JOBQUEUE_WAIT_CALL` (bit 31): Rust `WaitOnAddress` user-mode spin detour (auto-bypassed when SpinUs == 0)
+/// Both only stay active IN-RAID (zero idle menu power/CPU tax!).
 pub unsafe fn sync_v22_jobqueue_spin_patches() {
-    let want_active = ENABLE_V22_JOBQUEUE_SPIN.load(Ordering::SeqCst) && IN_RAID.load(Ordering::SeqCst);
+    let in_raid = IN_RAID.load(Ordering::SeqCst);
+    let want_steal = ENABLE_V26_JOBQUEUE_STEAL_SPIN.load(Ordering::SeqCst) && in_raid;
+    let want_wait = ENABLE_V22_JOBQUEUE_SPIN.load(Ordering::SeqCst)
+        && in_raid
+        && V25_SPIN_BUDGET_US.load(Ordering::Relaxed) > 0;
     unsafe {
-        let _ = PATCH_JOBQUEUE_SPIN.set_active(want_active);
-        let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(want_active);
+        let _ = PATCH_JOBQUEUE_SPIN.set_active(want_steal);
+        let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(want_wait);
     }
 }
 
@@ -528,6 +534,7 @@ pub unsafe fn uninstall_all() {
     ENABLE_U4_LOD_AVX2.store(false, Ordering::SeqCst);
     ENABLE_P101_SYNC_COALESCE.store(false, Ordering::SeqCst);
     ENABLE_V22_JOBQUEUE_SPIN.store(false, Ordering::SeqCst);
+    ENABLE_V26_JOBQUEUE_STEAL_SPIN.store(false, Ordering::SeqCst);
     ENABLE_V22_CULL_FLAGS_AVX2.store(false, Ordering::SeqCst);
     ENABLE_V25_LIGHT_CULL_OPT.store(false, Ordering::SeqCst);
     ENABLE_V25_OPTIC_LOD_CACHE.store(false, Ordering::SeqCst);
@@ -1088,19 +1095,25 @@ unsafe extern "C" fn detour_jobqueue_wait_on_address(
         let spin_us = V25_SPIN_BUDGET_US.load(Ordering::Relaxed);
         if spin_us > 0 {
             let expected = unsafe { *cmp };
-            // v2.5 tunable adaptive user-mode spin before kernel sleep (default 20us vs old 60us:
-            // slashes idle worker spin CPU & laptop package power while catching fast inter-job handoffs)
-            let spin_budget = QPC_TICKS_PER_US.load(Ordering::Relaxed).saturating_mul(spin_us as i64);
+            // Tunable user-mode spin budget before WaitOnAddress kernel sleep (default 0us per V26-P0-1:
+            // WPR + F8 v3 proved spin burns ~1.24 cores with zero perceptible FPS gain and 0.02ms ReadyDelay P99).
+            let ticks_per_us = QPC_TICKS_PER_US.load(Ordering::Relaxed).max(1);
+            let spin_budget = ticks_per_us.saturating_mul(spin_us as i64);
             let start = now_qpc();
             loop {
                 for _ in 0..32 {
                     if unsafe { core::ptr::read_volatile(addr) } != expected {
+                        let elapsed_us = (now_qpc().saturating_sub(start) / ticks_per_us) as u64;
+                        STAT_V26_SPIN_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);
                         STAT_V22_SPIN_WAKES.fetch_add(1, Ordering::Relaxed);
                         return 1;
                     }
                     _mm_pause();
                 }
-                if now_qpc().saturating_sub(start) >= spin_budget {
+                let elapsed = now_qpc().saturating_sub(start);
+                if elapsed >= spin_budget {
+                    let elapsed_us = (elapsed / ticks_per_us) as u64;
+                    STAT_V26_SPIN_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);
                     break;
                 }
             }

@@ -148,7 +148,60 @@ public class RuntimeBehaviour : MonoBehaviour
         {
             if (Input.GetKey(ModConfig.ModifierKey.Value))
             {
-                if (Input.GetKeyDown(ModConfig.CycleWorkersKey.Value))
+                if (Input.GetKeyDown(ModConfig.CycleSpinUsKey.Value))
+                {
+                    int cur = ModConfig.V25JobQueueSpinUs.Value;
+                    int next = cur switch
+                    {
+                        0 => 10,
+                        10 => 20,
+                        20 => 30,
+                        30 => 60,
+                        _ => 0
+                    };
+                    ModConfig.V25JobQueueSpinUs.Value = next;
+                    ProfilerHud.NotifyToast($"[P0-1] SpinUs {cur} -> {next} us (Steal={(ModConfig.V26JobQueueStealSpinPatch.Value ? "0x7F" : "0x0A")}) | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-1] Cycled V25JobQueueSpinUs {cur} -> {next} us");
+                }
+                else if (Input.GetKeyDown(ModConfig.ToggleStealSpinKey.Value))
+                {
+                    bool next = !ModConfig.V26JobQueueStealSpinPatch.Value;
+                    ModConfig.V26JobQueueStealSpinPatch.Value = next;
+                    string lbl = next ? "0x7F (Patched)" : "0x0A (Vanilla)";
+                    ProfilerHud.NotifyToast($"[P0-1] Unity StealSpin -> {lbl} (SpinUs={ModConfig.V25JobQueueSpinUs.Value}us) | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-1] Toggled V26JobQueueStealSpinPatch -> {lbl}");
+                }
+                else if (Input.GetKeyDown(ModConfig.ToggleCoreIsoKey.Value))
+                {
+                    var next = ModConfig.V25CoreIsolationMode.Value == CoreIsolationMode.AllCores
+                        ? CoreIsolationMode.CoreIsolated
+                        : CoreIsolationMode.AllCores;
+                    ModConfig.V25CoreIsolationMode.Value = next;
+                    ProfilerHud.NotifyToast($"[P0-2] CoreIsolation -> {next} ({AffinityTuner.StatusShort}) | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-2] Toggled V25CoreIsolationMode -> {next}");
+                }
+                else if (Input.GetKeyDown(ModConfig.ToggleWindowFramesKey.Value))
+                {
+                    int next = ModConfig.WindowFrames.Value >= 600 ? 120 : 600;
+                    ModConfig.WindowFrames.Value = next;
+                    ProfilerHud.NotifyToast($"[P0-4] WindowFrames -> {next}f ({(next == 600 ? "~10s bench" : "quick")}) | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-4] Toggled WindowFrames -> {next}");
+                }
+                else if (Input.GetKeyDown(ModConfig.ToggleT2ParallelKey.Value))
+                {
+                    bool next = !ModConfig.V25M4U1ThrottleT2Parallel.Value;
+                    ModConfig.V25M4U1ThrottleT2Parallel.Value = next;
+                    ProfilerHud.NotifyToast($"[P0-3] T2ParallelAnim -> {(next ? "ON" : "OFF")} | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-3] Toggled V25M4U1ThrottleT2Parallel -> {next}");
+                }
+                else if (Input.GetKeyDown(ModConfig.ToggleNativeVisualPropKey.Value))
+                {
+                    bool next = !ModConfig.V25NativeVisualProp.Value;
+                    ModConfig.V25NativeVisualProp.Value = next;
+                    ProfilerHud.NotifyToast($"[P0-3] NativeVP(bit37) -> {(next ? "ON" : "OFF")} | Window reset");
+                    Plugin.LogSource.LogInfo($"[V26-P0-3] Toggled V25NativeVisualProp (bit 37) -> {next}");
+                }
+                else if (Input.GetKeyDown(ModConfig.CycleWorkersKey.Value))
                 {
                     int curW = ModConfig.M3bJobWorkerCount.Value;
                     int nextW = curW switch

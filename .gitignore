@@ -22,6 +22,8 @@ target/
 *.log
 logs/
 captures/
+dist/
+*.zip
 *.csv
 *.json.bak
 

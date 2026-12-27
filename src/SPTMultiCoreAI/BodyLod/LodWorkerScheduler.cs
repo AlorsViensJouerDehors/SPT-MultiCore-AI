@@ -205,6 +205,13 @@ internal static class LodWorkerScheduler
                 outp.RunArmsAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
                 outp.RunVisualPass = runT2;
             }
+            else if (finalTier == (byte)BodyLodTier.T1_MidOrOptic)
+            {
+                int phase = cam.FrameNumber + inp.StableSlot;
+                outp.RunAnimTick = 1;
+                outp.RunArmsAnimTick = (phase & 1) == 0 ? (byte)1 : (byte)0;
+                outp.RunVisualPass = 1;
+            }
             else
             {
                 outp.RunAnimTick = 1;

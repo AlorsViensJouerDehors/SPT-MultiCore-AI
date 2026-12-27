@@ -96,12 +96,13 @@ internal static class ProfilerHud
 
         if (snap != null && snap.SampleFrames > 0)
         {
+            int targetWin = ModConfig.WindowFrames.Value;
             string winStatus = HierarchicalProfiler.HasCompletedWindowForCurrentStage
-                ? $"120f READY ({HierarchicalProfiler.CurrentWindowFrameCount}/{ModConfig.WindowFrames.Value})"
-                : $"{snap.SampleFrames}/{ModConfig.WindowFrames.Value}f";
-            sb.AppendLine($"FPS: {liveFps:F1} (Win:{snap.AvgFps:F1}, 1%Low:{snap.OnePercentLowFps:F1}) | Frame: {snap.AvgFrameMs:F2}ms (P95:{snap.P95FrameMs:F2}ms) [{winStatus}]");
+                ? $"{snap.SampleFrames}f READY ({HierarchicalProfiler.CurrentWindowFrameCount}/{targetWin})"
+                : $"{snap.SampleFrames}/{targetWin}f";
+            sb.AppendLine($"FPS: {liveFps:F1} (Win:{snap.AvgFps:F1}, 1%Low:{snap.OnePercentLowFps:F1}) | Frame: {snap.AvgFrameMs:F2}ms (P95:{snap.P95FrameMs:F2}, P99:{snap.P99FrameMs:F2}) [{winStatus}]");
             lines++;
-            sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Cbt={RaidContext.CombatAiCount} | Cul={RaidContext.CulledHiddenAiCount} | {AffinityTuner.StatusShort}");
+            sb.AppendLine($"AI: Alive={RaidContext.AliveAiCount}/{RaidContext.TotalAiCount} | Vis={BodyLodController.CountT0 + BodyLodController.CountT1 + BodyLodController.CountT2} | Cbt={RaidContext.CombatAiCount} | Cul={RaidContext.CulledHiddenAiCount} | {AffinityTuner.StatusShort}");
             lines++;
             sb.AppendLine($"LOD(T0/1/2/3): {BodyLodController.CountT0}/{BodyLodController.CountT1}/{BodyLodController.CountT2}/{BodyLodController.CountT3} | AnimThr={BodyLodController.CountAnimThrottled} | Optic={(BodyLodController.IsOpticActiveNow ? "ON" : "off")} (O:{BodyLodController.CountOpticWakes}/H:{BodyLodController.CountHitWakes})");
             lines++;
@@ -115,8 +116,19 @@ internal static class ProfilerHud
                 sb.AppendLine(NativeBridge.BuildV2HudStatusLine());
                 lines++;
             }
-            sb.AppendLine($"Ledger(Base {snap.BaselineNoAiMs:F1}ms): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2} | BlackBox={snap.EstimatedNativeBlackBoxMs:F2}ms");
-            lines++;
+            if (snap.HookTier != ProfilerHookTier.Off && snap.AttachedHooks > 0)
+            {
+                string baseStr = snap.HasSceneBaseline ? $"Base {snap.BaselineNoAiMs:F1}ms, Res={snap.ResidualUnhookedMs:F2}ms" : "NoSceneBase";
+                sb.AppendLine($"Hooks({baseStr}): Brain={snap.BrainRootMs:F2} | Body={snap.BodyRootMs:F2} | MgdAI={snap.ManagedAiTotalMs:F2}ms");
+                lines++;
+            }
+            else
+            {
+                string stl = snap.StealSpinPatched ? "0x7F" : "0x0A";
+                string pose = snap.HasPlayerPose ? $"({snap.PlayerPosX:F0},{snap.PlayerPosY:F0},{snap.PlayerPosZ:F0}) Y={snap.PlayerYawDeg:F0}" : "-";
+                sb.AppendLine($"V2.6 A/B [{snap.ConfigHash}]: Spin={snap.SpinUs}us/{stl} Iso={snap.IsoMode} T2P={(snap.T2ParallelActive ? 1 : 0)} VP={(snap.NativeVisualPropActive ? 1 : 0)} | Pos={pose}");
+                lines++;
+            }
 
             if (ModConfig.HudMode.Value == HudDisplayMode.Detailed)
             {

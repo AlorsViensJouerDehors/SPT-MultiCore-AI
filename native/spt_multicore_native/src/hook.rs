@@ -9,87 +9,266 @@ use crate::win32::{
     VirtualQuery,
 };
 
-/// Executable relay/trampoline slab allocated within +/-1.5 GB of a target module so
-/// every hooked target only needs a 5-byte `E9 rel32` jump.
+/// Executable relay/trampoline slab for hooking a target module via 5-byte `E9 rel32` jumps.
+///
+/// Normally both near relays and trampolines live in a single RWX page within +/-1.81 GB of the
+/// target module. When `.NET 10` / `IL2CPP` virtual reservations completely surround a relocated
+/// module (e.g. `GameAssembly.dll` at `0x255_xxxx_xxxx`), `allocate_near_or_pe_cave` transparently
+/// falls back to split mode:
+/// - `relay_*`: verified all-zero/0xCC page-alignment slack at the end of the module's own
+///   executable section (only 16 bytes per hook, guaranteed <90 MB from every RVA!), and
+/// - `tramp_*`: normal 64-bit `VirtualAlloc(NULL, slab_size)` holding all trampolines & mid-stubs.
 pub struct RelaySlab {
-    base: usize,
-    size: usize,
-    cursor: AtomicUsize,
+    relay_base: usize,
+    relay_size: usize,
+    relay_cursor: AtomicUsize,
+    #[allow(dead_code)]
+    relay_owned: bool,
+    tramp_base: usize,
+    tramp_size: usize,
+    tramp_cursor: AtomicUsize,
+    #[allow(dead_code)]
+    tramp_owned: bool,
 }
 
 impl RelaySlab {
+    pub fn base(&self) -> usize {
+        self.relay_base
+    }
+
+    pub fn allocate_near_or_pe_cave(
+        module_base: usize,
+        target_addr: usize,
+        slab_size: usize,
+    ) -> Result<Self, &'static str> {
+        if let Ok(near) = Self::allocate_near(target_addr, slab_size) {
+            return Ok(near);
+        }
+        unsafe { Self::allocate_split_pe_cave(module_base, slab_size) }
+    }
+
     pub fn allocate_near(target_addr: usize, slab_size: usize) -> Result<Self, &'static str> {
-        const MAX_DELTA: usize = 0x6000_0000; // 1.5 GB safely within +/-2 GB rel32 range
+        // Keep every point in a <=180 MB module safely within +/-2 GB (0x7FFF_FFFF) signed rel32 range.
+        const MAX_DELTA: usize = 0x7400_0000; // ~1.81 GB from anchor
+        const MAX_VERIFY_DELTA: usize = 0x7600_0000;
         const GRANULARITY: usize = 0x10000; // Windows 64 KB allocation granularity
 
         let min_addr = target_addr.saturating_sub(MAX_DELTA).max(0x1000_0000);
         let max_addr = target_addr.saturating_add(MAX_DELTA);
 
-        let mut candidates = [0usize; 2];
-        candidates[0] = find_free_region(target_addr, max_addr, slab_size, GRANULARITY, true);
-        candidates[1] = find_free_region(min_addr, target_addr, slab_size, GRANULARITY, false);
+        // Scan ALL MEM_FREE regions ascending then descending, attempting VirtualAlloc directly
+        // inside the loop so a single TOCTOU race with IL2CPP/GC/Unity threads never aborts init.
+        if let Some(base) = try_alloc_in_range(target_addr, max_addr, target_addr, slab_size, GRANULARITY, MAX_VERIFY_DELTA, true) {
+            return Ok(Self {
+                relay_base: base,
+                relay_size: slab_size,
+                relay_cursor: AtomicUsize::new(0),
+                relay_owned: true,
+                tramp_base: base,
+                tramp_size: slab_size,
+                tramp_cursor: AtomicUsize::new(0),
+                tramp_owned: false, // shared with relay_base
+            });
+        }
+        if let Some(base) = try_alloc_in_range(min_addr, target_addr, target_addr, slab_size, GRANULARITY, MAX_VERIFY_DELTA, false) {
+            return Ok(Self {
+                relay_base: base,
+                relay_size: slab_size,
+                relay_cursor: AtomicUsize::new(0),
+                relay_owned: true,
+                tramp_base: base,
+                tramp_size: slab_size,
+                tramp_cursor: AtomicUsize::new(0),
+                tramp_owned: false,
+            });
+        }
 
-        for &addr in &candidates {
-            if addr == 0 {
-                continue;
+        Err("failed to allocate executable relay page within +/-1.8GB of target")
+    }
+
+    /// Fallback allocator when +/-1.8 GB around `module_base` has no `MEM_FREE` holes:
+    /// locates >=1024B of verified zero/0xCC page-alignment slack at the end of an executable PE
+    /// section inside `module_base` for 16B `FF 25` relays, and allocates `tramp_size` anywhere in 64-bit RAM.
+    unsafe fn allocate_split_pe_cave(module_base: usize, tramp_size: usize) -> Result<Self, &'static str> {
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        const MIN_CAVE_BYTES: usize = 1024; // holds >= 64 x 16B relays
+
+        if module_base < 0x10000 {
+            return Err("invalid module base for PE cave");
+        }
+
+        let (cave_addr, cave_len) = unsafe {
+            let dos_sig = *(module_base as *const u16);
+            if dos_sig != 0x5A4D {
+                return Err("missing MZ header");
             }
-            let p = unsafe {
-                VirtualAlloc(
-                    addr as *mut c_void,
-                    slab_size,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                )
-            };
-            if !p.is_null() {
-                let actual = p as usize;
-                let diff = actual.abs_diff(target_addr);
-                if diff <= 0x7FFF_0000 {
-                    unsafe {
-                        ptr::write_bytes(p as *mut u8, 0xCC, slab_size);
-                    }
-                    return Ok(Self {
-                        base: actual,
-                        size: slab_size,
-                        cursor: AtomicUsize::new(0),
-                    });
-                } else {
-                    unsafe {
-                        VirtualFree(p, 0, MEM_RELEASE);
+            let pe_off = *((module_base + 0x3C) as *const u32) as usize;
+            if pe_off == 0 || pe_off > 0x4000 {
+                return Err("invalid PE header offset");
+            }
+            let pe_sig = *((module_base + pe_off) as *const u32);
+            if pe_sig != 0x0000_4550 {
+                return Err("missing PE signature");
+            }
+            let num_sections = *((module_base + pe_off + 6) as *const u16) as usize;
+            let opt_hdr_size = *((module_base + pe_off + 20) as *const u16) as usize;
+            let sec_table = module_base + pe_off + 24 + opt_hdr_size;
+
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..num_sections.min(64) {
+                let sh = sec_table + i * 40;
+                let vsize = *((sh + 8) as *const u32) as usize;
+                let vaddr = *((sh + 12) as *const u32) as usize;
+                let chars = *((sh + 36) as *const u32);
+                if (chars & IMAGE_SCN_MEM_EXECUTE) == 0 || vsize == 0 {
+                    continue;
+                }
+                let raw_end = vaddr.saturating_add(vsize);
+                let aligned_start = (raw_end + 15) & !15;
+                let page_end = (raw_end + 0xFFF) & !0xFFF;
+                if page_end <= aligned_start {
+                    continue;
+                }
+                let slack = page_end - aligned_start;
+                if slack < MIN_CAVE_BYTES {
+                    continue;
+                }
+                let start_ptr = module_base + aligned_start;
+                let bytes = core::slice::from_raw_parts(start_ptr as *const u8, slack);
+                if bytes.iter().all(|&b| b == 0x00 || b == 0xCC) {
+                    if best.map_or(true, |(_, blen)| slack > blen) {
+                        best = Some((start_ptr, slack));
                     }
                 }
             }
+            best.ok_or("no verified executable PE slack cave found")?
+        };
+
+        let mut old_prot: u32 = 0;
+        let prot_ok = unsafe {
+            VirtualProtect(
+                cave_addr as *mut c_void,
+                cave_len,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_prot,
+            )
+        };
+        if prot_ok == 0 {
+            return Err("VirtualProtect failed on PE slack cave");
+        }
+        unsafe {
+            ptr::write_bytes(cave_addr as *mut u8, 0xCC, cave_len);
         }
 
-        Err("failed to allocate executable relay page within +/-2GB of target")
+        let tramp_ptr = unsafe {
+            VirtualAlloc(
+                ptr::null_mut(),
+                tramp_size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if tramp_ptr.is_null() {
+            return Err("VirtualAlloc failed for split trampoline slab");
+        }
+        unsafe {
+            ptr::write_bytes(tramp_ptr as *mut u8, 0xCC, tramp_size);
+        }
+
+        Ok(Self {
+            relay_base: cave_addr,
+            relay_size: cave_len,
+            relay_cursor: AtomicUsize::new(0),
+            relay_owned: false,
+            tramp_base: tramp_ptr as usize,
+            tramp_size,
+            tramp_cursor: AtomicUsize::new(0),
+            tramp_owned: true,
+        })
     }
 
+    #[inline]
+    pub fn is_split(&self) -> bool {
+        self.relay_base != self.tramp_base
+    }
+
+    /// Allocates from the near relay slab (guaranteed within +/-2 GB of target module).
     pub fn alloc_chunk(&self, bytes: usize) -> Result<*mut u8, &'static str> {
         let aligned = (bytes + 15) & !15;
-        let off = self.cursor.fetch_add(aligned, Ordering::SeqCst);
-        if off + aligned > self.size {
+        let off = self.relay_cursor.fetch_add(aligned, Ordering::SeqCst);
+        if off + aligned > self.relay_size {
             return Err("relay slab exhausted");
         }
-        Ok((self.base + off) as *mut u8)
+        Ok((self.relay_base + off) as *mut u8)
+    }
+
+    /// Allocates from the trampoline/mid-stub slab (shared with relay when near, or 64-bit heap when split).
+    pub fn alloc_tramp(&self, bytes: usize) -> Result<*mut u8, &'static str> {
+        if !self.is_split() {
+            return self.alloc_chunk(bytes);
+        }
+        let aligned = (bytes + 15) & !15;
+        let off = self.tramp_cursor.fetch_add(aligned, Ordering::SeqCst);
+        if off + aligned > self.tramp_size {
+            return Err("trampoline slab exhausted");
+        }
+        Ok((self.tramp_base + off) as *mut u8)
     }
 
     #[cfg(test)]
     pub fn free(self) {
-        if self.base != 0 {
+        if self.relay_owned && self.relay_base != 0 {
             unsafe {
-                VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                VirtualFree(self.relay_base as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+        if self.tramp_owned && self.tramp_base != 0 {
+            unsafe {
+                VirtualFree(self.tramp_base as *mut c_void, 0, MEM_RELEASE);
             }
         }
     }
 }
 
-fn find_free_region(
+fn try_alloc_at(addr: usize, anchor: usize, slab_size: usize, max_delta: usize) -> Option<usize> {
+    let p = unsafe {
+        VirtualAlloc(
+            addr as *mut c_void,
+            slab_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    if p.is_null() {
+        return None;
+    }
+    let actual = p as usize;
+    if actual.abs_diff(anchor) <= max_delta {
+        unsafe {
+            ptr::write_bytes(p as *mut u8, 0xCC, slab_size);
+        }
+        Some(actual)
+    } else {
+        unsafe {
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        None
+    }
+}
+
+fn try_alloc_in_range(
     range_start: usize,
     range_end: usize,
+    anchor: usize,
     need: usize,
     granularity: usize,
+    max_delta: usize,
     ascending: bool,
-) -> usize {
+) -> Option<usize> {
+    if range_end <= range_start.saturating_add(need) {
+        return None;
+    }
+
     let mut mbi = MEMORY_BASIC_INFORMATION {
         BaseAddress: ptr::null_mut(),
         AllocationBase: ptr::null_mut(),
@@ -118,9 +297,17 @@ fn find_free_region(
             let base = mbi.BaseAddress as usize;
             let region_end = base.saturating_add(mbi.RegionSize);
             if mbi.State == MEM_FREE {
-                let aligned = (base + granularity - 1) & !(granularity - 1);
-                if aligned.saturating_add(need) <= region_end && aligned < range_end {
-                    return aligned;
+                let mut cand = base.max(range_start);
+                cand = (cand + granularity - 1) & !(granularity - 1);
+                let limit = region_end.min(range_end);
+                // Try up to 4 slots within this free region in case of concurrent thread race
+                let mut tries = 0;
+                while cand.saturating_add(need) <= limit && tries < 4 {
+                    if let Some(actual) = try_alloc_at(cand, anchor, need, max_delta) {
+                        return Some(actual);
+                    }
+                    cand = cand.saturating_add(granularity);
+                    tries += 1;
                 }
             }
             if region_end <= addr {
@@ -146,10 +333,19 @@ fn find_free_region(
             let region_end = base.saturating_add(mbi.RegionSize);
             if mbi.State == MEM_FREE {
                 let top = region_end.min(range_end);
-                if top >= need {
-                    let aligned = (top - need) & !(granularity - 1);
-                    if aligned >= base && aligned >= range_start {
-                        return aligned;
+                let floor = base.max(range_start);
+                if top >= floor.saturating_add(need) {
+                    let mut cand = (top - need) & !(granularity - 1);
+                    let mut tries = 0;
+                    while cand >= floor && cand.saturating_add(need) <= top && tries < 4 {
+                        if let Some(actual) = try_alloc_at(cand, anchor, need, max_delta) {
+                            return Some(actual);
+                        }
+                        if cand < granularity {
+                            break;
+                        }
+                        cand -= granularity;
+                        tries += 1;
                     }
                 }
             }
@@ -159,7 +355,7 @@ fn find_free_region(
             addr = base;
         }
     }
-    0
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -201,9 +397,10 @@ impl InlineHook {
             return Err("prologue byte signature mismatch");
         }
 
-        let chunk = slab.alloc_chunk(64)?;
-        let relay_addr = chunk as usize;
-        let tramp_addr = relay_addr + 16;
+        let relay_ptr = slab.alloc_chunk(16)?;
+        let tramp_ptr = slab.alloc_tramp(48)?;
+        let relay_addr = relay_ptr as usize;
+        let tramp_addr = tramp_ptr as usize;
 
         let rel_delta = (relay_addr as isize) - ((target + 5) as isize);
         if rel_delta < i32::MIN as isize || rel_delta > i32::MAX as isize {
@@ -211,10 +408,11 @@ impl InlineHook {
         }
 
         unsafe {
-            write_abs_jmp(relay_addr as *mut u8, detour as u64);
-            ptr::copy_nonoverlapping(expected_prefix.as_ptr(), tramp_addr as *mut u8, len);
-            write_abs_jmp((tramp_addr + len) as *mut u8, (target + len) as u64);
-            FlushInstructionCache(GetCurrentProcess(), relay_addr as *const c_void, 64);
+            write_abs_jmp(relay_ptr, detour as u64);
+            ptr::copy_nonoverlapping(expected_prefix.as_ptr(), tramp_ptr, len);
+            write_abs_jmp(tramp_ptr.add(len), (target + len) as u64);
+            FlushInstructionCache(GetCurrentProcess(), relay_ptr as *const c_void, 16);
+            FlushInstructionCache(GetCurrentProcess(), tramp_ptr as *const c_void, 48);
         }
 
         let mut patch = [0x90u8; 16];
@@ -256,7 +454,7 @@ impl InlineHook {
             return Err("replace byte signature mismatch");
         }
 
-        let chunk = slab.alloc_chunk(32)?;
+        let chunk = slab.alloc_chunk(16)?;
         let relay_addr = chunk as usize;
         let rel_delta = (relay_addr as isize) - ((target + 5) as isize);
         if rel_delta < i32::MIN as isize || rel_delta > i32::MAX as isize {
@@ -265,7 +463,7 @@ impl InlineHook {
 
         unsafe {
             write_abs_jmp(relay_addr as *mut u8, detour as u64);
-            FlushInstructionCache(GetCurrentProcess(), relay_addr as *const c_void, 32);
+            FlushInstructionCache(GetCurrentProcess(), relay_addr as *const c_void, 16);
         }
 
         let mut patch = [0x90u8; 16];
@@ -338,18 +536,35 @@ impl MidStubHook {
         }
 
         let chunk_sz = (stub_code.len() + 15) & !15;
-        let chunk = slab.alloc_chunk(chunk_sz)?;
-        let stub_addr = chunk as usize;
-
-        let rel_delta = (stub_addr as isize) - ((target + 5) as isize);
-        if rel_delta < i32::MIN as isize || rel_delta > i32::MAX as isize {
-            return Err("mid-stub out of rel32 range");
-        }
+        let stub_ptr = slab.alloc_tramp(chunk_sz)?;
+        let stub_addr = stub_ptr as usize;
 
         unsafe {
-            ptr::copy_nonoverlapping(stub_code.as_ptr(), chunk, stub_code.len());
-            FlushInstructionCache(GetCurrentProcess(), chunk as *const c_void, chunk_sz);
+            ptr::copy_nonoverlapping(stub_code.as_ptr(), stub_ptr, stub_code.len());
+            FlushInstructionCache(GetCurrentProcess(), stub_ptr as *const c_void, chunk_sz);
         }
+
+        // If stub_ptr is already within +/-2 GB, jump directly to it; otherwise bounce through
+        // a transparent 14B `FF 25` near relay (preserves all registers & RFLAGS).
+        let direct_delta = (stub_addr as isize) - ((target + 5) as isize);
+        let rel_delta = if !slab.is_split()
+            && direct_delta >= i32::MIN as isize
+            && direct_delta <= i32::MAX as isize
+        {
+            direct_delta
+        } else {
+            let relay_ptr = slab.alloc_chunk(16)?;
+            let relay_addr = relay_ptr as usize;
+            let rdelta = (relay_addr as isize) - ((target + 5) as isize);
+            if rdelta < i32::MIN as isize || rdelta > i32::MAX as isize {
+                return Err("mid-stub relay out of rel32 range");
+            }
+            unsafe {
+                write_abs_jmp(relay_ptr, stub_addr as u64);
+                FlushInstructionCache(GetCurrentProcess(), relay_ptr as *const c_void, 16);
+            }
+            rdelta
+        };
 
         let mut patch = [0x90u8; 16];
         patch[0] = 0xE9;
@@ -706,5 +921,89 @@ mod tests {
         assert_eq!(f(15), 125);
 
         slab.free();
+    }
+
+    #[test]
+    fn test_split_relay_and_tramp_roundtrip() {
+        static SPLIT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+        static SPLIT_ENABLE: AtomicBool = AtomicBool::new(true);
+
+        unsafe extern "C" fn split_detour(x: i32) -> i32 {
+            let orig: extern "C" fn(i32) -> i32 =
+                unsafe { core::mem::transmute(SPLIT_TRAMP.load(Ordering::Acquire)) };
+            orig(x) + 1000
+        }
+
+        // Allocate two separate slabs to exercise the exact split-relay (PE cave + 64-bit tramp) path!
+        let near_mem = unsafe {
+            VirtualAlloc(ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        let far_mem = unsafe {
+            VirtualAlloc(ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(near_mem, 0);
+        assert_ne!(far_mem, 0);
+
+        let slab = RelaySlab {
+            relay_base: near_mem + 256,
+            relay_size: 2048,
+            relay_cursor: AtomicUsize::new(0),
+            relay_owned: false,
+            tramp_base: far_mem,
+            tramp_size: 4096,
+            tramp_cursor: AtomicUsize::new(0),
+            tramp_owned: true,
+        };
+        assert!(slab.is_split());
+
+        // Place target function inside near_mem[0..32]
+        let code = near_mem as *mut u8;
+        let bytes: [u8; 11] = [
+            0x89, 0xC8,                   // mov eax, ecx
+            0x83, 0xC0, 0x05,             // add eax, 5
+            0x05, 0x32, 0x00, 0x00, 0x00, // add eax, 50
+            0xC3,                         // ret
+        ];
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
+            FlushInstructionCache(GetCurrentProcess(), code as *const c_void, 32);
+        }
+        let f: extern "C" fn(i32) -> i32 = unsafe { core::mem::transmute(code) };
+        assert_eq!(f(10), 65);
+
+        // 1) Split InlineHook roundtrip
+        let mut h = unsafe {
+            InlineHook::install(&slab, code as usize, split_detour as *const () as usize, &bytes[..5])
+                .expect("split inline hook")
+        };
+        SPLIT_TRAMP.store(h.trampoline, Ordering::Release);
+        assert_eq!(f(10), 1065);
+        unsafe { h.uninstall() };
+        assert_eq!(f(10), 65);
+
+        // 2) Split MidStubHook roundtrip (bounces through 14B FF 25 near relay -> far stub)
+        let mut sb = StubBuilder::new();
+        sb.emit_mov_rax_u64(&SPLIT_ENABLE as *const AtomicBool as u64);
+        sb.push(&[0x80, 0x38, 0x00, 0x74, 0x00]); // cmp byte [rax], 0; je orig
+        let je_orig = sb.pos() - 1;
+        // enabled: add eax, 200; jmp ret
+        sb.push(&[0x89, 0xC8, 0x83, 0xC0, 0x05]); // re-compute eax = ecx + 5 (since rax was clobbered)
+        sb.push(&[0x05, 0xC8, 0x00, 0x00, 0x00]); // add eax, 200
+        sb.emit_abs_jmp((code as usize + 10) as u64);
+        let orig_lbl = sb.pos();
+        sb.patch_rel8(je_orig, orig_lbl);
+        sb.push(&[0x89, 0xC8, 0x83, 0xC0, 0x05, 0x05, 0x32, 0x00, 0x00, 0x00]);
+        sb.emit_abs_jmp((code as usize + 10) as u64);
+
+        let mut mid = unsafe {
+            MidStubHook::install(&slab, code as usize + 5, &bytes[5..10], sb.as_slice())
+                .expect("split mid stub")
+        };
+        assert_eq!(f(10), 215);
+        unsafe { mid.uninstall() };
+        assert_eq!(f(10), 65);
+
+        slab.free();
+        unsafe { VirtualFree(near_mem as *mut c_void, 0, MEM_RELEASE) };
     }
 }

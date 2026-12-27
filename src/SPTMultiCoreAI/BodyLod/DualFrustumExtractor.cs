@@ -88,6 +88,61 @@ internal static class DualFrustumExtractor
         _wasOpticActive = false;
     }
 
+    /// <summary>
+    /// Lightweight main-thread snapshot of player position, camera yaw (deg), and PiP optic active state.
+    /// Safe to call even when M1b BodyLod is disabled (e.g., Stage=Off A/B baselines).
+    /// </summary>
+    internal static bool TrySamplePlayerPoseAndOptic(
+        EFT.Player mainPlayer,
+        out Vector3 pos,
+        out float yawDeg,
+        out bool opticActive)
+    {
+        pos = default;
+        yawDeg = 0f;
+        opticActive = false;
+        try
+        {
+            if (mainPlayer != null)
+            {
+                pos = mainPlayer.Position;
+                var tr = mainPlayer.Transform;
+                if (tr != null) yawDeg = tr.eulerAngles.y;
+            }
+
+            var camMgr = CameraManager.Instance;
+            if (camMgr != null)
+            {
+                var mainCam = camMgr.Camera;
+                if (mainCam != null && mainCam.enabled)
+                {
+                    var ctr = mainCam.transform;
+                    if (ctr != null)
+                    {
+                        yawDeg = ctr.eulerAngles.y;
+                        if (mainPlayer == null) pos = ctr.position;
+                    }
+                }
+
+                var opticMgr = camMgr.OpticCameraManager;
+                if (opticMgr != null && opticMgr.CurrentOpticSight != null)
+                {
+                    var opticCam = opticMgr.Camera;
+                    if (opticCam != null && opticCam.enabled)
+                    {
+                        opticActive = true;
+                    }
+                }
+            }
+
+            return mainPlayer != null || camMgr != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static CameraSnapshot Capture(Vector3 fallbackMainPlayerPos, int frameNumber, float realtimeNow)
     {
         var snap = new CameraSnapshot

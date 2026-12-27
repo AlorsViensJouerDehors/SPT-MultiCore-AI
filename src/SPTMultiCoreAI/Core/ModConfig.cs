@@ -81,6 +81,7 @@ internal static class ModConfig
     // 2. Profiler (F8 / HUD)
     internal static ConfigEntry<ProfilerHookTier> HookTier;
     internal static ConfigEntry<float> BaselineNoAiFrameMs;
+    internal static ConfigEntry<string> MapBaselineNoAiMs;
     internal static ConfigEntry<int> WindowFrames;
     internal static ConfigEntry<int> AutoLogEveryNWindows;
 
@@ -96,6 +97,12 @@ internal static class ModConfig
     internal static ConfigEntry<KeyCode> CycleM1StageKey;
     internal static ConfigEntry<KeyCode> ModifierKey;
     internal static ConfigEntry<KeyCode> CycleWorkersKey;
+    internal static ConfigEntry<KeyCode> CycleSpinUsKey;
+    internal static ConfigEntry<KeyCode> ToggleStealSpinKey;
+    internal static ConfigEntry<KeyCode> ToggleCoreIsoKey;
+    internal static ConfigEntry<KeyCode> ToggleWindowFramesKey;
+    internal static ConfigEntry<KeyCode> ToggleT2ParallelKey;
+    internal static ConfigEntry<KeyCode> ToggleNativeVisualPropKey;
 
     // 6. M1a / M3b: CPU Affinity & Job Workers
     internal static ConfigEntry<bool> M1aEnable;
@@ -172,14 +179,17 @@ internal static class ModConfig
     internal static ConfigEntry<bool> V22JobQueueSpin;
     internal static ConfigEntry<bool> V22CullFlagsAvx2;
 
-    // 11. V2.5: Engine, Topology, SceneIk, Lights & PiP Optic
+    // 11. V2.5 / V2.6: Engine, Topology, SceneIk, Lights & PiP Optic
     internal static ConfigEntry<bool> V25MetaXrStaticThrottle;
     internal static ConfigEntry<bool> V25LodSmartCombatCull;
     internal static ConfigEntry<bool> V25P302ThrottleT3ArmsAnim;
+    internal static ConfigEntry<bool> V26ThrottleT1ArmsAnim;
     internal static ConfigEntry<bool> V25M4U1ThrottleT2Parallel;
+    internal static ConfigEntry<bool> V25NativeVisualProp;
     internal static ConfigEntry<bool> V25P401SceneIkDirect;
     internal static ConfigEntry<CoreIsolationMode> V25CoreIsolationMode;
     internal static ConfigEntry<int> V25JobQueueSpinUs;
+    internal static ConfigEntry<bool> V26JobQueueStealSpinPatch;
     internal static ConfigEntry<bool> V25LightCullOpt;
     internal static ConfigEntry<bool> V25OpticLodCache;
     internal static ConfigEntry<OpticShadowMode> V25OpticShadowMode;
@@ -251,6 +261,70 @@ internal static class ModConfig
         return Path.Combine(BepInEx.Paths.GameRootPath, "SPT-MultiCore-AI", "logs");
     }
 
+    /// <summary>
+    /// Looks up a per-scene measured 0-AI baseline frame time (ms) from MapBaselineNoAiMs
+    /// (format: "SceneA=7.40;SceneB=9.50"). Returns false if no measured baseline exists for this scene.
+    /// </summary>
+    internal static bool TryGetSceneBaselineNoAiMs(string sceneName, out double baselineMs)
+    {
+        baselineMs = 0.0;
+        if (string.IsNullOrWhiteSpace(sceneName)) return false;
+        string raw = MapBaselineNoAiMs?.Value;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string[] parts = raw.Split(new[] { ';', ',', '\n', '\r' }, System.StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            int eq = parts[i].IndexOf('=');
+            if (eq <= 0 || eq >= parts[i].Length - 1) continue;
+            string key = parts[i].Substring(0, eq).Trim();
+            if (!key.Equals(sceneName, System.StringComparison.OrdinalIgnoreCase)) continue;
+
+            string valStr = parts[i].Substring(eq + 1).Trim();
+            if (double.TryParse(valStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed) &&
+                parsed > 0.5 && parsed < 200.0)
+            {
+                baselineMs = parsed;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Deterministic 8-hex-char FNV-1a hash of the active performance-affecting configuration
+    /// so every F8 report and profiler_history_v3.csv row can be grouped cleanly for A/B comparison.
+    /// </summary>
+    internal static string ComputeConfigHash()
+    {
+        string sig = string.Concat(
+            "v=", Plugin.PluginVersion,
+            "|act=", RuntimeActive.Value ? "1" : "0",
+            "|stg=", (int)M1Stage.Value,
+            "|w=", BodyLod.AffinityTuner.CurrentJobWorkerCount,
+            "|iso=", (int)V25CoreIsolationMode.Value,
+            "|flags=", Native.NativeBridge.ActiveFlags.ToString("X10"),
+            "|spin=", V25JobQueueSpinUs.Value,
+            "|stl=", V26JobQueueStealSpinPatch.Value ? "1" : "0",
+            "|t2p=", V25M4U1ThrottleT2Parallel.Value ? "1" : "0",
+            "|t1a=", V26ThrottleT1ArmsAnim.Value ? "1" : "0",
+            "|vp=", V25NativeVisualProp.Value ? "1" : "0",
+            "|smrt=", V25LodSmartCombatCull.Value ? "1" : "0",
+            "|arms=", V25P302ThrottleT3ArmsAnim.Value ? "1" : "0",
+            "|oshd=", (int)V25OpticShadowMode.Value,
+            "|gshd=", (int)V25GlobalShadowMode.Value,
+            "|casc=", (int)V25ShadowCascadeMode.Value,
+            "|lshd=", (int)V25LootShadowMode.Value);
+
+        uint h = 2166136261u;
+        for (int i = 0; i < sig.Length; i++)
+        {
+            h ^= sig[i];
+            h *= 16777619u;
+        }
+        return h.ToString("X8");
+    }
+
     internal static void Bind(ConfigFile config)
     {
         string defaultLogsDir = ResolveDefaultLogsDir();
@@ -272,7 +346,7 @@ internal static class ModConfig
             "1. General",
             "ReportOutputDir",
             defaultLogsDir,
-            "120帧 F8 性能报告与 CSV 输出目录（默认写入项目 SPT-MultiCore-AI\\logs）");
+            "F8 性能报告与 CSV 输出目录（默认写入项目 SPT-MultiCore-AI\\logs）");
 
         // === 2. Profiler (F8 / HUD) ===
         HookTier = config.Bind(
@@ -284,18 +358,24 @@ internal static class ModConfig
         BaselineNoAiFrameMs = config.Bind(
             "2. Profiler (F8 / HUD)",
             "BaselineNoAiFrameMs",
-            7.4f,
+            0f,
             new ConfigDescription(
-                "0-AI 基线帧耗时 (ms)，用于闭环估算 Native C++ 黑盒耗时",
-                new AcceptableValueRange<float>(1.0f, 30.0f)));
+                "[v2.6 已废弃] 请改用 MapBaselineNoAiMs 按地图填写 0-AI 实测基线（避免跨地图误导）",
+                new AcceptableValueRange<float>(0.0f, 30.0f)));
+
+        MapBaselineNoAiMs = config.Bind(
+            "2. Profiler (F8 / HUD)",
+            "MapBaselineNoAiMs",
+            "",
+            "v2.6 按地图记录的 0-AI 实测基线帧耗时 (ms)，格式示例：Shopping_Scripts=7.40;custom_Scripts=9.50（留空或未匹配当前地图时不显示基线差值）");
 
         WindowFrames = config.Bind(
             "2. Profiler (F8 / HUD)",
             "WindowFrames",
             120,
             new ConfigDescription(
-                "每多少帧汇总一次统计窗口（默认 120 帧）",
-                new AcceptableValueRange<int>(30, 600)));
+                "每多少帧汇总一次统计窗口（默认 120 帧；支持 600 帧 ≈ 10s 固定点位基准，局内可按 RightAlt+F8 在 120/600 间即时切换）",
+                new AcceptableValueRange<int>(30, 1200)));
 
         AutoLogEveryNWindows = config.Bind(
             "2. Profiler (F8 / HUD)",
@@ -341,7 +421,7 @@ internal static class ModConfig
             "4. Hotkeys",
             "DumpReportKey",
             KeyCode.F8,
-            "立即导出当前 120 帧闭环 Profiler 报告（Markdown + CSV）至 ReportOutputDir");
+            "立即导出当前窗口 Profiler 报告 v3（Markdown + profiler_history_v3.csv）至 ReportOutputDir");
 
         CycleM1StageKey = config.Bind(
             "4. Hotkeys",
@@ -353,13 +433,49 @@ internal static class ModConfig
             "4. Hotkeys",
             "ModifierKey",
             KeyCode.RightAlt,
-            "组合功能键修饰键（配合 CycleWorkersKey 切换 JobWorkerCount）");
+            "组合功能键修饰键（配合 F5/F6/F7/F8/F9/F10/F11 进行局内同点位 A/B 热切换）");
 
         CycleWorkersKey = config.Bind(
             "4. Hotkeys",
             "CycleWorkersKey",
             KeyCode.F10,
             "组合键 [ModifierKey + 此键] 局内实时循环切换 JobWorkerCount（7 -> 6 -> 8 -> 11 -> 15）");
+
+        CycleSpinUsKey = config.Bind(
+            "4. Hotkeys",
+            "CycleSpinUsKey",
+            KeyCode.F5,
+            "组合键 [ModifierKey + 此键] 局内实时循环 V25JobQueueSpinUs（0 -> 10 -> 20 -> 30 -> 60 us，V26-P0-1 自旋阶梯 A/B）");
+
+        ToggleStealSpinKey = config.Bind(
+            "4. Hotkeys",
+            "ToggleStealSpinKey",
+            KeyCode.F6,
+            "组合键 [ModifierKey + 此键] 局内实时切换 Unity JobQueue::Steal 0x0A(原版) / 0x7F(补丁)（V26-P0-1）");
+
+        ToggleCoreIsoKey = config.Bind(
+            "4. Hotkeys",
+            "ToggleCoreIsoKey",
+            KeyCode.F7,
+            "组合键 [ModifierKey + 此键] 局内实时切换核调度策略 AllCores / CoreIsolated（V26-P0-2）");
+
+        ToggleWindowFramesKey = config.Bind(
+            "4. Hotkeys",
+            "ToggleWindowFramesKey",
+            KeyCode.F8,
+            "组合键 [ModifierKey + 此键] 局内实时切换 F8 采样窗口 120 帧 <-> 600 帧（约 10s，V26-P0-4/P0-5）");
+
+        ToggleT2ParallelKey = config.Bind(
+            "4. Hotkeys",
+            "ToggleT2ParallelKey",
+            KeyCode.F9,
+            "组合键 [ModifierKey + 此键] 局内实时切换 V25M4U1ThrottleT2Parallel 开关（V26-P0-3 单开关 A/B）");
+
+        ToggleNativeVisualPropKey = config.Bind(
+            "4. Hotkeys",
+            "ToggleNativeVisualPropKey",
+            KeyCode.F11,
+            "组合键 [ModifierKey + 此键] 局内实时切换 bit 37 原生 VisualPass/PropUpdate 节流开关（V26-P0-3 单开关 A/B）");
 
         // === 6. M1a / M3b: CPU Affinity & Job Workers ===
         M1aEnable = config.Bind(
@@ -582,8 +698,8 @@ internal static class ModConfig
         M4G1cHostilityIntervalMs = config.Bind(
             "9. M4 (Rust Native v1)",
             "M4G1cHostilityIntervalMs",
-            250,
-            new ConfigDescription("M4-G1c 阵营敌对稳态刷新间隔 (ms)（v2.1 默认 250ms = 4Hz + 交火/死亡/刷人 0 帧立即刷新，0=100%每帧原版）", new AcceptableValueRange<int>(0, 500)));
+            1000,
+            new ConfigDescription("M4-G1c 阵营敌对稳态刷新间隔 (ms)（v2.6.1 默认 1000ms = 1Hz + 刷人/死亡/交火首枪 0 帧立即刷新，消除 1.8%~2.3% 主线程常驻重算开销；0=100%每帧原版）", new AcceptableValueRange<int>(0, 2000)));
 
         // === 10. V2: Verified Zero-Side-Effect BSG + Unity Native Takeovers ===
         V2Enable = config.Bind(
@@ -767,11 +883,23 @@ internal static class ModConfig
             true,
             "v2.5.1 P3-02 [M4-U1 扩展]: 将 T2/T3 远距与离屏 AI 的 ArmsAnimator 同步纳入 Rust M4-U1 8 核并行过滤表（T2/T3 早已剥离 Arms 掩码，消灭 85Hz 手臂 PlayableGraph 空转，开镜/近距/受击 0 帧恢复）");
 
+        V26ThrottleT1ArmsAnim = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V26ThrottleT1ArmsAnim",
+            true,
+            "v2.6.1 [M4-U1 中距交火减负]: 对 T1（30~80m 可见 AI）仅将不可见的第一人称 ArmsAnimator 纳入 Rust M4-U1 8 核并行 2 帧步长（可见第三人称躯干动画保持 100% 满帧丝滑，进入 T0 近距或受击 0 帧恢复）");
+
         V25M4U1ThrottleT2Parallel = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",
             "V25M4U1ThrottleT2Parallel",
             true,
             "v2.5.1 [M4-U1 户外图突破]: 在 M4/V2 档位让 T2（>80m 非开镜远距可见 AI）躯干动画走 Rust M4-U1 8 核并行步长（默认 stride=2，约 30~40Hz 精确累时补偿），大幅削减户外图动画等待与骨骼 SyncTransforms 压力，开镜/近距/受击 0 帧满帧恢复");
+
+        V25NativeVisualProp = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25NativeVisualProp",
+            true,
+            "v2.5.1 [bit 37 原生 VisualPass/PropUpdate]: 用 Rust 零桥接钩子接管 T3 AI 的 Player.VisualPass / PropUpdate 错峰跳过（可配合 RightAlt+F11 做 V26-P0-3 单开关 A/B 验证）");
 
         V25P401SceneIkDirect = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",
@@ -783,15 +911,21 @@ internal static class ModConfig
             "11. V2.5 (Engine, Topology & PiP)",
             "V25CoreIsolationMode",
             CoreIsolationMode.AllCores,
-            "v2.5.1 [调度策略]: AllCores=默认全逻辑核自由调度（实测零 ReadyDelay 卡顿且避开 C0 驱动中断，8C/16T 最佳）；CoreIsolated=避开 C0 中断核的软隔离优选（不再硬钉单核，仅推荐双 CCD / 混合核手动 A/B 对比）");
+            "v2.5.1 [调度策略]: AllCores=默认全逻辑核自由调度（待 V26-P0-2 固定点位 A/B 验证）；CoreIsolated=避开 C0 中断核的软隔离优选（不再硬钉单核，局内可用 RightAlt+F7 热切换对比）");
 
         V25JobQueueSpinUs = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",
             "V25JobQueueSpinUs",
-            60,
+            0,
             new ConfigDescription(
-                "v2.5.1 [v2.2-U1 自旋微秒数]: JobWorker 进内核休眠前的用户态自旋预算 (us)。实测甜点 60us（54% 自旋唤醒率、低上下文切换，且 45W i7-11800H 稳态仅 35W 不撞功耗墙；0=关闭 WaitOnAddress 前自旋）",
+                "v2.6.1 [V26-P0-1 定版默认值 0]: JobWorker 进内核休眠前的 Rust 用户态自旋预算 (us)。实测证明 60us 白烧 ~1.24 核且无帧数收益，0us 时直接卸载 WaitOnAddress 补丁零开销且主线程 ReadyDelay P99=0.02ms（仍可用 RightAlt+F5 热切换复测）",
                 new AcceptableValueRange<int>(0, 100)));
+
+        V26JobQueueStealSpinPatch = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V26JobQueueStealSpinPatch",
+            false,
+            "v2.6.1 [V26-P0-1 定版默认值 false]: Unity JobQueue::Steal 自旋上限补丁（false=原版 0x0A 消除剩余 ~0.53 核空转；true=0x7F 补丁态；仍可用 RightAlt+F6 热切换复测）");
 
         V25LightCullOpt = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",

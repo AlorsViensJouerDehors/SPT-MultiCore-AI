@@ -109,6 +109,8 @@ internal struct NativeStatsSnapshot
     public ulong V25OpticLodSkipped;
     public ulong V25VisualSkipped;
     public ulong V25PropSkipped;
+    // v2.6 counters
+    public ulong V26SpinTotalUs;
 }
 
 /// <summary>
@@ -158,6 +160,7 @@ internal static class NativeBridge
     internal const ulong BitV25LightCullOpt = 1UL << 35;
     internal const ulong BitV25OpticLodCache = 1UL << 36;
     internal const ulong BitV25NativeVisualProp = 1UL << 37;
+    internal const ulong BitV26JobQueueStealSpin = 1UL << 38;
 
     internal const byte SkipFlagVisual = 1 << 0;
     internal const byte SkipFlagProp = 1 << 1;
@@ -188,6 +191,8 @@ internal static class NativeBridge
     private delegate void VoidDelegate();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void GetStatsDelegate(out NativeStatsSnapshot stats);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void GetInitDiagDelegate(out IntPtr upBase, out IntPtr gaBase, out IntPtr upSlab, out IntPtr gaSlab);
 
     private static IntPtr _libHandle;
     private static InitDelegate _fnInit;
@@ -209,6 +214,7 @@ internal static class NativeBridge
     private static VoidDelegate _fnResetRaidCaches;
     private static VoidDelegate _fnResetStats;
     private static GetStatsDelegate _fnGetStats;
+    private static GetInitDiagDelegate _fnGetInitDiag;
     private static VoidDelegate _fnShutdown;
 
     // Strong managed root for P2-07a persistent NavMeshPath (never collected by IL2CPP GC)
@@ -268,14 +274,21 @@ internal static class NativeBridge
             _fnResetRaidCaches = Bind<VoidDelegate>("m4_reset_raid_caches");
             _fnResetStats = Bind<VoidDelegate>("m4_reset_stats");
             _fnGetStats = Bind<GetStatsDelegate>("m4_get_stats");
+            _fnGetInitDiag = Bind<GetInitDiagDelegate>("m4_get_init_diag");
             _fnShutdown = Bind<VoidDelegate>("m4_shutdown");
 
             InstalledMask = _fnInit();
             IsLoaded = true;
 
+            _fnGetInitDiag(out IntPtr upBase, out IntPtr gaBase, out IntPtr upSlab, out IntPtr gaSlab);
             int installedBits = System.Numerics.BitOperations.PopCount(InstalledMask);
             Plugin.LogSource.LogInfo(
-                $"[Native v2.5.1] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X10} ({installedBits}/38 hooks verified)");
+                $"[Native v{Plugin.PluginVersion}] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X10} ({installedBits}/39 hooks verified) | UP=0x{upBase.ToInt64():X}(slab=0x{upSlab.ToInt64():X}) GA=0x{gaBase.ToInt64():X}(slab=0x{gaSlab.ToInt64():X})");
+            if (installedBits < 39)
+            {
+                Plugin.LogSource.LogWarning(
+                    $"[Native v{Plugin.PluginVersion}] Partial hook attach ({installedBits}/39)! Check UP/GA slab addresses above.");
+            }
 
             ApplyCurrentPolicy("Init");
             return true;
@@ -303,7 +316,7 @@ internal static class NativeBridge
         uint hostilityMs = 0;
         uint groundAgeMs = (uint)Math.Clamp(ModConfig.M4G1aGroundCacheMaxAgeMs.Value, 15, 200);
 
-        if (ModConfig.IsM1cActive && HasBit(BitV25NativeVisualProp))
+        if (ModConfig.IsM1cActive && ModConfig.V25NativeVisualProp.Value && HasBit(BitV25NativeVisualProp))
         {
             flags |= BitV25NativeVisualProp;
         }
@@ -319,7 +332,7 @@ internal static class NativeBridge
             if (ModConfig.M4G1cHostilityRust.Value && HasBit(BitG1cHostility))
             {
                 flags |= BitG1cHostility;
-                hostilityMs = (uint)Math.Clamp(ModConfig.M4G1cHostilityIntervalMs.Value, 0, 500);
+                hostilityMs = (uint)Math.Clamp(ModConfig.M4G1cHostilityIntervalMs.Value, 0, 2000);
             }
         }
 
@@ -350,6 +363,7 @@ internal static class NativeBridge
             if (ModConfig.V21FarHealthStamina4Hz.Value && HasBit(BitV21FarHealthStamina4Hz)) flags |= BitV21FarHealthStamina4Hz;
             if (ModConfig.V21MalfunctionCache.Value && HasBit(BitV21MalfunctionCache)) flags |= BitV21MalfunctionCache;
             if (ModConfig.V22JobQueueSpin.Value && HasBit(BitV22JobQueueSpin)) flags |= BitV22JobQueueSpin;
+            if (ModConfig.V26JobQueueStealSpinPatch.Value && HasBit(BitV26JobQueueStealSpin)) flags |= BitV26JobQueueStealSpin;
             if (ModConfig.V22CullFlagsAvx2.Value && HasBit(BitV22CullFlagsAvx2)) flags |= BitV22CullFlagsAvx2;
             if (ModConfig.V25MetaXrStaticThrottle.Value && HasBit(BitV25MetaXrStatic)) flags |= BitV25MetaXrStatic;
             if (ModConfig.V25P401SceneIkDirect.Value && HasBit(BitV25SceneIkDirect)) flags |= BitV25SceneIkDirect;
@@ -603,6 +617,7 @@ internal static class NativeBridge
         double syncPct = s.P101SyncTotal > 0 ? s.P101SyncSkipped * 100.0 / s.P101SyncTotal : 0.0;
         ulong spinTot = s.V22SpinWakes + s.V22SpinSleeps;
         double spinHit = spinTot > 0 ? s.V22SpinWakes * 100.0 / spinTot : 0.0;
-        return $"V2: Sync={syncPct:F0}% CC={s.P102CcRaySkipped} Phy={s.P105ExtHits + s.P105CcHits} | v2.1 Aim={s.V21SetAimSkipped} Dep={s.V21DepenetrationSkipped} HS={s.V21HealthStaminaSkipped} | v2.5 Spin={spinHit:F0}% MXR={s.V25MetaXrSkipped} IK={s.V25SceneIkDirect} LtC={s.V25LightCacheHits}/{s.V25LightFastPasses} OLod={s.V25OpticLodSkipped}";
+        string stl = (ActiveFlags & BitV26JobQueueStealSpin) != 0 ? "0x7F" : "0x0A";
+        return $"V2: Sync={syncPct:F0}% CC={s.P102CcRaySkipped} Phy={s.P105ExtHits + s.P105CcHits} | Spin={ModConfig.V25JobQueueSpinUs.Value}us/{stl}({spinHit:F0}%,{s.V26SpinTotalUs / 1000.0:F0}ms) | MXR={s.V25MetaXrSkipped} IK={s.V25SceneIkDirect} LtC={s.V25LightCacheHits}/{s.V25LightFastPasses} OLod={s.V25OpticLodSkipped}";
     }
 }

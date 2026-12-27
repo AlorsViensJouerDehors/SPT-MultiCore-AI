@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="SPT-MultiCore-AI" Copyright="SPT-MultiCore-AI" Company="SPT-MultiCore-AI">
+  <Profiles>
+    <!-- High-throughput System Collector in FileMode: 128 x 1024KB = 128MB ring to eliminate buffer drops -->
+    <SystemCollector Id="SptSystemCollector" Name="SPT_MultiCore_System_Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="128" />
+    </SystemCollector>
+
+    <!-- Standard CPU + CSwitch/ReadyThread scheduling + SampledProfile-only stacks (10x smaller & lower overhead than built-in CPU, NO .NET Rundown tail!) -->
+    <SystemProvider Id="SptCpuProvider">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="IdealProcessor" />
+        <Keyword Value="Loader" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+        <Keyword Value="ThreadPriority" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile" />
+      </Stacks>
+    </SystemProvider>
+
+    <!-- Extended provider adding ReadyThread stacks + FileIO/HardFaults for WPR-D / stall-waker forensics -->
+    <SystemProvider Id="SptCpuWaitIoProvider">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="DiskIO" />
+        <Keyword Value="FileIO" />
+        <Keyword Value="FileIOInit" />
+        <Keyword Value="HardFaults" />
+        <Keyword Value="IdealProcessor" />
+        <Keyword Value="Loader" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+        <Keyword Value="ThreadPriority" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile" />
+        <Stack Value="ReadyThread" />
+      </Stacks>
+    </SystemProvider>
+
+    <Profile Id="SptCpuProfile.Verbose.File" Name="SptCpuProfile" Description="SPT-MultiCore-AI low-overhead CPU + CSwitch profile (SampledProfile stacks only, no .NET Rundown tail)" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SptSystemCollector">
+          <SystemProviderId Value="SptCpuProvider" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="SptCpuWaitIoProfile.Verbose.File" Name="SptCpuWaitIoProfile" Description="SPT-MultiCore-AI CPU + ReadyThread stacks + FileIO/HardFault profile (WPR-D / stall forensics)" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SptSystemCollector">
+          <SystemProviderId Value="SptCpuWaitIoProvider" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

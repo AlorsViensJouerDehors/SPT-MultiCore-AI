@@ -21,14 +21,16 @@ internal sealed class ProfilerSnapshot
     public double P99FrameMs;
     public double AvgFps;
     public double OnePercentLowFps;
+    public double WindowDurationSec;
 
     // Closed-loop ledger (ms/frame, strictly non-overlapping roots)
+    public bool HasSceneBaseline;
     public double BaselineNoAiMs;
-    public double TotalAiOverheadMs;
+    public double DeltaVsBaselineMs;
     public double BrainRootMs;
     public double BodyRootMs;
     public double ManagedAiTotalMs;
-    public double EstimatedNativeBlackBoxMs;
+    public double ResidualUnhookedMs;
     public double BrainUnattributedMs;
     public double BodyUnattributedMs;
     public double WorldSubsystemsTotalMs;
@@ -44,12 +46,32 @@ internal sealed class ProfilerSnapshot
     public double AvgPausedAi;
     public double AvgCulledAi;
 
-    // M1 state summary captured with window
+    // M1 state summary & V2.6 A/B metadata captured with window
     public string M1StageTag;
+    public string ConfigHash;
+    public ulong ActiveFlags;
+    public int SpinUs;
+    public bool StealSpinPatched;
+    public CoreIsolationMode IsoMode;
+    public bool T2ParallelActive;
+    public bool NativeVisualPropActive;
     public double AvgT0;
     public double AvgT1;
     public double AvgT2;
     public double AvgT3;
+    public double AvgVisibleAi;
+    public double OpticActiveFraction;
+    public bool OpticActiveNow;
+    public bool HasPlayerPose;
+    public float PlayerPosX;
+    public float PlayerPosY;
+    public float PlayerPosZ;
+    public float PlayerYawDeg;
+
+    // Per-window native spin deltas
+    public ulong WindowSpinWakes;
+    public ulong WindowSpinSleeps;
+    public ulong WindowSpinTotalUs;
 }
 
 internal static class HierarchicalProfiler
@@ -91,6 +113,11 @@ internal static class HierarchicalProfiler
     private static long _windowT1Sum;
     private static long _windowT2Sum;
     private static long _windowT3Sum;
+    private static long _windowOpticActiveFrames;
+    private static double _windowFrameMsSum;
+    private static ulong _windowStartSpinWakes;
+    private static ulong _windowStartSpinSleeps;
+    private static ulong _windowStartSpinTotalUs;
     private static int _windowFrameCount;
     private static int _completedWindowCount;
 
@@ -103,7 +130,7 @@ internal static class HierarchicalProfiler
     internal static bool HasCompletedWindowForCurrentStage =>
         LatestCompletedSnapshot != null &&
         LatestCompletedSnapshot.SampleFrames > 0 &&
-        LatestCompletedSnapshot.M1StageTag == ModConfig.ActiveM1SummaryTag();
+        LatestCompletedSnapshot.ConfigHash == ModConfig.ComputeConfigHash();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static long Begin(ProfileSlot slot, bool isRoot, bool isBrain)
@@ -202,6 +229,21 @@ internal static class HierarchicalProfiler
         _windowT1Sum = 0;
         _windowT2Sum = 0;
         _windowT3Sum = 0;
+        _windowOpticActiveFrames = 0;
+        _windowFrameMsSum = 0.0;
+        if (Native.NativeBridge.IsLoaded)
+        {
+            var ns = Native.NativeBridge.GetStats();
+            _windowStartSpinWakes = ns.V22SpinWakes;
+            _windowStartSpinSleeps = ns.V22SpinSleeps;
+            _windowStartSpinTotalUs = ns.V26SpinTotalUs;
+        }
+        else
+        {
+            _windowStartSpinWakes = 0;
+            _windowStartSpinSleeps = 0;
+            _windowStartSpinTotalUs = 0;
+        }
         _windowFrameCount = 0;
         if (clearCompletedSnapshot)
         {
@@ -220,10 +262,11 @@ internal static class HierarchicalProfiler
 
         LiveSmoothFrameMs += (frameMs - LiveSmoothFrameMs) * 0.1;
 
-        int targetWindow = Math.Clamp(ModConfig.WindowFrames.Value, 30, 600);
+        int targetWindow = Math.Clamp(ModConfig.WindowFrames.Value, 30, 1200);
         EnsureWindowCapacity(targetWindow);
 
         _windowFrameMs[_windowFrameCount] = frameMs;
+        _windowFrameMsSum += frameMs;
         for (int i = 0; i < SlotCount; i++)
         {
             _windowSlotTicks[i] += _frameSlotTicks[i];
@@ -241,6 +284,10 @@ internal static class HierarchicalProfiler
         _windowT1Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT1;
         _windowT2Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT2;
         _windowT3Sum += SPTMultiCoreAI.BodyLod.BodyLodController.CountT3;
+        if (SPTMultiCoreAI.BodyLod.BodyLodController.IsOpticActiveNow)
+        {
+            _windowOpticActiveFrames++;
+        }
         _windowFrameCount++;
 
         ClearFrameState();
@@ -276,6 +323,10 @@ internal static class HierarchicalProfiler
     private static ProfilerSnapshot BuildSnapshotFromCurrentWindow()
     {
         int n = _windowFrameCount;
+        bool hasBaseline = ModConfig.TryGetSceneBaselineNoAiMs(RaidContext.ActiveSceneName, out double sceneBaselineMs);
+        bool hasPose = SPTMultiCoreAI.BodyLod.DualFrustumExtractor.TrySamplePlayerPoseAndOptic(
+            RaidContext.MainPlayer, out var playerPos, out float playerYaw, out bool opticNow);
+
         var snap = new ProfilerSnapshot
         {
             CapturedAtUtc = DateTime.UtcNow,
@@ -284,10 +335,33 @@ internal static class HierarchicalProfiler
             AttachedHooks = ProfilerPatches.AttachedCount,
             AttemptedHooks = ProfilerPatches.TotalAttemptedCount,
             SampleFrames = n,
-            BaselineNoAiMs = ModConfig.BaselineNoAiFrameMs.Value,
+            WindowDurationSec = _windowFrameMsSum / 1000.0,
+            HasSceneBaseline = hasBaseline,
+            BaselineNoAiMs = hasBaseline ? sceneBaselineMs : 0.0,
+            ConfigHash = ModConfig.ComputeConfigHash(),
+            ActiveFlags = Native.NativeBridge.ActiveFlags,
+            SpinUs = ModConfig.V25JobQueueSpinUs.Value,
+            StealSpinPatched = (Native.NativeBridge.ActiveFlags & Native.NativeBridge.BitV26JobQueueStealSpin) != 0,
+            IsoMode = ModConfig.V25CoreIsolationMode.Value,
+            T2ParallelActive = ModConfig.IsM4Active && ModConfig.V25M4U1ThrottleT2Parallel.Value,
+            NativeVisualPropActive = Native.NativeBridge.IsNativeVisualPropActiveNow,
+            OpticActiveNow = opticNow || SPTMultiCoreAI.BodyLod.BodyLodController.IsOpticActiveNow,
+            HasPlayerPose = hasPose,
+            PlayerPosX = playerPos.x,
+            PlayerPosY = playerPos.y,
+            PlayerPosZ = playerPos.z,
+            PlayerYawDeg = playerYaw,
             SlotAvgMs = new double[SlotCount],
             SlotAvgCalls = new double[SlotCount]
         };
+
+        if (Native.NativeBridge.IsLoaded)
+        {
+            var ns = Native.NativeBridge.GetStats();
+            snap.WindowSpinWakes = ns.V22SpinWakes >= _windowStartSpinWakes ? ns.V22SpinWakes - _windowStartSpinWakes : ns.V22SpinWakes;
+            snap.WindowSpinSleeps = ns.V22SpinSleeps >= _windowStartSpinSleeps ? ns.V22SpinSleeps - _windowStartSpinSleeps : ns.V22SpinSleeps;
+            snap.WindowSpinTotalUs = ns.V26SpinTotalUs >= _windowStartSpinTotalUs ? ns.V26SpinTotalUs - _windowStartSpinTotalUs : ns.V26SpinTotalUs;
+        }
 
         if (n <= 0)
         {
@@ -332,8 +406,8 @@ internal static class HierarchicalProfiler
         snap.BrainRootMs = _windowBrainRootTicks * _ticksToMs * invN;
         snap.BodyRootMs = _windowBodyRootTicks * _ticksToMs * invN;
         snap.ManagedAiTotalMs = _windowTotalRootTicks * _ticksToMs * invN;
-        snap.TotalAiOverheadMs = snap.AvgFrameMs - snap.BaselineNoAiMs;
-        snap.EstimatedNativeBlackBoxMs = snap.TotalAiOverheadMs - snap.ManagedAiTotalMs;
+        snap.DeltaVsBaselineMs = snap.HasSceneBaseline ? (snap.AvgFrameMs - snap.BaselineNoAiMs) : 0.0;
+        snap.ResidualUnhookedMs = snap.HasSceneBaseline ? (snap.DeltaVsBaselineMs - snap.ManagedAiTotalMs) : 0.0;
 
         // Direct children sum for unattributed residual visibility
         double directBrainChildren =
@@ -377,6 +451,8 @@ internal static class HierarchicalProfiler
         snap.AvgT1 = _windowT1Sum * invN;
         snap.AvgT2 = _windowT2Sum * invN;
         snap.AvgT3 = _windowT3Sum * invN;
+        snap.AvgVisibleAi = snap.AvgT0 + snap.AvgT1 + snap.AvgT2;
+        snap.OpticActiveFraction = _windowOpticActiveFrames * invN;
 
         return snap;
     }
@@ -415,13 +491,12 @@ internal static class HierarchicalProfiler
 
     private static void LogCompactWindowSummary(ProfilerSnapshot s)
     {
+        string stl = s.StealSpinPatched ? "0x7F" : "0x0A";
         Plugin.LogSource.LogInfo(
-            $"[Profiler {s.SampleFrames}f | {s.M1StageTag} | {s.SceneName} | AI:{s.AvgAliveAi:F1} (Cbt:{s.AvgCombatAi:F1},LOD:{s.AvgT0:F0}/{s.AvgT1:F0}/{s.AvgT2:F0}/{s.AvgT3:F0})] " +
-            $"FPS:{s.AvgFps:F1} (1%Low:{s.OnePercentLowFps:F1}) | Frame:{s.AvgFrameMs:F2}ms (P95:{s.P95FrameMs:F2}ms) | " +
-            $"Brain:{s.BrainRootMs:F2}ms (Task:{s.SlotAvgMs[(int)ProfileSlot.Brain_AITaskManager]:F2}, Manual:{s.SlotAvgMs[(int)ProfileSlot.Brain_UpdateManual]:F2}, Core:{s.SlotAvgMs[(int)ProfileSlot.Brain_AICoreController]:F2}) | " +
-            $"Body:{s.BodyRootMs:F2}ms (Late:{s.SlotAvgMs[(int)ProfileSlot.Body_LateUpdate]:F2} [Vis:{s.SlotAvgMs[(int)ProfileSlot.Body_VisualPass]:F2}, DlyMv:{s.SlotAvgMs[(int)ProfileSlot.Body_DelayedMove]:F2}], " +
-            $"ManUpd:{s.SlotAvgMs[(int)ProfileSlot.Body_ManualUpdate]:F2}, Arms:{s.SlotAvgMs[(int)ProfileSlot.Body_ArmsUpdate]:F2}) | " +
-            $"World:{s.WorldSubsystemsTotalMs:F2}ms (MainP:{s.SlotAvgMs[(int)ProfileSlot.World_MainPlayer]:F2}, GPUCull:{s.SlotAvgMs[(int)ProfileSlot.World_GPUCulling]:F2}, Light:{s.SlotAvgMs[(int)ProfileSlot.World_Lighting]:F2}, Sky:{s.SlotAvgMs[(int)ProfileSlot.World_SkyWeather]:F2}, Cam:{s.SlotAvgMs[(int)ProfileSlot.World_CameraOptic]:F2}, Post:{s.SlotAvgMs[(int)ProfileSlot.World_PostFx]:F2}) | " +
-            $"ManagedAI:{s.ManagedAiTotalMs:F2}ms | BlackBox:{s.EstimatedNativeBlackBoxMs:F2}ms | Calls/f:{s.TotalHookCallsPerFrame:F0}");
+            $"[Profiler {s.SampleFrames}f/{s.WindowDurationSec:F1}s | {s.M1StageTag} | Hash={s.ConfigHash} | {s.SceneName} | " +
+            $"AI:{s.AvgAliveAi:F1} (Vis:{s.AvgVisibleAi:F1}, Cbt:{s.AvgCombatAi:F1}, LOD:{s.AvgT0:F0}/{s.AvgT1:F0}/{s.AvgT2:F0}/{s.AvgT3:F0})] " +
+            $"FPS:{s.AvgFps:F1} (1%Low:{s.OnePercentLowFps:F1}) | Frame:{s.AvgFrameMs:F2}ms (P50:{s.P50FrameMs:F2}, P95:{s.P95FrameMs:F2}, P99:{s.P99FrameMs:F2}) | " +
+            $"Spin:{s.SpinUs}us/{stl}({s.WindowSpinTotalUs / 1000.0:F1}ms) | Iso:{s.IsoMode} | Optic:{(s.OpticActiveFraction > 0.01 || s.OpticActiveNow ? $"{s.OpticActiveFraction * 100.0:F0}%" : "OFF")} | " +
+            $"Pos:({s.PlayerPosX:F1},{s.PlayerPosY:F1},{s.PlayerPosZ:F1}) Yaw:{s.PlayerYawDeg:F0}");
     }
 }

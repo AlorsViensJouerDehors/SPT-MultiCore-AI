@@ -19,6 +19,8 @@ use win32::get_module_base;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static mut UP_SLAB: Option<RelaySlab> = None;
 static mut GA_SLAB: Option<RelaySlab> = None;
+static mut UP_BASE_DIAG: usize = 0;
+static mut GA_BASE_DIAG: usize = 0;
 static mut INSTALLED_MASK: u64 = 0;
 
 /// Unified 64-bit feature bitmask (identical between `m4_init()` installed mask and `m4_set_flags()`):
@@ -53,13 +55,14 @@ static mut INSTALLED_MASK: u64 = 0;
 ///   bit 28: V2.1-DEP SimpleCC.ResolveUnityDepenetrationBug T2/T3 far AI skip (GA!0x1D0E8F0)
 ///   bit 29: V2.1-HS  HealthControllerUpdate + Physical.Update T2/T3 non-combat AI 4Hz delta-accum
 ///   bit 30: V2.1-MLF MalfunctionLayer.ShallUseNow 150ms no-jam cache (GA!0x1577AD0)
-///   bit 31: V2.2-U1  UnityPlayer JobQueue Two-Stage Adaptive Spin-before-Sleep (UP!0x14DCAB2 + 0x14DCB36)
+///   bit 31: V2.2-U1  UnityPlayer JobQueue WaitOnAddress User-Mode Spin Detour (UP!0x14DCB36)
 ///   bit 32: V2.2-U2  UnityPlayer Camera.Cull 90k-Renderer Flag 32-Wide AVX2 Scan (UP!0x1470390)
 ///   bit 33: V2.5-MXR MetaXRAcousticGeometry.LateUpdate 4Hz Static Building Throttle (GA!0x4447EA0)
 ///   bit 34: V2.5-IK  SceneIk Direct Native Transform Writeback (GA!0x0F85F20 + GA!0x0FE0970)
 ///   bit 35: V2.5-LTC LightManager::CullLights Inlined Filter + Prefetch + Same-Frame Active Cache (UP!0x1479670)
 ///   bit 36: V2.5-OLD LODGroupManager::CalculateLODs PiP OpticCamera 20Hz Cache (UP!0x12E9490)
 ///   bit 37: V2.5-VP  Zero-Bridge Rust Player.VisualPass + Player.PropUpdate Skip (GA!0x25B6BF0 + GA!0x25B9490)
+///   bit 38: V2.6-STL UnityPlayer JobQueue::Steal 0x0A->0x7F Spin Limit Patch (UP!0x14DCAB2)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NativeStatsSnapshot {
@@ -131,6 +134,8 @@ pub struct NativeStatsSnapshot {
     pub v25_optic_lod_skipped: u64,
     pub v25_visual_skipped: u64,
     pub v25_prop_skipped: u64,
+    // v2.6 counters
+    pub v26_spin_total_us: u64,
 }
 
 static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -147,19 +152,24 @@ pub extern "C" fn m4_init() -> u64 {
 
     let up_base = get_module_base("UnityPlayer.dll");
     let ga_base = get_module_base("GameAssembly.dll");
+    unsafe {
+        UP_BASE_DIAG = up_base;
+        GA_BASE_DIAG = ga_base;
+    }
     bsg_common::GA_BASE.store(ga_base, Ordering::SeqCst);
 
     let mut mask: u64 = 0;
 
     if up_base != 0 {
-        if let Ok(slab) = RelaySlab::allocate_near(up_base + 0x100_0000, 16384) {
+        if let Ok(slab) = RelaySlab::allocate_near_or_pe_cave(up_base, up_base + 0x100_0000, 16384) {
             mask |= unsafe { unity_hooks::install_all(up_base, &slab) };
             unsafe { UP_SLAB = Some(slab) };
         }
     }
 
     if ga_base != 0 {
-        if let Ok(slab) = RelaySlab::allocate_near(ga_base + 0x100_0000, 16384) {
+        // Primary: +/-1.81GB near slab; Fallback: verified PE executable slack cave + 64-bit tramp slab.
+        if let Ok(slab) = RelaySlab::allocate_near_or_pe_cave(ga_base, ga_base + 0x300_0000, 16384) {
             mask |= unsafe { bsg_physics::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_render::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_ai_audio::install_all(ga_base, &slab) };
@@ -170,6 +180,21 @@ pub extern "C" fn m4_init() -> u64 {
 
     unsafe { INSTALLED_MASK = mask };
     mask
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_get_init_diag(
+    out_up_base: *mut usize,
+    out_ga_base: *mut usize,
+    out_up_slab: *mut usize,
+    out_ga_slab: *mut usize,
+) {
+    unsafe {
+        if !out_up_base.is_null() { *out_up_base = UP_BASE_DIAG; }
+        if !out_ga_base.is_null() { *out_ga_base = GA_BASE_DIAG; }
+        if !out_up_slab.is_null() { *out_up_slab = UP_SLAB.as_ref().map_or(0, |s| s.base()); }
+        if !out_ga_slab.is_null() { *out_ga_slab = GA_SLAB.as_ref().map_or(0, |s| s.base()); }
+    }
 }
 
 /// Enables/disables individual M4 + V2 native features cleanly at runtime (Main Thread).
@@ -233,8 +258,9 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
     bsg_ai_audio::ENABLE_V21_FAR_HEALTH_STAMINA.store(bit(29), Ordering::SeqCst);
     bsg_ai_audio::ENABLE_V21_MALFUNCTION_CACHE.store(bit(30), Ordering::SeqCst);
 
-    // v2.2 UnityPlayer engine-core features
+    // v2.2 / v2.6 UnityPlayer engine-core features
     unity_hooks::ENABLE_V22_JOBQUEUE_SPIN.store(bit(31), Ordering::SeqCst);
+    unity_hooks::ENABLE_V26_JOBQUEUE_STEAL_SPIN.store(bit(38), Ordering::SeqCst);
     unity_hooks::ENABLE_V22_CULL_FLAGS_AVX2.store(bit(32), Ordering::SeqCst);
 
     // v2.5 features
@@ -308,6 +334,9 @@ pub extern "C" fn m4_set_bsg_params(hostility_interval_ms: u32, ground_max_age_m
 #[unsafe(no_mangle)]
 pub extern "C" fn m4_set_spin_us(spin_us: u32) {
     unity_hooks::V25_SPIN_BUDGET_US.store(spin_us.min(200), Ordering::Relaxed);
+    if INITIALIZED.load(Ordering::SeqCst) {
+        unsafe { unity_hooks::sync_v22_jobqueue_spin_patches() };
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -407,6 +436,7 @@ pub extern "C" fn m4_reset_stats() {
     unity_hooks::STAT_P101_SYNC_SKIPPED.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V22_SPIN_WAKES.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V22_SPIN_SLEEPS.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V26_SPIN_TOTAL_US.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V22_CULL_BATCHES.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V22_CULL_AVX2_SCANNED.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V25_LIGHT_FAST_PASSES.store(0, Ordering::Relaxed);
@@ -525,6 +555,7 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             v25_optic_lod_skipped: unity_hooks::STAT_V25_OPTIC_LOD_SKIPPED.load(Ordering::Relaxed),
             v25_visual_skipped: bsg_lod_visual::STAT_V25_VISUAL_SKIPPED.load(Ordering::Relaxed),
             v25_prop_skipped: bsg_lod_visual::STAT_V25_PROP_SKIPPED.load(Ordering::Relaxed),
+            v26_spin_total_us: unity_hooks::STAT_V26_SPIN_TOTAL_US.load(Ordering::Relaxed),
         };
     }
 }

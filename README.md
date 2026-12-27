@@ -1,94 +1,99 @@
 # SPT-MultiCore-AI (`v2.6.1`)
 
-面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的纯运行时 BepInEx 6 IL2CPP (`.NET 10`) + **零依赖 Rust 原生伴生 DLL (`SPTMultiCoreAI_Native.dll`)** 多核与单线程帧时间深度优化插件。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-- **零游戏核心文件修改**：全部 **39 项**原生 Inline Hook / Mid-Stub / 原子字节补丁均带启动字节签名校验，支持局内无损热切回原版，退出自动完整复原。
-- **100% 免疫 Windows ASLR / `.NET 10` 虚拟内存挤压**：`v2.6.1` 新增双区分离中继回退（当 `GameAssembly.dll` 被重定位到低地址堆区且周围 `largest free block = 0 KB` 时，自动验证并使用 `GameAssembly.dll` 自身可执行段尾部的全零页对齐余量存放 16B `FF 25` 中继，彻底杜绝偶发漏钩）。
-- **100% 满血高灵动 AI 大脑**：零大脑降频、零视觉射线延迟、零友伤/行为阉割，完整兼容 SAIN。
-- **零每帧 Harmony 过桥税**：日常生产态（`HookTier=Off` + `HudMode=Hidden`）全 Mod 仅挂 **2 个极罕见事件 Harmony 钩子**（`ApplyShot` 受击唤醒、`OnDead` 死亡还原）+ 亲和性/战利品生成守卫；`VisualPass` / `PropUpdate` 及全部物理/AI/渲染/引擎热路径均由零桥接 Rust 原生接管。
+A pure-runtime multi-core and single-thread frame-time optimization plugin for **Escape from Tarkov `1.3.5.1.48982` (Unity `6000.5.7f1` / IL2CPP) + SPT `5.0.0`**, built on BepInEx 6 IL2CPP (`.NET 10`) with a **zero-dependency Rust native companion DLL (`SPTMultiCoreAI_Native.dll`)**.
 
----
-
-## `v2.6.1` 更新亮点（对比 `v2.2.0`）
-
-### 1. 引擎底层与架构加固（`v2.5` → `v2.6.1`）
-- **ASLR 免疫双区分离中继（`v2.6.1`）**：彻底解决 Windows 11 + BepInEx 6 `.NET 10` 进程虚拟内存扩张（>100 GB）导致 `GameAssembly.dll` 周围无空闲页、`GA_SLAB` 分配失败的问题，实测在 `largest free block = 0 KB` 环境下稳稳点亮 **`39/39 hooks verified`**。
-- **JobQueue 双层自旋实证拆测与默认关闭（V26-P0-1）**：将 Unity `JobQueue::Steal`（`0x0A -> 0x7F`）拆为独立 bit 38，WPR + F8 v3 实测证实原 `60 us` 自旋与 `0x7F` 补丁白烧 **~1.77 核**且无可见帧数收益；`v2.6.1` 默认改为 **`V25JobQueueSpinUs = 0` + `V26JobQueueStealSpinPatch = false`**（`0 us` 时直接卸载补丁零开销，主线程 `ReadyDelay P99 = 0.02 ms`，大幅降低笔记本发热与功耗）。
-- **交火/全程敌对重算优化（`v2.6.1`）**：为 `ApplyShot` 命中标脏增加 100 ms 连射防抖（首枪仍 0 帧刷新，连射不再击穿全图缓存），并将稳态兜底间隔从 250 ms（4 Hz）调至 **1000 ms（1 Hz）**，大幅削减 `BotGroupHostility` 在主线程的 `1.8%~2.3%` 常驻开销。
-- **户外图与中远距动画减负（`v2.5.1` + `v2.6.1`）**：
-  - `V25M4U1ThrottleT2Parallel`：远距可见 T2 AI 躯干动画纳入 Rust M4-U1 8 核并行步长；
-  - `V25P302ThrottleT3ArmsAnim` + `V26ThrottleT1ArmsAnim`：将 AI 永远不会向玩家渲染的第一人称 `ArmsAnimator` 纳入 M4-U1 并行过滤（T1 步长 2、T2/T3 步长 4，第三人称可见躯干动画 T0/T1 保持 100% 满帧丝滑，近距/开镜/受击 0 帧唤醒）；
-  - `V25LodSmartCombatCull`：修复远距屏外/墙后 AI 互殴时误升 T0/T1 导致的户外图 LOD 坍塌；
-  - **bit 37 原生 `VisualPass` / `PropUpdate`**：彻底迁移至零桥接 Rust，消除最后两个每帧 Harmony 钩子。
-- **渲染、灯光、开镜与声学（`v2.5`）**：
-  - **bit 33 `MetaXRAcousticGeometry.LateUpdate` 4 Hz 静态建筑节流**：消除街区等大地图上千栋静态墙体每帧空查 `transform.hasChanged`；
-  - **bit 34 `SceneIk` 原生原地写回（P4-01b）**：可见角色 ≤48 时跳过每帧多次 `TransformAccessArray` 重建与微任务 Job 往返；
-  - **bit 35 `LightManager::CullLights` 加速**：内联过滤 + 两级软件预取 + 同帧活跃灯紧凑缓存供 PiP 副相机秒扫；
-  - **bit 36 PiP 高倍镜 `OpticCamera` LOD 20 Hz 缓存**：变倍或移动 ≥0.5 m 时 0 帧刷新，跳过 70%~75% 副相机重复全图 LODGroup 计算；
-  - **可选画质取舍开关（默认全 `Vanilla` 零画质改动）**：`V25OpticShadowMode`、`V25GlobalShadowMode`、`V25ShadowCascadeMode`、`V25LootShadowMode`（`P3-08` 地面小件关阴影，排除尸体）。
-
-### 2. 测量与诊断工具链（`v2.6`）
-- **F8 报告 v3 + `profiler_history_v3.csv`**：`HookTier=Off` 自动省略全零表，移除误导性硬编码基线改用按地图 `MapBaselineNoAiMs`，支持 600 帧（~10 s）窗口，新增 `PluginVersion, ConfigHash, SpinUs, StealSpinPatch, IsoMode, VisibleAI, OpticActive, PlayerPos, PlayerYaw, P99Ms, SpinTotalUs` 等全量 A/B 列。
-- **开箱即用 WPR 性能抓包与分析器**：根目录提供 [WPR_Tool.bat](WPR_Tool.bat)（自动管理员提权 + 声音提示 + [tools/eft_cpu.wprp](tools/eft_cpu.wprp) 根治内置 WPR 23 秒 `.NET Rundown` 断栈尾巴 + [tools/EtlAnalyzer/](tools/EtlAnalyzer/) 自动输出 AI 友好 Markdown 报告），Native Release 开启 `debug = "line-tables-only"` + 自动随插件部署 `SPTMultiCoreAI_Native.pdb`。
+- **Zero game-file modification**: all **39** native inline hooks / mid-stubs / atomic byte patches are guarded by startup byte-signature checks, support lossless in-raid hot-switching back to vanilla, and are fully restored on exit.
+- **100% immune to Windows ASLR / `.NET 10` virtual memory crowding (`v2.6.1`)**: features a split relay/trampoline fallback (`allocate_near_or_pe_cave`). Even when `.NET 10 CoreCLR` + `IL2CPP` reserve >100 GB around a relocated `GameAssembly.dll` leaving **`largest free block = 0 KB`**, it verifies and uses the all-zero page-alignment slack at the end of `GameAssembly.dll`'s executable section for 16B `FF 25` relays and places all trampolines/mid-stubs in regular 64-bit memory — guaranteeing **`39/39 hooks verified`**.
+- **Full-strength, high-agility AI brains**: zero brain throttling, zero vision-raycast delay, zero friendly-fire/behavior castration, fully SAIN-compatible.
+- **Zero per-frame Harmony bridge tax**: in daily production mode (`HookTier=Off` + `HudMode=Hidden`), `VisualPass` / `PropUpdate` and all physics/AI/render/engine hot paths run in zero-bridge Rust native code, leaving only **2 rare-event Harmony hooks** (`ApplyShot`, `OnDead`) plus affinity & loot-spawn guards.
 
 ---
 
-## 历史实测基准（立交桥 `Shopping_Mall_Scripts` 30 AI 同机位四档热切）
+## What's New in `v2.6.1` (since `v2.2.0`)
 
-> i7-11800H 8C/16T + RTX 3060 Laptop，**30 全活跃 AI**，`HookTier=Off`，32 秒内连续 `Insert` 热切四档：
-> **`Off` 原版 `48.3 FPS (20.69 ms, 1% Low 41.6)` → `M1c` `65.7 FPS (15.22 ms)` → `M4_v1` `73.7 FPS (13.58 ms)` → `V2_Full` `86.2 FPS (11.60 ms, 1% Low 68.7)`**
-> — 较原版提升 **`+78.4%`**，1% Low 提升 **`+65.1%`**，单帧耗时降低 **`-9.09 ms (-43.9%)`**；`v2.2.0` 长局达 **`96.0 FPS` / `1% Low 79.6`**。`v2.6.1` 在海关等重户外图上进一步释放主线程并消除 1.77 核空转，GPU 利用率显著回升。
+### 1. Engine, Combat & Outdoor Optimization (`v2.5` → `v2.6.1`)
+- **ASLR-proof split PE-cave relay (`v2.6.1`)**: eliminates intermittent partial-hook startup (`10/39`) when `GameAssembly.dll` relocates into low 64-bit heap space (`0x1F1...` / `0x255...`) with zero nearby free pages.
+- **Empirical JobQueue spin teardown & default OFF (`V26-P0-1`)**: splits Unity `JobQueue::Steal` (`0x0A -> 0x7F`) into independent bit 38. WPR + F8 v3 testing proved the old `60 us` spin + `0x7F` patch burned **~1.77 full logical cores** for zero perceptible FPS gain; `v2.6.1` sets **`V25JobQueueSpinUs = 0`** (auto-disables the `WaitOnAddress` patch with zero overhead) and **`V26JobQueueStealSpinPatch = false`** (vanilla `0x0A`), keeping main-thread `ReadyDelay P99 = 0.02 ms` while sharply cutting laptop heat and power draw.
+- **Combat `BotGroupHostility` relief (`v2.6.1`)**: adds 100 ms full-auto burst coalescing to `ApplyShot` dirty triggers (first hit still refreshes in **0 frames**) and raises steady-state fallback interval from `250 ms` (4 Hz) to **`1000 ms` (1 Hz)**, slashing `BotGroupHostility`'s `1.8%~2.3%` main-thread cost by ~4x.
+- **Outdoor & mid/far AI animation offload (`v2.5.1` + `v2.6.1`)**:
+  - `V25M4U1ThrottleT2Parallel`: feeds far-visible T2 AI body animators into the Rust M4-U1 8-core parallel stride;
+  - `V25P302ThrottleT3ArmsAnim` + `V26ThrottleT1ArmsAnim`: feeds invisible AI first-person `ArmsAnimator` into M4-U1 parallel throttling (T1 stride 2, T2/T3 stride 4) while keeping visible third-person T0/T1 body animation at 100% full frame rate with 0-frame wake on close range/optic/hit;
+  - `V25LodSmartCombatCull`: prevents far offscreen/occluded AI fighting other bots from collapsing outdoor LOD tiers;
+  - **bit 37 native `VisualPass` / `PropUpdate`**: moved into zero-bridge Rust (`0` per-frame Harmony hooks).
+- **Rendering, lighting, PiP optics & acoustics (`v2.5`)**:
+  - **bit 33 `MetaXRAcousticGeometry.LateUpdate` 4 Hz static building throttle**;
+  - **bit 34 `SceneIk` direct native transform writeback (`P4-01b`)**;
+  - **bit 35 `LightManager::CullLights` fast filter + 2-stage prefetch + same-frame active cache**;
+  - **bit 36 PiP `OpticCamera` `LODGroupManager::CalculateLODs` 20 Hz cache** (0-frame refresh on zoom or >=0.5 m move);
+  - **Optional visual-tradeoff switches (all default `Vanilla` = zero visual change)**: `V25OpticShadowMode`, `V25GlobalShadowMode`, `V25ShadowCascadeMode`, `V25LootShadowMode` (`P3-08` small loot shadows off, corpses excluded).
+
+### 2. Telemetry, WPR & Benchmark Toolchain (`v2.6`)
+- **F8 Report v3 + `profiler_history_v3.csv`**: omits the 40-row all-zero table when `HookTier=Off`, replaces the misleading hardcoded baseline with per-scene `MapBaselineNoAiMs`, supports 600-frame (~10 s) windows, and logs `PluginVersion, ConfigHash, SpinUs, StealSpinPatch, IsoMode, VisibleAI, OpticActive, PlayerPos, PlayerYaw, P99Ms, SpinTotalUs`.
+- **One-click WPR capture & analyzer**: double-click [WPR_Tool.bat](WPR_Tool.bat) (auto-UAC elevation + audio cues + custom [tools/eft_cpu.wprp](tools/eft_cpu.wprp) eliminating the 23 s `.NET Rundown` stack-loss tail + [tools/EtlAnalyzer/](tools/EtlAnalyzer/) producing AI-ready Markdown reports with full Rust PDB function symbols).
 
 ---
 
-## 安装方式（社区发布包）
+## Installation (Release Package)
 
-1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.1-SPT5.0.0-EFT1.3.5.1.48982.zip`；
-2. 将压缩包内的 `BepInEx` 文件夹直接解压覆盖到 **EscapeFromTarkov.exe 所在的游戏根目录**；
-3. 确认存在以下文件：
+1. Download `SPT-MultiCore-AI-v2.6.1-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
+2. Extract the `BepInEx` folder directly into your **EFT root directory** (next to `EscapeFromTarkov.exe`);
+3. Verify the files are in place:
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI_Native.dll`
-   - （可选调试符号：`SPTMultiCoreAI.pdb`、`SPTMultiCoreAI_Native.pdb`）
-4. 启动游戏即可生效，默认即开启 `V2_Full` 全量零画质损失优化。
+   - (Optional PDB symbols for WPR profiling: `SPTMultiCoreAI.pdb`, `SPTMultiCoreAI_Native.pdb`)
+4. Launch the game — `V2_Full` zero-visual-loss optimization is active by default.
 
-> **从旧版本升级注意**：若此前使用过 `v2.5.x`，建议在游戏内按 `F12`（或编辑 `BepInEx\config\com.spt.multicoreai.cfg`）确认 `V25JobQueueSpinUs = 0`、`V26JobQueueStealSpinPatch = false`、`M4G1cHostilityIntervalMs = 1000`，以享受到 `v2.6.1` 的零空转省电与交火减负优化。
+> **Upgrading from `v2.5.x`**: open `F12` (ConfigurationManager) or edit `BepInEx\config\com.spt.multicoreai.cfg` to ensure `V25JobQueueSpinUs = 0`, `V26JobQueueStealSpinPatch = false`, and `M4G1cHostilityIntervalMs = 1000` so old saved values don't override the new `v2.6.1` defaults.
 
 ---
 
-## 局内热键（`BepInEx\config\com.spt.multicoreai.cfg`）
+## Historical Benchmark Reference (Interchange 30 AI, 4-tier hot-switch)
 
-| 快捷键 | 功能 |
+> i7-11800H 8C/16T + RTX 3060 Laptop, **30 active AI**, `HookTier=Off`, 4 tiers hot-switched via `Insert` at the exact same spot:
+> **`Off` vanilla `48.3 FPS (20.69 ms, 1% Low 41.6)` → `M1c` `65.7 FPS` → `M4_v1` `73.7 FPS` → `V2_Full` `86.2 FPS (11.60 ms, 1% Low 68.7)`** (+78.4% FPS, +65.1% 1% Low; `v2.2.0` reached `96.0 FPS / 1% Low 79.6`). `v2.6.1` further lifts outdoor main-thread pressure and eliminates ~1.77 cores of idle spin waste, restoring full GPU utilization.
+
+---
+
+## In-Raid Hotkeys (`BepInEx\config\com.spt.multicoreai.cfg`)
+
+| Hotkey | Action |
 | :--- | :--- |
-| `Insert` | 在 `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `Off` 之间无损实时热切 |
-| `F6` | 循环切换 HUD 显示模式（默认 `Hidden` 零 IMGUI 开销；可切 `Compact` / `Detailed`） |
-| `F7` | 全局暂停 / 恢复插件 |
-| `F8` | 导出当前窗口性能报告 v3（Markdown + `profiler_history_v3.csv`）至 `SPT-MultiCore-AI\logs\` |
-| `RightAlt + F8` | 局内切换 F8 采样窗口：`120 帧 <-> 600 帧`（约 10 s 固定点位基准） |
-| `RightAlt + F5 / F6` | 局内独立热切两层自旋：`V25JobQueueSpinUs`（`0/10/20/30/60`）与 `StealSpin`（`0x0A/0x7F`） |
-| `RightAlt + F7` | 局内热切核调度策略：`AllCores <-> CoreIsolated` |
-| `RightAlt + F9 / F11` | 局内单开关 A/B：`T2Parallel` / `bit 37 NativeVP` |
-| `RightAlt + F10` | 局内循环切换 `JobWorkerCount`（`7 -> 6 -> 8 -> 11 -> 15`） |
-| `F12` | BepInEx ConfigurationManager，可单独调节任意开关与可选阴影/小件取舍项 |
+| `Insert` | Lossless cycle: `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `Off` |
+| `F6` | Cycle HUD mode (`Hidden` default / `Compact` / `Detailed`) |
+| `F7` | Pause / resume plugin |
+| `F8` | Export Profiler Report v3 (Markdown + `profiler_history_v3.csv`) to `SPT-MultiCore-AI\logs\` |
+| `RightAlt + F8` | Toggle F8 window size: `120f <-> 600f` (~10 s benchmark window) |
+| `RightAlt + F5 / F6` | Hot-toggle `V25JobQueueSpinUs` (`0/10/20/30/60`) and `StealSpin` (`0x0A/0x7F`) |
+| `RightAlt + F7` | Hot-toggle `AllCores <-> CoreIsolated` |
+| `RightAlt + F9 / F11` | Single-switch A/B for `T2Parallel` / `bit 37 NativeVP` |
+| `RightAlt + F10` | Cycle `JobWorkerCount` (`7 -> 6 -> 8 -> 11 -> 15`) |
+| `F12` | BepInEx ConfigurationManager (individual toggles & optional shadow/loot tradeoffs) |
 
 ---
 
-## 从源码构建
+## Build from Source
 
-> 需本机已安装 `.NET 10 SDK` 与 `Rust (x86_64-pc-windows-msvc)`；部署前请确保 `EscapeFromTarkov.exe` 已退出。
+> Requires `.NET 10 SDK` and `Rust (x86_64-pc-windows-msvc)`; exit `EscapeFromTarkov.exe` before deploying.
 
 ```powershell
-# 1. 运行 Rust 单元测试并编译零依赖原生 DLL + 符号 PDB
+# 1. Run Rust unit tests and build release DLL + PDB symbols
 cargo test --manifest-path native\spt_multicore_native\Cargo.toml
 cargo build --manifest-path native\spt_multicore_native\Cargo.toml --release
 
-# 2. 编译 C# 插件并自动部署至 BepInEx\plugins\SPTMultiCoreAI\
+# 2. Build C# plugin and auto-deploy to BepInEx\plugins\SPTMultiCoreAI\
 dotnet build SPT-MultiCore-AI.sln -c Release -p:DeployToGame=true
 ```
 
 ---
 
-## 工程文档索引
+## Engineering Docs Index
 
-- `docs/00` ~ `docs/12` — M0 ~ M4 全历程逆向调研、WPR #1~#4 火焰图剖析与实机验收报告
-- `docs/v2_audit/00` ~ `04` — V2 全量代码审查与 Rust 零副作用接管靶点分析报告
-- `docs/13_V25_Development_Plan.md` / `docs/14_V26_Development_Plan.md` / `docs/15_V26_Benchmark_Protocol.md` — V2.5 / V2.6 实证演进计划与固定点位基准规程
+- `docs/00` ~ `docs/12` — M0 ~ M4 reverse-engineering research, WPR #1~#4 flamegraphs & empirical reports
+- `docs/v2_audit/00` ~ `04` — V2 full code audit & Rust takeover target analysis
+- `docs/13_V25_Development_Plan.md` / `docs/14_V26_Development_Plan.md` / `docs/15_V26_Benchmark_Protocol.md` — V2.5 / V2.6 plans & fixed-point benchmark protocol
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE).

@@ -27,6 +27,14 @@ internal struct NativeT23EntityInput
     public IntPtr PhysicalPtr;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeVisualPropSkipInput
+{
+    public IntPtr PlayerPtr;
+    public byte SkipFlags;
+    private byte _p0, _p1, _p2, _p3, _p4, _p5, _p6;
+}
+
 /// <summary>
 /// Exact 1:1 binary layout match with Rust `NativeStatsSnapshot` (`#[repr(C)]`) in `lib.rs`.
 /// </summary>
@@ -93,6 +101,14 @@ internal struct NativeStatsSnapshot
     public ulong V22SpinSleeps;
     public ulong V22CullBatches;
     public ulong V22CullAvx2Scanned;
+    // v2.5 counters
+    public ulong V25MetaXrSkipped;
+    public ulong V25SceneIkDirect;
+    public ulong V25LightFastPasses;
+    public ulong V25LightCacheHits;
+    public ulong V25OpticLodSkipped;
+    public ulong V25VisualSkipped;
+    public ulong V25PropSkipped;
 }
 
 /// <summary>
@@ -137,6 +153,14 @@ internal static class NativeBridge
     internal const ulong BitV21MalfunctionCache = 1UL << 30;
     internal const ulong BitV22JobQueueSpin = 1UL << 31;
     internal const ulong BitV22CullFlagsAvx2 = 1UL << 32;
+    internal const ulong BitV25MetaXrStatic = 1UL << 33;
+    internal const ulong BitV25SceneIkDirect = 1UL << 34;
+    internal const ulong BitV25LightCullOpt = 1UL << 35;
+    internal const ulong BitV25OpticLodCache = 1UL << 36;
+    internal const ulong BitV25NativeVisualProp = 1UL << 37;
+
+    internal const byte SkipFlagVisual = 1 << 0;
+    internal const byte SkipFlagProp = 1 << 1;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate ulong InitDelegate();
@@ -150,6 +174,10 @@ internal static class NativeBridge
     private delegate void SetFrameIndexDelegate(ulong frame);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void SetBsgParamsDelegate(uint hostilityIntervalMs, uint groundMaxAgeMs);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SetU32Delegate(uint value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SetU8Delegate(byte value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void SetPtrDelegate(IntPtr ptr);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -168,11 +196,15 @@ internal static class NativeBridge
     private static SetRaidStateDelegate _fnSetRaidState;
     private static SetFrameIndexDelegate _fnSetFrameIndex;
     private static SetBsgParamsDelegate _fnSetBsgParams;
+    private static SetU32Delegate _fnSetSpinUs;
+    private static SetU8Delegate _fnSetOpticActive;
     private static SetPtrDelegate _fnSetSharedNavMeshPath;
     private static RegisterFnDelegate _fnRegisterSpecMeasureStep;
     private static SyncPtrTableDelegate _fnSyncAnimTable;
     private static SyncPtrTableDelegate _fnSyncNonT0Players;
     private static SyncPtrTableDelegate _fnSyncT23Entities;
+    private static SyncPtrTableDelegate _fnSyncVisualPropSkips;
+    private static SetPtrDelegate _fnClearVisualPropSkip;
     private static VoidDelegate _fnMarkHostilityDirty;
     private static VoidDelegate _fnResetRaidCaches;
     private static VoidDelegate _fnResetStats;
@@ -193,6 +225,7 @@ internal static class NativeBridge
     internal static bool HasU1AnimHooks => HasBit(BitU1AnimParallel);
     internal static bool HasU3LightSig => HasBit(BitU3LightO1);
     internal static bool IsU1AnimParallelActiveNow => HasU1AnimHooks && (ActiveFlags & BitU1AnimParallel) != 0;
+    internal static bool IsNativeVisualPropActiveNow => HasBit(BitV25NativeVisualProp) && (ActiveFlags & BitV25NativeVisualProp) != 0;
 
     internal static bool Initialize()
     {
@@ -222,11 +255,15 @@ internal static class NativeBridge
             _fnSetRaidState = Bind<SetRaidStateDelegate>("m4_set_raid_state");
             _fnSetFrameIndex = Bind<SetFrameIndexDelegate>("m4_set_frame_index");
             _fnSetBsgParams = Bind<SetBsgParamsDelegate>("m4_set_bsg_params");
+            _fnSetSpinUs = Bind<SetU32Delegate>("m4_set_spin_us");
+            _fnSetOpticActive = Bind<SetU8Delegate>("m4_set_optic_active");
             _fnSetSharedNavMeshPath = Bind<SetPtrDelegate>("m4_set_shared_navmesh_path");
             _fnRegisterSpecMeasureStep = Bind<RegisterFnDelegate>("m4_register_specialized_measure_step");
             _fnSyncAnimTable = Bind<SyncPtrTableDelegate>("m4_sync_anim_table");
             _fnSyncNonT0Players = Bind<SyncPtrTableDelegate>("m4_sync_non_t0_players");
             _fnSyncT23Entities = Bind<SyncPtrTableDelegate>("m4_sync_t23_entities");
+            _fnSyncVisualPropSkips = Bind<SyncPtrTableDelegate>("m4_sync_visual_prop_skips");
+            _fnClearVisualPropSkip = Bind<SetPtrDelegate>("m4_clear_player_visual_prop_skip");
             _fnMarkHostilityDirty = Bind<VoidDelegate>("m4_mark_hostility_dirty");
             _fnResetRaidCaches = Bind<VoidDelegate>("m4_reset_raid_caches");
             _fnResetStats = Bind<VoidDelegate>("m4_reset_stats");
@@ -238,7 +275,7 @@ internal static class NativeBridge
 
             int installedBits = System.Numerics.BitOperations.PopCount(InstalledMask);
             Plugin.LogSource.LogInfo(
-                $"[Native v2.2] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X9} ({installedBits}/33 hooks verified)");
+                $"[Native v2.5.1] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X10} ({installedBits}/38 hooks verified)");
 
             ApplyCurrentPolicy("Init");
             return true;
@@ -265,6 +302,11 @@ internal static class NativeBridge
         ulong flags = 0;
         uint hostilityMs = 0;
         uint groundAgeMs = (uint)Math.Clamp(ModConfig.M4G1aGroundCacheMaxAgeMs.Value, 15, 200);
+
+        if (ModConfig.IsM1cActive && HasBit(BitV25NativeVisualProp))
+        {
+            flags |= BitV25NativeVisualProp;
+        }
 
         if (ModConfig.IsM4Active)
         {
@@ -309,9 +351,15 @@ internal static class NativeBridge
             if (ModConfig.V21MalfunctionCache.Value && HasBit(BitV21MalfunctionCache)) flags |= BitV21MalfunctionCache;
             if (ModConfig.V22JobQueueSpin.Value && HasBit(BitV22JobQueueSpin)) flags |= BitV22JobQueueSpin;
             if (ModConfig.V22CullFlagsAvx2.Value && HasBit(BitV22CullFlagsAvx2)) flags |= BitV22CullFlagsAvx2;
+            if (ModConfig.V25MetaXrStaticThrottle.Value && HasBit(BitV25MetaXrStatic)) flags |= BitV25MetaXrStatic;
+            if (ModConfig.V25P401SceneIkDirect.Value && HasBit(BitV25SceneIkDirect)) flags |= BitV25SceneIkDirect;
+            if (ModConfig.V25LightCullOpt.Value && HasBit(BitV25LightCullOpt)) flags |= BitV25LightCullOpt;
+            if (ModConfig.V25OpticLodCache.Value && HasBit(BitV25OpticLodCache)) flags |= BitV25OpticLodCache;
         }
 
+        uint spinUs = (uint)Math.Clamp(ModConfig.V25JobQueueSpinUs.Value, 0, 100);
         _fnSetBsgParams(hostilityMs, groundAgeMs);
+        _fnSetSpinUs?.Invoke(spinUs);
         _fnSetFlags(flags);
         ActiveFlags = flags;
 
@@ -416,6 +464,11 @@ internal static class NativeBridge
         if (IsLoaded) _fnSetFrameIndex?.Invoke(frame);
     }
 
+    internal static void SetOpticActive(bool active)
+    {
+        if (IsLoaded) _fnSetOpticActive?.Invoke(active ? (byte)1 : (byte)0);
+    }
+
     internal static unsafe void SyncAnimTable(NativeAnimThrottleInput[] buffer, int count)
     {
         if (!IsLoaded || _fnSyncAnimTable == null) return;
@@ -458,6 +511,29 @@ internal static class NativeBridge
         fixed (NativeT23EntityInput* ptr = buffer)
         {
             _fnSyncT23Entities((IntPtr)ptr, (uint)count);
+        }
+    }
+
+    internal static unsafe void SyncVisualPropSkips(NativeVisualPropSkipInput[] buffer, int count)
+    {
+        if (!IsLoaded || _fnSyncVisualPropSkips == null) return;
+        if (count <= 0 || buffer == null)
+        {
+            _fnSyncVisualPropSkips(IntPtr.Zero, 0);
+            return;
+        }
+
+        fixed (NativeVisualPropSkipInput* ptr = buffer)
+        {
+            _fnSyncVisualPropSkips((IntPtr)ptr, (uint)count);
+        }
+    }
+
+    internal static void ClearVisualPropSkip(IntPtr playerPtr)
+    {
+        if (IsLoaded && playerPtr != IntPtr.Zero)
+        {
+            _fnClearVisualPropSkip?.Invoke(playerPtr);
         }
     }
 
@@ -527,6 +603,6 @@ internal static class NativeBridge
         double syncPct = s.P101SyncTotal > 0 ? s.P101SyncSkipped * 100.0 / s.P101SyncTotal : 0.0;
         ulong spinTot = s.V22SpinWakes + s.V22SpinSleeps;
         double spinHit = spinTot > 0 ? s.V22SpinWakes * 100.0 / spinTot : 0.0;
-        return $"V2: Sync={syncPct:F0}% CC={s.P102CcRaySkipped} Phy={s.P105ExtHits + s.P105CcHits} | v2.1 Aim={s.V21SetAimSkipped} Dep={s.V21DepenetrationSkipped} HS={s.V21HealthStaminaSkipped} | v2.2 Spin={spinHit:F0}% CullAVX2={s.V22CullBatches}";
+        return $"V2: Sync={syncPct:F0}% CC={s.P102CcRaySkipped} Phy={s.P105ExtHits + s.P105CcHits} | v2.1 Aim={s.V21SetAimSkipped} Dep={s.V21DepenetrationSkipped} HS={s.V21HealthStaminaSkipped} | v2.5 Spin={spinHit:F0}% MXR={s.V25MetaXrSkipped} IK={s.V25SceneIkDirect} LtC={s.V25LightCacheHits}/{s.V25LightFastPasses} OLod={s.V25OpticLodSkipped}";
     }
 }

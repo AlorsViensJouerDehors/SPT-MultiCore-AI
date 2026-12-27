@@ -4,6 +4,7 @@ using EFT;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using SPTMultiCoreAI.Native;
+using SPTMultiCoreAI.Rendering;
 using UnityEngine;
 
 namespace SPTMultiCoreAI.Core;
@@ -28,6 +29,9 @@ public class RuntimeBehaviour : MonoBehaviour
         RaidContext.OnRaidEnter -= HandleRaidEnter;
         RaidContext.OnRaidExit -= HandleRaidExit;
         BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
+        OpticCameraOptimizer.Shutdown();
+        GlobalShadowOptimizer.Shutdown();
+        LootShadowOptimizer.Shutdown();
         NativeBridge.SetRaidState(false, IntPtr.Zero, IntPtr.Zero);
         NativeBridge.Shutdown();
         AffinityTuner.ShutdownAndRestore();
@@ -41,6 +45,9 @@ public class RuntimeBehaviour : MonoBehaviour
         _raidEnterRealtime = Time.realtimeSinceStartup;
 
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
+        OpticCameraOptimizer.OnRaidReset();
+        GlobalShadowOptimizer.OnRaidEnter();
+        LootShadowOptimizer.OnRaidEnter();
 
         IntPtr mainCcPtr = IntPtr.Zero;
         try
@@ -66,6 +73,9 @@ public class RuntimeBehaviour : MonoBehaviour
         _lastAliveTotal = -1;
 
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
+        OpticCameraOptimizer.OnRaidReset();
+        GlobalShadowOptimizer.OnRaidExit();
+        LootShadowOptimizer.OnRaidExit();
         NativeBridge.SetRaidState(false, IntPtr.Zero, IntPtr.Zero);
         NativeBridge.RestoreLightO1ForMenu();
         NativeBridge.ResetRaidCaches();
@@ -108,16 +118,24 @@ public class RuntimeBehaviour : MonoBehaviour
 
         // Phase 1: Single-pass AI scan feeding RaidContext + LOD evaluation
         BodyLodController.BeginFrameUpdate();
+        GlobalShadowOptimizer.TickInRaid();
+        OpticCameraOptimizer.SyncFrameState(BodyLodController.IsOpticActiveNow);
 
-        // M4-U3 LightManager O(1) verification: runs once per raid after 2.0s once scene lights are registered
+        // M4-U3 LightManager O(1) verification & late-spawned thread isolation refresh: runs once per raid after 2.0s
         if (!_lightO1ProbedThisRaid &&
             ModConfig.IsM4Active &&
-            ModConfig.M4U3LightO1.Value &&
-            NativeBridge.HasU3LightSig &&
             (Time.realtimeSinceStartup - _raidEnterRealtime) >= 2.0f)
         {
             _lightO1ProbedThisRaid = true;
-            NativeBridge.TryProbeAndEnableLightO1("RaidAuto2s");
+            if (ModConfig.M4U3LightO1.Value && NativeBridge.HasU3LightSig)
+            {
+                NativeBridge.TryProbeAndEnableLightO1("RaidAuto2s");
+            }
+            if (ModConfig.IsV2Active && ModConfig.V25CoreIsolationMode.Value == CoreIsolationMode.CoreIsolated)
+            {
+                AffinityTuner.ApplyCurrentPolicy("RaidAuto2s");
+            }
+            LootShadowOptimizer.SweepCurrentRaidLoot("RaidAuto2s");
         }
 
         // Phase 2: Apply lightweight main-thread Body LOD transitions & flush Rust double-buffered tables
@@ -201,6 +219,11 @@ public class RuntimeBehaviour : MonoBehaviour
         {
             Plugin.LogSource.LogDebug($"[Hotkeys] Skipped: {ex.Message}");
         }
+    }
+
+    private void LateUpdate()
+    {
+        OpticCameraOptimizer.EnsureShadowRestored();
     }
 
     private void OnGUI()

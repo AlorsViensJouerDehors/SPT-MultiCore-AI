@@ -41,6 +41,7 @@ internal struct AiLodEvalOutput
     public byte IsOffscreenBothFrustums;
     public byte PromotedThisFrame;
     public byte RunAnimTick;
+    public byte RunArmsAnimTick;
     public byte RunVisualPass;
 }
 
@@ -59,6 +60,7 @@ internal struct LodEvalParams
     public int T3VisualPassStride;
     public float MainSphereRadius;
     public float OpticSphereRadius;
+    public byte SmartCombatCull;
 }
 
 /// <summary>
@@ -190,19 +192,23 @@ internal static class LodWorkerScheduler
             if (finalTier == (byte)BodyLodTier.T3_OffscreenOrOccluded)
             {
                 int phase = cam.FrameNumber + inp.StableSlot;
-                outp.RunAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
+                byte runT3 = (phase % animStride) == 0 ? (byte)1 : (byte)0;
+                outp.RunAnimTick = runT3;
+                outp.RunArmsAnimTick = runT3;
                 outp.RunVisualPass = (phase % visStride) == 0 ? (byte)1 : (byte)0;
             }
-            else if (finalTier == (byte)BodyLodTier.T2_FarVisible && t2Stride > 1)
+            else if (finalTier == (byte)BodyLodTier.T2_FarVisible)
             {
                 int phase = cam.FrameNumber + inp.StableSlot;
-                byte runT2 = (phase % t2Stride) == 0 ? (byte)1 : (byte)0;
+                byte runT2 = t2Stride > 1 ? ((phase % t2Stride) == 0 ? (byte)1 : (byte)0) : (byte)1;
                 outp.RunAnimTick = runT2;
+                outp.RunArmsAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
                 outp.RunVisualPass = runT2;
             }
             else
             {
                 outp.RunAnimTick = 1;
+                outp.RunArmsAnimTick = 1;
                 outp.RunVisualPass = 1;
             }
         }
@@ -217,16 +223,36 @@ internal static class LodWorkerScheduler
         float now,
         in LodEvalParams p)
     {
+        bool visibleNotOccluded = inOptic || (inMain && inp.NativeCullingHidden == 0);
+
         if (inp.IsDead != 0 ||
             inp.IsStationary != 0 ||
             inp.ForceWakeUntil > now ||
-            dist <= p.T0MaxDist ||
-            (inp.IsCombat != 0 && dist <= p.CombatT0MaxDist))
+            dist <= p.T0MaxDist)
         {
             return (byte)BodyLodTier.T0_Full;
         }
 
-        if (inOptic || inp.IsCombat != 0)
+        if (inp.IsCombat != 0)
+        {
+            if (p.SmartCombatCull == 0)
+            {
+                if (dist <= p.CombatT0MaxDist) return (byte)BodyLodTier.T0_Full;
+                return (byte)BodyLodTier.T1_MidOrOptic;
+            }
+
+            // v2.5 smart combat LOD: visible/unoccluded combatants stay T0 (<=CombatT0MaxDist) or T1 (>CombatT0MaxDist).
+            // Far offscreen or wall-occluded AI fighting other bots out of sight are NOT falsely promoted to T0/T1,
+            // preventing outdoor map (Customs) LOD collapse while waking in 0 frames the instant they enter view!
+            if (visibleNotOccluded)
+            {
+                return dist <= p.CombatT0MaxDist
+                    ? (byte)BodyLodTier.T0_Full
+                    : (byte)BodyLodTier.T1_MidOrOptic;
+            }
+        }
+
+        if (inOptic)
         {
             return (byte)BodyLodTier.T1_MidOrOptic;
         }

@@ -105,6 +105,25 @@ static mut T23_BUFS: [[T23EntityInput; MAX_NON_T0_PLAYERS]; 2] =
 static mut T23_COUNTS: [usize; 2] = [0, 0];
 static ACTIVE_T23_BUF: AtomicUsize = AtomicUsize::new(0);
 
+// v2.5.1: Zero-bridge per-frame VisualPass / PropUpdate skip table (eliminates C# Harmony ReversePInvoke!)
+pub const SKIP_FLAG_VISUAL: u8 = 1 << 0;
+pub const SKIP_FLAG_PROP: u8 = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VisualPropSkipInput {
+    pub player_ptr: usize,
+    pub skip_flags: u8,
+    pub _pad: [u8; 7],
+}
+impl VisualPropSkipInput {
+    pub const EMPTY: Self = Self { player_ptr: 0, skip_flags: 0, _pad: [0; 7] };
+}
+static mut VISUAL_PROP_BUFS: [[VisualPropSkipInput; MAX_NON_T0_PLAYERS]; 2] =
+    [[VisualPropSkipInput::EMPTY; MAX_NON_T0_PLAYERS]; 2];
+static mut VISUAL_PROP_COUNTS: [usize; 2] = [0, 0];
+static ACTIVE_VISUAL_PROP_BUF: AtomicUsize = AtomicUsize::new(0);
+
 // Persistent managed NavMeshPath* provided by C# (for zero-allocation BotPathFinderCorePoints.FindPath)
 pub static SHARED_NAVMESH_PATH_PTR: AtomicUsize = AtomicUsize::new(0);
 
@@ -281,4 +300,64 @@ pub fn is_physical_t23(phys: usize) -> bool {
         }
     }
     false
+}
+
+pub unsafe fn sync_visual_prop_skips(entries: *const VisualPropSkipInput, count: usize) {
+    let next = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire) ^ 1;
+    let clamped = count.min(MAX_NON_T0_PLAYERS);
+    unsafe {
+        let dst = &mut VISUAL_PROP_BUFS[next];
+        let mut n = 0usize;
+        if !entries.is_null() {
+            for i in 0..clamped {
+                let e = *entries.add(i);
+                if e.player_ptr >= 0x10000 && e.skip_flags != 0 {
+                    dst[n] = e;
+                    n += 1;
+                }
+            }
+        }
+        VISUAL_PROP_COUNTS[next] = n;
+    }
+    ACTIVE_VISUAL_PROP_BUF.store(next, Ordering::Release);
+}
+
+pub fn clear_visual_prop_skips() {
+    unsafe { sync_visual_prop_skips(core::ptr::null(), 0) };
+}
+
+/// 0-frame hit/death wakeup: clears a player's skip flags in-place on Main Thread before LateUpdate runs.
+pub fn clear_player_visual_prop_skip(player: usize) {
+    if player < 0x10000 {
+        return;
+    }
+    let idx = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire);
+    unsafe {
+        let count = VISUAL_PROP_COUNTS[idx];
+        let buf = &mut VISUAL_PROP_BUFS[idx];
+        for i in 0..count {
+            if buf[i].player_ptr == player {
+                buf[i].skip_flags = 0;
+                break;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub fn get_player_visual_prop_skip_flags(player: usize) -> u8 {
+    if player < 0x10000 {
+        return 0;
+    }
+    let idx = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire);
+    unsafe {
+        let count = VISUAL_PROP_COUNTS[idx];
+        let buf = &VISUAL_PROP_BUFS[idx];
+        for i in 0..count {
+            if buf[i].player_ptr == player {
+                return buf[i].skip_flags;
+            }
+        }
+    }
+    0
 }

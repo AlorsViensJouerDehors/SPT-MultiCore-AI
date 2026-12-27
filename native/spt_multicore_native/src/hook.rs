@@ -328,7 +328,7 @@ impl MidStubHook {
         stub_code: &[u8],
     ) -> Result<Self, &'static str> {
         let len = expected_bytes.len();
-        if !(5..=14).contains(&len) || stub_code.is_empty() || stub_code.len() > 128 {
+        if !(5..=14).contains(&len) || stub_code.is_empty() || stub_code.len() > 256 {
             return Err("invalid mid-stub parameters");
         }
 
@@ -449,13 +449,13 @@ impl AtomicCodePatch {
 
 /// Tiny stack-allocated x86-64 machine-code builder for zero-allocation mid-function stubs.
 pub struct StubBuilder {
-    buf: [u8; 128],
+    buf: [u8; 256],
     len: usize,
 }
 
 impl StubBuilder {
     pub const fn new() -> Self {
-        Self { buf: [0; 128], len: 0 }
+        Self { buf: [0; 256], len: 0 }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {

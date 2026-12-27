@@ -4,15 +4,16 @@ using System.Reflection;
 using EFT;
 using HarmonyLib;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 
 namespace SPTMultiCoreAI.BodyLod;
 
 /// <summary>
-/// Functional M1b / M1c Harmony patches (4 minimal hooks, all verified ICF=1):
-///   - EFT.Player.VisualPass()          (RVA 0x25B6BF0, ICF=1)
-///   - EFT.Player.PropUpdate()          (RVA 0x25B9490, ICF=1)
-///   - EFT.Player.ApplyShot(...)        (RVA 0x25F89F0, ICF=1)
-///   - EFT.LocalPlayer.OnDead(...)      (RVA 0x0BA5D90, ICF=1)
+/// Functional M1b / M1c Harmony patches (all verified ICF=1):
+///   - EFT.Player.ApplyShot(...)        (RVA 0x25F89F0, ICF=1) — rare event wakeup guard
+///   - EFT.LocalPlayer.OnDead(...)      (RVA 0x0BA5D90, ICF=1) — rare event ragdoll restore guard
+///   - EFT.Player.VisualPass()          (RVA 0x25B6BF0, ICF=1) — zero-bridge Rust native (bit 37); C# fallback only if native missing
+///   - EFT.Player.PropUpdate()          (RVA 0x25B9490, ICF=1) — zero-bridge Rust native (bit 37); C# fallback only if native missing
 /// </summary>
 internal static class BodyLodPatches
 {
@@ -28,8 +29,12 @@ internal static class BodyLodPatches
         TotalAttemptedCount = 0;
         FailedHooks.Clear();
 
-        Patch(harmony, typeof(Player), "VisualPass", AnyInstance, nameof(VisualPass_Prefix), Priority.High);
-        Patch(harmony, typeof(Player), "PropUpdate", AnyInstance, nameof(PropUpdate_Prefix), Priority.High);
+        bool useNativeVisualProp = NativeBridge.HasBit(NativeBridge.BitV25NativeVisualProp);
+        if (!useNativeVisualProp)
+        {
+            Patch(harmony, typeof(Player), "VisualPass", AnyInstance, nameof(VisualPass_Prefix), Priority.High);
+            Patch(harmony, typeof(Player), "PropUpdate", AnyInstance, nameof(PropUpdate_Prefix), Priority.High);
+        }
         Patch(harmony, typeof(Player), "ApplyShot", AnyInstance, nameof(ApplyShot_Prefix), Priority.First);
         Patch(harmony, typeof(LocalPlayer), "OnDead", AnyInstance, nameof(LocalPlayer_OnDead_Prefix), Priority.First);
 
@@ -39,7 +44,8 @@ internal static class BodyLodPatches
         }
         else
         {
-            Plugin.LogSource.LogInfo($"[M1 BodyLodPatches] Attached {AttachedCount}/{TotalAttemptedCount} functional M1 hooks cleanly.");
+            string vpMode = useNativeVisualProp ? "VisualPass+PropUpdate in zero-bridge Rust (0 per-frame Harmony hooks!)" : "C# Harmony fallback";
+            Plugin.LogSource.LogInfo($"[M1 BodyLodPatches] Attached {AttachedCount}/{TotalAttemptedCount} functional M1 hooks cleanly ({vpMode}).");
         }
     }
 

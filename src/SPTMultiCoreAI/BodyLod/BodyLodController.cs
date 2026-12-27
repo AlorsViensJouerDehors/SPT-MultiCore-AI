@@ -20,6 +20,7 @@ namespace SPTMultiCoreAI.BodyLod;
 internal static class BodyLodController
 {
     private const int Capacity = LodWorkerScheduler.MaxAiCapacity;
+    private const int NativeAnimCapacity = 256; // Matches Rust unity_hooks::MAX_ANIM_ENTRIES (Body + Arms)
     private const Player.EAnimatorMask MaskT2T3 = Player.EAnimatorMask.Thirdperson;
     private const Player.EAnimatorMask MaskStripFbbik = Player.EAnimatorMask.FBBIK;
 
@@ -47,6 +48,7 @@ internal static class BodyLodController
         public UnityAnimatorWrapper ArmsWrapper;
         public bool BodyIsUnityWrapper;
         public IntPtr NativeBodyAnimatorPtr;
+        public IntPtr NativeArmsAnimatorPtr;
         public IntPtr SimpleCcPtr;
         public IntPtr PhysicalPtr;
         public bool IsCombatNow;
@@ -67,6 +69,7 @@ internal static class BodyLodController
 
         // Per-frame flags driven by LodWorkerScheduler
         public bool RunAnimTickThisFrame;
+        public bool RunArmsAnimTickThisFrame;
         public bool RunVisualPassThisFrame;
 
         // Applied control mirrors (avoid redundant native calls)
@@ -75,6 +78,7 @@ internal static class BodyLodController
         public bool CullingForcedByUs;
         public BasePlayerCulling.EMode LastForcedCullingMode;
         public float PendingAnimDt;
+        public float PendingArmsAnimDt;
     }
 
     private static readonly AiBodyState[] _slots = new AiBodyState[Capacity];
@@ -83,7 +87,8 @@ internal static class BodyLodController
     private static readonly IntPtr[] _aiPtrScratch = new IntPtr[Capacity];
     private static readonly IntPtr[] _nonT0PlayerPtrs = new IntPtr[Capacity];
     private static readonly NativeT23EntityInput[] _t23Entities = new NativeT23EntityInput[Capacity];
-    private static readonly NativeAnimThrottleInput[] _nativeAnimInputs = new NativeAnimThrottleInput[Capacity];
+    private static readonly NativeAnimThrottleInput[] _nativeAnimInputs = new NativeAnimThrottleInput[NativeAnimCapacity];
+    private static readonly NativeVisualPropSkipInput[] _visualPropSkips = new NativeVisualPropSkipInput[Capacity];
 
     private static int _frameCounter;
     private static bool _wasM1bActive;
@@ -97,6 +102,7 @@ internal static class BodyLodController
     internal static int CountOpticWakes { get; private set; }
     internal static int CountHitWakes { get; private set; }
     internal static int CountAnimThrottled { get; private set; }
+    internal static int CountArmsAnimThrottled { get; private set; }
     internal static int CountCullingForcedHidden { get; private set; }
     internal static int CountVisualPassSkippedThisFrame { get; private set; }
     internal static bool IsOpticActiveNow { get; private set; }
@@ -138,6 +144,7 @@ internal static class BodyLodController
             s.ArmsWrapper = null;
             s.BodyIsUnityWrapper = false;
             s.NativeBodyAnimatorPtr = IntPtr.Zero;
+            s.NativeArmsAnimatorPtr = IntPtr.Zero;
             s.SimpleCcPtr = IntPtr.Zero;
             s.PhysicalPtr = IntPtr.Zero;
             s.IsCombatNow = false;
@@ -146,17 +153,19 @@ internal static class BodyLodController
             s.AnimatorsDisabledByUs = false;
             s.CullingForcedByUs = false;
             s.PendingAnimDt = 0f;
+            s.PendingArmsAnimDt = 0f;
         }
 
         DualFrustumExtractor.Reset();
         NativeBridge.SyncAnimTable(null, 0);
         NativeBridge.SyncNonT0Players(null, 0);
         NativeBridge.SyncT23Entities(null, 0);
+        NativeBridge.SyncVisualPropSkips(null, 0);
         _wasM1bActive = false;
         _frameCounter = 0;
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
         CountOpticWakes = CountHitWakes = 0;
-        CountAnimThrottled = CountCullingForcedHidden = 0;
+        CountAnimThrottled = CountArmsAnimThrottled = CountCullingForcedHidden = 0;
         CountVisualPassSkippedThisFrame = 0;
         IsOpticActiveNow = false;
     }
@@ -166,6 +175,7 @@ internal static class BodyLodController
         NativeBridge.SyncAnimTable(null, 0);
         NativeBridge.SyncNonT0Players(null, 0);
         NativeBridge.SyncT23Entities(null, 0);
+        NativeBridge.SyncVisualPropSkips(null, 0);
         int restored = 0;
         for (int i = 0; i < Capacity; i++)
         {
@@ -183,7 +193,7 @@ internal static class BodyLodController
         }
 
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
-        CountAnimThrottled = 0;
+        CountAnimThrottled = CountArmsAnimThrottled = 0;
         CountCullingForcedHidden = 0;
         if (restored > 0)
         {
@@ -371,7 +381,8 @@ internal static class BodyLodController
             T3AnimStride = Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value),
             T3VisualPassStride = Math.Max(2, ModConfig.M1cT3VisualPassStrideFrames.Value),
             MainSphereRadius = 2.6f,
-            OpticSphereRadius = 3.8f
+            OpticSphereRadius = 3.8f,
+            SmartCombatCull = ModConfig.V25LodSmartCombatCull.Value ? (byte)1 : (byte)0
         };
 
         LodWorkerScheduler.BeginEvaluation(evalCount, in cam, in parms, ModConfig.M1bUseBackgroundWorker.Value);
@@ -394,6 +405,7 @@ internal static class BodyLodController
 
         int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         int animThrottled = 0;
+        int armsAnimThrottled = 0;
         int forcedHidden = 0;
         bool needPhysicsSyncForOpticWake = false;
 
@@ -402,9 +414,13 @@ internal static class BodyLodController
         T3AnimatorThrottleMode animMode = ModConfig.M1bT3AnimatorMode.Value;
         bool syncCulling = ModConfig.M1bSyncOfflineCulling.Value;
         bool u1NativeParallel = NativeBridge.IsU1AnimParallelActiveNow;
+        bool nativeVisualProp = NativeBridge.IsNativeVisualPropActiveNow && ModConfig.IsM1cActive;
+        bool throttleVis = ModConfig.M1cThrottleT3VisualPass.Value;
+        bool throttleProp = ModConfig.M1cThrottleT3PropUpdate.Value;
         int nativeAnimCount = 0;
         int nonT0Count = 0;
         int t23Count = 0;
+        int visualPropSkipCount = 0;
 
         for (int i = 0; i < count; i++)
         {
@@ -421,7 +437,29 @@ internal static class BodyLodController
             st.InOpticFrustum = outp.InOpticFrustum != 0;
             st.IsOffscreenBoth = outp.IsOffscreenBothFrustums != 0;
             st.RunAnimTickThisFrame = outp.RunAnimTick != 0;
+            st.RunArmsAnimTickThisFrame = outp.RunArmsAnimTick != 0;
             st.RunVisualPassThisFrame = outp.RunVisualPass != 0;
+
+            if (nativeVisualProp && !st.RunVisualPassThisFrame && visualPropSkipCount < Capacity)
+            {
+                byte skipFlags = 0;
+                if (throttleVis && (tier == BodyLodTier.T3_OffscreenOrOccluded || tier == BodyLodTier.T2_FarVisible))
+                {
+                    skipFlags |= NativeBridge.SkipFlagVisual;
+                }
+                if (throttleProp && tier == BodyLodTier.T3_OffscreenOrOccluded)
+                {
+                    skipFlags |= NativeBridge.SkipFlagProp;
+                }
+                if (skipFlags != 0)
+                {
+                    _visualPropSkips[visualPropSkipCount++] = new NativeVisualPropSkipInput
+                    {
+                        PlayerPtr = new IntPtr(st.PtrKey),
+                        SkipFlags = skipFlags
+                    };
+                }
+            }
 
             if (outp.PromotedThisFrame != 0)
             {
@@ -464,7 +502,7 @@ internal static class BodyLodController
                 };
             }
 
-            ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, u1NativeParallel, ref animThrottled, ref forcedHidden, ref nativeAnimCount);
+            ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, u1NativeParallel, ref animThrottled, ref armsAnimThrottled, ref forcedHidden, ref nativeAnimCount);
         }
 
         // Single zero-GC P/Invoke flush to Rust M4-U1 & V2 P1-05c double-buffered tables
@@ -481,6 +519,14 @@ internal static class BodyLodController
         {
             NativeBridge.SyncNonT0Players(_nonT0PlayerPtrs, nonT0Count);
             NativeBridge.SyncT23Entities(_t23Entities, t23Count);
+            if (nativeVisualProp)
+            {
+                NativeBridge.SyncVisualPropSkips(_visualPropSkips, visualPropSkipCount);
+            }
+            else
+            {
+                NativeBridge.SyncVisualPropSkips(null, 0);
+            }
         }
 
         if (needPhysicsSyncForOpticWake)
@@ -493,6 +539,7 @@ internal static class BodyLodController
         CountT2 = c2;
         CountT3 = c3;
         CountAnimThrottled = animThrottled;
+        CountArmsAnimThrottled = armsAnimThrottled;
         CountCullingForcedHidden = forcedHidden;
 
         if ((_frameCounter & 63) == 0)
@@ -511,6 +558,7 @@ internal static class BodyLodController
         bool syncCulling,
         bool u1NativeParallel,
         ref int animThrottled,
+        ref int armsAnimThrottled,
         ref int forcedHidden,
         ref int nativeAnimCount)
     {
@@ -553,45 +601,97 @@ internal static class BodyLodController
             st.TriggerDisabledByUs = shouldDisableTrigger;
         }
 
-        // 3. Native C++ Animator Throttling (M4-U1 parallel batch in M4/V2, or serial ManualThrottle fallback in M1c)
+        // 3. Native C++ Animator Throttling (M4-U1 8-core parallel batch in M4/V2, or serial ManualThrottle fallback in M1c)
         EnsureAnimatorRefs(st);
-        bool allowT2Throttle = !ModConfig.M1bKeepT2NativeParallel.Value && ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
-        bool wantThrottle =
+        bool allowT2ParallelBody =
+            (ModConfig.V25M4U1ThrottleT2Parallel.Value || !ModConfig.M1bKeepT2NativeParallel.Value) &&
+            ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
+        bool allowT2SerialBody =
+            !ModConfig.M1bKeepT2NativeParallel.Value &&
+            ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
+
+        bool wantBodyThrottle =
             animMode == T3AnimatorThrottleMode.ManualThrottle &&
             st.BodyIsUnityWrapper &&
             (tier == BodyLodTier.T3_OffscreenOrOccluded ||
-             (tier == BodyLodTier.T2_FarVisible && allowT2Throttle));
+             (tier == BodyLodTier.T2_FarVisible && (u1NativeParallel ? allowT2ParallelBody : allowT2SerialBody)));
 
-        if (u1NativeParallel && wantThrottle && st.NativeBodyAnimatorPtr != IntPtr.Zero)
+        // v2.5.1 P3-02: Both T2 and T3 already have EAnimatorMask.Arms stripped (Thirdperson only).
+        // Feeding BOTH T2 and T3 ArmsAnimator into M4-U1 8-core parallel throttle (stride=4) eliminates
+        // 85Hz far-AI weapon-hands PlayableGraph evaluation on outdoor maps; 0-frame wake on view/optic/hit!
+        bool wantArmsThrottle =
+            u1NativeParallel &&
+            ModConfig.V25P302ThrottleT3ArmsAnim.Value &&
+            (tier == BodyLodTier.T3_OffscreenOrOccluded || tier == BodyLodTier.T2_FarVisible) &&
+            st.NativeArmsAnimatorPtr != IntPtr.Zero &&
+            st.NativeArmsAnimatorPtr != st.NativeBodyAnimatorPtr;
+
+        if (u1NativeParallel && (wantBodyThrottle || wantArmsThrottle))
         {
             if (st.AnimatorsDisabledByUs)
             {
                 DisengageManualAnimatorThrottle(st, flushPose: false);
             }
 
-            animThrottled++;
-            st.PendingAnimDt += dt;
-
-            bool runNow = st.RunAnimTickThisFrame;
-            float speedScale = 1.0f;
-            if (runNow)
+            if (wantBodyThrottle && st.NativeBodyAnimatorPtr != IntPtr.Zero)
             {
-                float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                animThrottled++;
+                st.PendingAnimDt += dt;
+
+                bool runNow = st.RunAnimTickThisFrame;
+                float speedScale = 1.0f;
+                if (runNow)
+                {
+                    float stepDt = Math.Min(st.PendingAnimDt, 0.25f);
+                    st.PendingAnimDt = 0f;
+                    speedScale = Math.Clamp(stepDt / Math.Max(dt, 0.004f), 1.0f, 6.0f);
+                }
+
+                if (nativeAnimCount < NativeAnimCapacity)
+                {
+                    _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
+                    {
+                        AnimatorPtr = st.NativeBodyAnimatorPtr,
+                        SpeedScale = speedScale,
+                        ShouldRun = runNow ? (byte)1 : (byte)0
+                    };
+                }
+            }
+            else
+            {
                 st.PendingAnimDt = 0f;
-                speedScale = Math.Clamp(stepDt / Math.Max(dt, 0.004f), 1.0f, 6.0f);
             }
 
-            if (nativeAnimCount < Capacity)
+            if (wantArmsThrottle)
             {
-                _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
+                st.PendingArmsAnimDt += dt;
+
+                bool runArmsNow = st.RunArmsAnimTickThisFrame;
+                float armsScale = 1.0f;
+                if (runArmsNow)
                 {
-                    AnimatorPtr = st.NativeBodyAnimatorPtr,
-                    SpeedScale = speedScale,
-                    ShouldRun = runNow ? (byte)1 : (byte)0
-                };
+                    float stepDt = Math.Min(st.PendingArmsAnimDt, 0.25f);
+                    st.PendingArmsAnimDt = 0f;
+                    armsScale = Math.Clamp(stepDt / Math.Max(dt, 0.004f), 1.0f, 6.0f);
+                }
+
+                if (nativeAnimCount < NativeAnimCapacity)
+                {
+                    _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
+                    {
+                        AnimatorPtr = st.NativeArmsAnimatorPtr,
+                        SpeedScale = armsScale,
+                        ShouldRun = runArmsNow ? (byte)1 : (byte)0
+                    };
+                    armsAnimThrottled++;
+                }
+            }
+            else
+            {
+                st.PendingArmsAnimDt = 0f;
             }
         }
-        else if (wantThrottle)
+        else if (!u1NativeParallel && wantBodyThrottle)
         {
             if (!st.AnimatorsDisabledByUs)
             {
@@ -600,6 +700,7 @@ internal static class BodyLodController
 
             animThrottled++;
             st.PendingAnimDt += dt;
+            st.PendingArmsAnimDt = 0f;
 
             if (st.RunAnimTickThisFrame && st.PendingAnimDt > 0.0001f)
             {
@@ -608,9 +709,14 @@ internal static class BodyLodController
                 StepThrottledAnimators(st, stepDt);
             }
         }
-        else if (st.AnimatorsDisabledByUs)
+        else
         {
-            DisengageManualAnimatorThrottle(st, flushPose: true);
+            st.PendingAnimDt = 0f;
+            st.PendingArmsAnimDt = 0f;
+            if (st.AnimatorsDisabledByUs)
+            {
+                DisengageManualAnimatorThrottle(st, flushPose: true);
+            }
         }
 
         // 4. OfflinePlayerCulling Mode sync
@@ -705,6 +811,15 @@ internal static class BodyLodController
         var st = _slots[slotIdx];
         if (!st.Occupied) return;
 
+        // v2.5 smart combat LOD: don't force-wake far completely offscreen AI fighting other bots!
+        // Any shot taken by the player (inside frustum or close range) still wakes in 0 frames.
+        if (ModConfig.V25LodSmartCombatCull.Value &&
+            st.IsOffscreenBoth &&
+            st.Distance > ModConfig.M1bT3MinOffscreenDistance.Value)
+        {
+            return;
+        }
+
         float now = Time.realtimeSinceStartup;
         st.ForceWakeUntil = now + ModConfig.M1cHitWakeDurationSec.Value;
         st.LastPromoteTime = now;
@@ -712,7 +827,11 @@ internal static class BodyLodController
         bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs;
         st.Tier = BodyLodTier.T0_Full;
         st.RunAnimTickThisFrame = true;
+        st.RunArmsAnimTickThisFrame = true;
         st.RunVisualPassThisFrame = true;
+        st.PendingAnimDt = 0f;
+        st.PendingArmsAnimDt = 0f;
+        NativeBridge.ClearVisualPropSkip(player.Pointer);
 
         if (wasThrottled)
         {
@@ -729,6 +848,7 @@ internal static class BodyLodController
         NativeBridge.MarkHostilityDirty();
 
         if (player == null) return;
+        NativeBridge.ClearVisualPropSkip(player.Pointer);
 
         long key = player.Pointer.ToInt64();
         if (!_ptrToSlot.TryGetValue(key, out int slotIdx)) return;
@@ -779,6 +899,7 @@ internal static class BodyLodController
                 st.ArmsWrapper = null;
                 st.BodyIsUnityWrapper = false;
                 st.NativeBodyAnimatorPtr = IntPtr.Zero;
+                st.NativeArmsAnimatorPtr = IntPtr.Zero;
                 st.SimpleCcPtr = IntPtr.Zero;
                 st.PhysicalPtr = IntPtr.Zero;
                 st.IsCombatNow = false;
@@ -787,12 +908,14 @@ internal static class BodyLodController
                 st.LastPromoteTime = Time.realtimeSinceStartup;
                 st.ForceWakeUntil = 0f;
                 st.RunAnimTickThisFrame = true;
+                st.RunArmsAnimTickThisFrame = true;
                 st.RunVisualPassThisFrame = true;
                 st.TriggerDisabledByUs = false;
                 st.AnimatorsDisabledByUs = false;
                 st.CullingForcedByUs = false;
                 st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
                 st.PendingAnimDt = 0f;
+                st.PendingArmsAnimDt = 0f;
                 _ptrToSlot[ptrKey] = i;
                 return st;
             }
@@ -822,11 +945,13 @@ internal static class BodyLodController
         st.ArmsWrapper = null;
         st.BodyIsUnityWrapper = false;
         st.NativeBodyAnimatorPtr = IntPtr.Zero;
+        st.NativeArmsAnimatorPtr = IntPtr.Zero;
         st.SimpleCcPtr = IntPtr.Zero;
         st.PhysicalPtr = IntPtr.Zero;
         st.IsCombatNow = false;
         st.HasCapturedOriginals = false;
         st.PendingAnimDt = 0f;
+        st.PendingArmsAnimDt = 0f;
     }
 
     private static void CaptureOriginals(AiBodyState st)
@@ -899,6 +1024,18 @@ internal static class BodyLodController
                 {
                     st.ArmsAnimator = aa;
                     st.ArmsWrapper = aa.TryCast<UnityAnimatorWrapper>();
+                    if (st.ArmsWrapper != null)
+                    {
+                        IntPtr wrapperPtr = st.ArmsWrapper.Pointer;
+                        if (wrapperPtr != IntPtr.Zero)
+                        {
+                            IntPtr managedAnimPtr = Marshal.ReadIntPtr(wrapperPtr, 0x10);
+                            if (managedAnimPtr != IntPtr.Zero)
+                            {
+                                st.NativeArmsAnimatorPtr = Marshal.ReadIntPtr(managedAnimPtr, 0x10);
+                            }
+                        }
+                    }
                 }
             }
             catch { }

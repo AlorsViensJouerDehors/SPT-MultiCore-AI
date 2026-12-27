@@ -6,6 +6,7 @@ using HarmonyLib;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using SPTMultiCoreAI.Native;
+using SPTMultiCoreAI.Rendering;
 
 namespace SPTMultiCoreAI.Core;
 
@@ -14,7 +15,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "2.2.0";
+    public const string PluginVersion = "2.5.1";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -39,6 +40,8 @@ public class Plugin : BasePlugin
         // Minimal functional C# Harmony hooks (5 total: 1 affinity guard + 4 BodyLod/wakeup hooks; all physics/AI/render hooks live in zero-bridge Rust!)
         AffinityTuner.Initialize(HarmonyInstance);
         BodyLodPatches.Apply(HarmonyInstance);
+        OpticCameraOptimizer.Initialize();
+        LootShadowOptimizer.Initialize(HarmonyInstance);
 
         // Optional M0 profiler hooks (default Off = 0 profiler Harmony hooks)
         ProfilerPatches.Apply(HarmonyInstance, ModConfig.HookTier.Value);
@@ -67,6 +70,9 @@ public class Plugin : BasePlugin
             AffinityTuner.ApplyCurrentPolicy("StageChanged");
             // Restore tracked AI cleanly BEFORE toggling M4-U1 so enabled/speed state transitions are 100% spotless
             BodyLodController.RestoreAllTrackedToVanilla("StageChanged");
+            OpticCameraOptimizer.EnsureShadowRestored();
+            GlobalShadowOptimizer.OnConfigOrStageChanged("StageChanged");
+            LootShadowOptimizer.OnConfigOrStageChanged("StageChanged");
             NativeBridge.ApplyCurrentPolicy("StageChanged");
             NativeBridge.ResetRaidCaches();
             NativeBridge.ResetStats();
@@ -132,6 +138,54 @@ public class Plugin : BasePlugin
         ModConfig.V21MalfunctionCache.SettingChanged += OnNativeConfigChanged;
         ModConfig.V22JobQueueSpin.SettingChanged += OnNativeConfigChanged;
         ModConfig.V22CullFlagsAvx2.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25MetaXrStaticThrottle.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25LodSmartCombatCull.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V25P302ThrottleT3ArmsAnim.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V25M4U1ThrottleT2Parallel.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.M1cEnable.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M1cThrottleT3VisualPass.SettingChanged += OnNativeConfigChanged;
+        ModConfig.M1cThrottleT3PropUpdate.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25P401SceneIkDirect.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25CoreIsolationMode.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.V25JobQueueSpinUs.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25LightCullOpt.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25OpticLodCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V25OpticShadowMode.SettingChanged += (_, _) =>
+        {
+            OpticCameraOptimizer.EnsureShadowRestored();
+            HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+            ProfilerHud.ForceRefresh();
+        };
+
+        void OnShadowSettingChanged(object sender, EventArgs args)
+        {
+            OpticCameraOptimizer.EnsureShadowRestored();
+            GlobalShadowOptimizer.OnConfigOrStageChanged("ConfigChanged");
+            HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+            ProfilerHud.ForceRefresh();
+            if (RaidContext.IsInRaid)
+            {
+                ProfilerHud.NotifyToast($"Shadow -> {GlobalShadowOptimizer.BuildTelemetryShort()} | Window reset");
+            }
+        }
+
+        void OnLootShadowSettingChanged(object sender, EventArgs args)
+        {
+            LootShadowOptimizer.OnConfigOrStageChanged("ConfigChanged");
+            HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+            ProfilerHud.ForceRefresh();
+            if (RaidContext.IsInRaid)
+            {
+                ProfilerHud.NotifyToast($"LootShadow -> {LootShadowOptimizer.BuildTelemetryShort()} | Window reset");
+            }
+        }
+
+        ModConfig.V25GlobalShadowMode.SettingChanged += OnShadowSettingChanged;
+        ModConfig.V25ShadowCascadeMode.SettingChanged += OnShadowSettingChanged;
+        ModConfig.V25ShadowOutdoorScale.SettingChanged += OnShadowSettingChanged;
+        ModConfig.V25ShadowIndoorScale.SettingChanged += OnShadowSettingChanged;
+        ModConfig.V25LootShadowMode.SettingChanged += OnLootShadowSettingChanged;
+        ModConfig.V25LootShadowMaxExtent.SettingChanged += OnLootShadowSettingChanged;
     }
 
     private static void CheckPluginCoexistence()

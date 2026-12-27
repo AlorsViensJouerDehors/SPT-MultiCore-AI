@@ -33,6 +33,44 @@ public enum T3AnimatorThrottleMode
     ManualThrottle = 1
 }
 
+public enum CoreIsolationMode
+{
+    AllCores = 0,
+    CoreIsolated = 1
+}
+
+public enum OpticShadowMode
+{
+    Vanilla = 0,
+    Half = 1,
+    Quarter = 2,
+    Off = 3
+}
+
+public enum LootShadowMode
+{
+    Vanilla = 0,
+    SmallOnly = 1,
+    AllLoot = 2
+}
+
+public enum GlobalShadowMode
+{
+    Vanilla = 0,
+    Adaptive = 1,
+    Scale75 = 2,
+    Scale50 = 3,
+    Scale35 = 4,
+    Custom = 5
+}
+
+public enum ShadowCascadeMode
+{
+    Vanilla = 0,
+    TwoCascades = 1,
+    NoCascades = 2
+}
+
 internal static class ModConfig
 {
     // 1. General
@@ -134,6 +172,26 @@ internal static class ModConfig
     internal static ConfigEntry<bool> V22JobQueueSpin;
     internal static ConfigEntry<bool> V22CullFlagsAvx2;
 
+    // 11. V2.5: Engine, Topology, SceneIk, Lights & PiP Optic
+    internal static ConfigEntry<bool> V25MetaXrStaticThrottle;
+    internal static ConfigEntry<bool> V25LodSmartCombatCull;
+    internal static ConfigEntry<bool> V25P302ThrottleT3ArmsAnim;
+    internal static ConfigEntry<bool> V25M4U1ThrottleT2Parallel;
+    internal static ConfigEntry<bool> V25P401SceneIkDirect;
+    internal static ConfigEntry<CoreIsolationMode> V25CoreIsolationMode;
+    internal static ConfigEntry<int> V25JobQueueSpinUs;
+    internal static ConfigEntry<bool> V25LightCullOpt;
+    internal static ConfigEntry<bool> V25OpticLodCache;
+    internal static ConfigEntry<OpticShadowMode> V25OpticShadowMode;
+
+    // 12. V2.5 Wave 2: Optional Shadow & Loot Tradeoffs (Default Vanilla = Zero Visual Change)
+    internal static ConfigEntry<LootShadowMode> V25LootShadowMode;
+    internal static ConfigEntry<float> V25LootShadowMaxExtent;
+    internal static ConfigEntry<GlobalShadowMode> V25GlobalShadowMode;
+    internal static ConfigEntry<ShadowCascadeMode> V25ShadowCascadeMode;
+    internal static ConfigEntry<float> V25ShadowOutdoorScale;
+    internal static ConfigEntry<float> V25ShadowIndoorScale;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1aEnable.Value;
@@ -169,6 +227,9 @@ internal static class ModConfig
             if (V2P105PhysicsRust.Value) tag += "_P105Phy";
             if (V2P301Clouds10Hz.Value) tag += "_P301Cld";
             if (V2P303Scope6mCull.Value) tag += "_P303Scp";
+            if (V25GlobalShadowMode.Value != GlobalShadowMode.Vanilla) tag += $"_Shd{V25GlobalShadowMode.Value}";
+            if (V25ShadowCascadeMode.Value != ShadowCascadeMode.Vanilla) tag += $"_Casc{V25ShadowCascadeMode.Value}";
+            if (V25LootShadowMode.Value != LootShadowMode.Vanilla) tag += $"_P308{V25LootShadowMode.Value}";
         }
         else if (IsM4Active)
         {
@@ -686,5 +747,111 @@ internal static class ModConfig
             "V22CullFlagsAvx2",
             true,
             "v2.2 [UnityPlayer.dll]: Camera.Cull 全图 9 万渲染器标志字节扫描 (UP!0x1470390) 改用 32 路 AVX2 vpcmpeqb 向量化（100% 数学等价，32x 扫描吞吐）");
+
+        // === 11. V2.5: Engine, Topology, SceneIk, Lights & PiP Optic ===
+        V25MetaXrStaticThrottle = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25MetaXrStaticThrottle",
+            true,
+            "v2.5 [GameAssembly]: MetaXRAcousticGeometry.LateUpdate 静态建筑 4Hz 节流（街区消除上千栋静态墙体每帧空查 transform.hasChanged，零听感损失）");
+
+        V25LodSmartCombatCull = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25LodSmartCombatCull",
+            true,
+            "v2.5 [BodyLOD]: 修复远距屏外/墙后 AI 互殴时因 IsCombat 误升 T0/T1 导致的户外图 LOD 坍塌（进入视锥/开镜/近距仍 0 帧满保真唤醒，大脑 100% 满血）");
+
+        V25P302ThrottleT3ArmsAnim = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25P302ThrottleT3ArmsAnim",
+            true,
+            "v2.5.1 P3-02 [M4-U1 扩展]: 将 T2/T3 远距与离屏 AI 的 ArmsAnimator 同步纳入 Rust M4-U1 8 核并行过滤表（T2/T3 早已剥离 Arms 掩码，消灭 85Hz 手臂 PlayableGraph 空转，开镜/近距/受击 0 帧恢复）");
+
+        V25M4U1ThrottleT2Parallel = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25M4U1ThrottleT2Parallel",
+            true,
+            "v2.5.1 [M4-U1 户外图突破]: 在 M4/V2 档位让 T2（>80m 非开镜远距可见 AI）躯干动画走 Rust M4-U1 8 核并行步长（默认 stride=2，约 30~40Hz 精确累时补偿），大幅削减户外图动画等待与骨骼 SyncTransforms 压力，开镜/近距/受击 0 帧满帧恢复");
+
+        V25P401SceneIkDirect = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25P401SceneIkDirect",
+            true,
+            "v2.5 P4-01b [GameAssembly]: SceneIk 骨骼解算结果原生原地写回（可见角色 <=48 时跳过每帧 6 次 TransformAccessArray 重建与 6 次微任务 Job 往返，100% 数值等价）");
+
+        V25CoreIsolationMode = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25CoreIsolationMode",
+            CoreIsolationMode.AllCores,
+            "v2.5.1 [调度策略]: AllCores=默认全逻辑核自由调度（实测零 ReadyDelay 卡顿且避开 C0 驱动中断，8C/16T 最佳）；CoreIsolated=避开 C0 中断核的软隔离优选（不再硬钉单核，仅推荐双 CCD / 混合核手动 A/B 对比）");
+
+        V25JobQueueSpinUs = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25JobQueueSpinUs",
+            60,
+            new ConfigDescription(
+                "v2.5.1 [v2.2-U1 自旋微秒数]: JobWorker 进内核休眠前的用户态自旋预算 (us)。实测甜点 60us（54% 自旋唤醒率、低上下文切换，且 45W i7-11800H 稳态仅 35W 不撞功耗墙；0=关闭 WaitOnAddress 前自旋）",
+                new AcceptableValueRange<int>(0, 100)));
+
+        V25LightCullOpt = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25LightCullOpt",
+            true,
+            "v2.5 [UnityPlayer.dll]: LightManager::CullLights 街区大灯加速（内联烘焙/范围检查 + intensity 提前淘汰 + 两级软件预取 + 同帧活跃灯紧凑缓存供 PiP 副相机秒扫，100% 数学零副作用）");
+
+        V25OpticLodCache = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25OpticLodCache",
+            true,
+            "v2.5 [UnityPlayer.dll]: PiP 高倍镜 OpticCamera 专属 LODGroup 20Hz 缓存（变倍或移动 >=0.5m 0 帧刷新，跳过 70%~75% 副相机重复全图 LODGroup 计算，主相机 100% 原版）");
+
+        V25OpticShadowMode = config.Bind(
+            "11. V2.5 (Engine, Topology & PiP)",
+            "V25OpticShadowMode",
+            OpticShadowMode.Vanilla,
+            "v2.5 [PiP 开镜阴影独立开关・可选画质取舍]: 仅在 PiP 副相机渲染瞬间动态缩短阴影距离（零 RenderTexture 重分配/零 Shader 重编译，主相机 100% 原版阴影）：Vanilla=原版（默认零画质改动），Half=倍镜内 50% 阴影距离，Quarter=25%，Off=关闭倍镜内阴影（大幅降低开镜 CPU+GPU 掉帧）");
+
+        // === 12. V2.5 Wave 2: Optional Global Shadow & Loot Shadow Tradeoffs (Default Vanilla) ===
+        V25LootShadowMode = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25LootShadowMode",
+            LootShadowMode.Vanilla,
+            "v2.5 P3-08 [可选画质取舍・默认关闭]: 关闭地面散落战利品（LootItem）动态阴影投射（严格排除尸体 Corpse，拾取/回池由原版 RestoreShadows 自动还原，局内 F12 热切换即时无损生效）：Vanilla=原版关闭，SmallOnly=仅关闭小件散落物阴影（保留大背包/步枪），AllLoot=关闭全部非尸体散落物阴影");
+
+        V25LootShadowMaxExtent = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25LootShadowMaxExtent",
+            0.35f,
+            new ConfigDescription(
+                "v2.5 P3-08 [SmallOnly 尺寸阈值 (m)]: 仅当 V25LootShadowMode=SmallOnly 时生效；包围盒半轴长度 <= 此值的小件物资关闭阴影投射（默认 0.35m，覆盖螺丝/食物/医疗/弹匣/配件等绝大多数散落小件）",
+                new AcceptableValueRange<float>(0.10f, 1.50f)));
+
+        V25GlobalShadowMode = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25GlobalShadowMode",
+            GlobalShadowMode.Vanilla,
+            "v2.5 E0-3 [全局阴影距离自适应/阶梯・可选画质取舍・默认关闭]: 针对 9 万+阴影投射体直击 Camera.Cull_ShadowEntry 与阴影绘制提交（零 RenderTexture 重分配、热成像自动让渡、进出室内平滑过渡）：Vanilla=原版，Adaptive=室外75%(街区65%)/室内45%/地堡30%甜点，Scale75=75%，Scale50=50%，Scale35=35%，Custom=使用下方自定义室外/室内倍率");
+
+        V25ShadowCascadeMode = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25ShadowCascadeMode",
+            ShadowCascadeMode.Vanilla,
+            "v2.5 E0-3 [全局阴影级联数・可选画质取舍・默认关闭]: 静态调节 QualitySettings.shadowCascades（绝不逐相机切换、不高于原版画质设定、退局/关闭自动还原）：Vanilla=原版，TwoCascades=强制 2 级联（将 4 级联阴影剔除与绘制 Pass 砍半），NoCascades=1 级联（极限 CPU 减负/测绘用）");
+
+        V25ShadowOutdoorScale = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25ShadowOutdoorScale",
+            0.75f,
+            new ConfigDescription(
+                "v2.5 E0-3 [Custom 室外阴影距离倍率]: 仅在 V25GlobalShadowMode=Custom 时生效（相对游戏原版实时阴影距离的比例）",
+                new AcceptableValueRange<float>(0.15f, 1.00f)));
+
+        V25ShadowIndoorScale = config.Bind(
+            "12. V2.5 Shadows & Loot (Optional Tradeoffs)",
+            "V25ShadowIndoorScale",
+            0.45f,
+            new ConfigDescription(
+                "v2.5 E0-3 [Custom 室内/地堡阴影距离倍率]: 仅在 V25GlobalShadowMode=Custom 时生效（自动通过 EnvironmentManager 识别室内外）",
+                new AcceptableValueRange<float>(0.10f, 1.00f)));
     }
 }

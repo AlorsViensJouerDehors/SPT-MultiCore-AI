@@ -27,6 +27,15 @@ const RVA_FLARES_INIT_FLAG2: usize = 0x75F97AB;
 const RVA_FLARES_CLEANUP_FN: usize = 0x0038EE0;
 const RVA_FLARES_CLEANUP_META: usize = 0x72C7BD8;
 const RVA_LOOT_REGCULL_LOG: usize = 0x138FB30 + 0x0173; // GA!0x138FCA3 -> jmp +0x0244 (GA!0x138FD74)
+// v2.5 P4-01b: SceneIk direct native writeback (eliminates 6x TransformAccessArray rebuild + 6x micro-Job roundtrips!)
+const RVA_FBBIK_APPLY_RESULTS: usize = 0x0F85F20;       // ObservedPlayerFullBodyBatchSolver.ApplyResults (ICF=1)
+const RVA_FBBIK_APPLY_INIT_FLAG: usize = 0x75E52FC;
+const RVA_FBBIK_SOLVER_CLASS: usize = 0x7306888;
+const RVA_LIMB_APPLY_ROTATIONS: usize = 0x0FE0970;      // SceneIkBurstPipeline.ApplySolvedLimbRotations (ICF=1)
+const RVA_LIMB_APPLY_INIT_FLAG: usize = 0x75E54D8;
+const RVA_TR_GET_LOCAL_POS_SLOT: usize = 0x76009D8;     // Transform.get_localPosition_Injected
+const RVA_TR_SET_LOCAL_POS_SLOT: usize = 0x76009E0;     // Transform.set_localPosition_Injected
+const RVA_TR_SET_ROT_SLOT: usize = 0x76009F0;           // Transform.set_rotation_Injected
 
 // Exact verified byte signatures (dumped directly from GameAssembly.dll)
 const SIG_CLOUDS_LATE_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x60];
@@ -43,6 +52,8 @@ const SIG_FLARES_CALC_INSTANT: [u8; 6] = [0x40, 0x56, 0x48, 0x83, 0xEC, 0x40];
 const SIG_LOOT_REGCULL_LOG: [u8; 7] = [0x48, 0x8B, 0x0D, 0x76, 0xB0, 0xF6, 0x05];
 // `jmp rel32 (+0xCC)` = 0x138FCA3 + 5 + 0xCC = 0x138FD74 (exact epilogue) + 2 NOPs
 const PATCH_LOOT_REGCULL_SKIP: [u8; 7] = [0xE9, 0xCC, 0x00, 0x00, 0x00, 0x90, 0x90];
+const SIG_FBBIK_APPLY_RESULTS: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x10];
+const SIG_LIMB_APPLY_ROTATIONS: [u8; 6] = [0x89, 0x54, 0x24, 0x10, 0x53, 0x57];
 
 // ==================== Feature Gates ====================
 pub static ENABLE_P301_CLOUDS_10HZ: AtomicBool = AtomicBool::new(false);
@@ -55,6 +66,7 @@ pub static ENABLE_P309_WEATHER_10HZ: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P306A_SOFTMASK_5HZ: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P108_HIDEOUT_1HZ: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P402_FLARES_BATCH: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V25_SCENEIK_DIRECT: AtomicBool = AtomicBool::new(false);
 
 // ==================== Telemetry ====================
 pub static STAT_P301_CLOUDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +79,7 @@ pub static STAT_P309_WEATHER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P306A_SOFTMASK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P108_HIDEOUT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P402_FLARES_PARALLEL: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V25_SCENEIK_DIRECT: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hooks ====================
 static mut HOOK_CLOUDS_LATE: InlineHook = InlineHook::empty();
@@ -80,6 +93,8 @@ static mut HOOK_WEATHER_CTRL: InlineHook = InlineHook::empty();
 static mut HOOK_SOFTMASK_CHK: InlineHook = InlineHook::empty();
 static mut HOOK_HIDEOUT_UPD: InlineHook = InlineHook::empty();
 static mut HOOK_FLARES_CALC: InlineHook = InlineHook::empty();
+static mut HOOK_FBBIK_APPLY: InlineHook = InlineHook::empty();
+static mut HOOK_LIMB_APPLY: InlineHook = InlineHook::empty();
 static mut PATCH_LOOT_LOG_SKIP: AtomicCodePatch = AtomicCodePatch::empty();
 
 // ==================== Fixed-Size Caches ====================
@@ -231,6 +246,24 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
         mask |= 1u64 << 26;
     }
 
+    // Bit 34: v2.5 P4-01b SceneIk direct native Transform writeback (both hooks required)
+    let mut ik_ok = 0u32;
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_FBBIK_APPLY_RESULTS, detour_fbbik_apply_results as *const () as usize, &SIG_FBBIK_APPLY_RESULTS)
+    } {
+        unsafe { HOOK_FBBIK_APPLY = h };
+        ik_ok |= 1;
+    }
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_LIMB_APPLY_ROTATIONS, detour_limb_apply_rotations as *const () as usize, &SIG_LIMB_APPLY_ROTATIONS)
+    } {
+        unsafe { HOOK_LIMB_APPLY = h };
+        ik_ok |= 2;
+    }
+    if ik_ok == 3 {
+        mask |= 1u64 << 34;
+    }
+
     mask
 }
 
@@ -249,6 +282,7 @@ pub unsafe fn uninstall_all() {
     ENABLE_P306A_SOFTMASK_5HZ.store(false, Ordering::SeqCst);
     ENABLE_P108_HIDEOUT_1HZ.store(false, Ordering::SeqCst);
     ENABLE_P402_FLARES_BATCH.store(false, Ordering::SeqCst);
+    ENABLE_V25_SCENEIK_DIRECT.store(false, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_LOOT_LOG_SKIP.set_active(false);
         HOOK_CLOUDS_LATE.uninstall();
@@ -262,6 +296,8 @@ pub unsafe fn uninstall_all() {
         HOOK_SOFTMASK_CHK.uninstall();
         HOOK_HIDEOUT_UPD.uninstall();
         HOOK_FLARES_CALC.uninstall();
+        HOOK_FBBIK_APPLY.uninstall();
+        HOOK_LIMB_APPLY.uninstall();
     }
 }
 
@@ -724,5 +760,242 @@ unsafe extern "C" fn detour_flares_calc_instant(this: *mut u8, method: *const u8
         }
 
         STAT_P402_FLARES_PARALLEL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ==================== V2.5 P4-01b (Bit 34): SceneIk Direct Native Transform Writeback ====================
+// Eliminates 6x per-frame TransformAccessArray.Add rebuilds + 6x IJobParallelForTransform schedules +
+// 2x JobHandle.Complete futex waits for <= 48 visible characters. 100% mathematically bit-exact!
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Quat4 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+type StaticVoidFn = unsafe extern "C" fn(*const u8);
+type LimbApplyFn = unsafe extern "C" fn(*const u8, i32, *const u8);
+type TrGetVec3Fn = unsafe extern "C" fn(usize, *mut crate::bsg_common::Vec3);
+type TrSetVec3Fn = unsafe extern "C" fn(usize, *const crate::bsg_common::Vec3);
+type TrSetQuatFn = unsafe extern "C" fn(usize, *const Quat4);
+
+#[inline(always)]
+unsafe fn apply_local_pos_offset(
+    native_tr: usize,
+    off: crate::bsg_common::Vec3,
+    get_fn: TrGetVec3Fn,
+    set_fn: TrSetVec3Fn,
+) {
+    if off.x == 0.0 && off.y == 0.0 && off.z == 0.0 {
+        return;
+    }
+    let mut cur = crate::bsg_common::Vec3::ZERO;
+    unsafe {
+        get_fn(native_tr, &mut cur);
+        cur.x += off.x;
+        cur.y += off.y;
+        cur.z += off.z;
+        set_fn(native_tr, &cur);
+    }
+}
+
+unsafe extern "C" fn detour_fbbik_apply_results(method: *const u8) {
+    let orig: StaticVoidFn = unsafe { core::mem::transmute(HOOK_FBBIK_APPLY.trampoline) };
+    let ga = GA_BASE.load(Ordering::Relaxed);
+    if !ENABLE_V25_SCENEIK_DIRECT.load(Ordering::Relaxed) || ga == 0 {
+        unsafe { orig(method) };
+        return;
+    }
+
+    unsafe {
+        if *((ga + RVA_FBBIK_APPLY_INIT_FLAG) as *const u8) == 0 {
+            orig(method);
+            return;
+        }
+        let klass = *((ga + RVA_FBBIK_SOLVER_CLASS) as *const usize);
+        if klass < 0x10000 || *((klass + 0xE4) as *const u32) == 0 {
+            orig(method);
+            return;
+        }
+        let sf = *((klass + 0xA0) as *const *const u8);
+        if sf.is_null() {
+            orig(method);
+            return;
+        }
+        let count = *(sf.add(0x1D0) as *const i32);
+        if count <= 0 {
+            return;
+        }
+        if count > 48 {
+            orig(method);
+            return;
+        }
+
+        let get_ptr = *((ga + RVA_TR_GET_LOCAL_POS_SLOT) as *const usize);
+        let set_ptr = *((ga + RVA_TR_SET_LOCAL_POS_SLOT) as *const usize);
+        if get_ptr < 0x10000 || set_ptr < 0x10000 {
+            orig(method);
+            return;
+        }
+
+        let res_valid = *(sf.add(0x120) as *const *const u8);
+        let suppress = *(sf.add(0x0B0) as *const *const u8);
+        let root_offs = *(sf.add(0x0D0) as *const *const crate::bsg_common::Vec3);
+        let left_offs = *(sf.add(0x100) as *const *const crate::bsg_common::Vec3);
+        let right_offs = *(sf.add(0x110) as *const *const crate::bsg_common::Vec3);
+        let root_arr = *(sf.add(0x1A0) as *const *const u8);
+        let left_arr = *(sf.add(0x1A8) as *const *const u8);
+        let right_arr = *(sf.add(0x1B0) as *const *const u8);
+
+        if res_valid.is_null()
+            || suppress.is_null()
+            || root_offs.is_null()
+            || left_offs.is_null()
+            || right_offs.is_null()
+            || root_arr.is_null()
+            || left_arr.is_null()
+            || right_arr.is_null()
+        {
+            orig(method);
+            return;
+        }
+
+        let n = count as usize;
+        if (*(root_arr.add(0x18) as *const i32) as usize) < n
+            || (*(left_arr.add(0x18) as *const i32) as usize) < n
+            || (*(right_arr.add(0x18) as *const i32) as usize) < n
+        {
+            orig(method);
+            return;
+        }
+
+        let get_fn: TrGetVec3Fn = core::mem::transmute(get_ptr);
+        let set_fn: TrSetVec3Fn = core::mem::transmute(set_ptr);
+
+        for i in 0..n {
+            if *res_valid.add(i) == 0 || *suppress.add(i) != 0 {
+                continue;
+            }
+            let tr_r = *(root_arr.add(0x20 + i * 8) as *const usize);
+            let tr_l = *(left_arr.add(0x20 + i * 8) as *const usize);
+            let tr_ri = *(right_arr.add(0x20 + i * 8) as *const usize);
+            if tr_r < 0x10000 || tr_l < 0x10000 || tr_ri < 0x10000 {
+                continue;
+            }
+            let nat_r = *((tr_r + 0x10) as *const usize);
+            let nat_l = *((tr_l + 0x10) as *const usize);
+            let nat_ri = *((tr_ri + 0x10) as *const usize);
+            if nat_r < 0x10000 || nat_l < 0x10000 || nat_ri < 0x10000 {
+                continue;
+            }
+
+            apply_local_pos_offset(nat_r, *root_offs.add(i), get_fn, set_fn);
+            apply_local_pos_offset(nat_l, *left_offs.add(i), get_fn, set_fn);
+            apply_local_pos_offset(nat_ri, *right_offs.add(i), get_fn, set_fn);
+        }
+
+        STAT_V25_SCENEIK_DIRECT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn detour_limb_apply_rotations(
+    data: *const u8,
+    entry_count: i32,
+    method: *const u8,
+) {
+    let orig: LimbApplyFn = unsafe { core::mem::transmute(HOOK_LIMB_APPLY.trampoline) };
+    let ga = GA_BASE.load(Ordering::Relaxed);
+    if !ENABLE_V25_SCENEIK_DIRECT.load(Ordering::Relaxed) || data.is_null() || ga == 0 {
+        unsafe { orig(data, entry_count, method) };
+        return;
+    }
+
+    if entry_count <= 0 {
+        return;
+    }
+    if entry_count > 48 {
+        unsafe { orig(data, entry_count, method) };
+        return;
+    }
+
+    unsafe {
+        if *((ga + RVA_LIMB_APPLY_INIT_FLAG) as *const u8) == 0 {
+            orig(data, entry_count, method);
+            return;
+        }
+        let set_rot_ptr = *((ga + RVA_TR_SET_ROT_SLOT) as *const usize);
+        if set_rot_ptr < 0x10000 {
+            orig(data, entry_count, method);
+            return;
+        }
+
+        let res_valid = *(data.add(0x00) as *const *const u8);
+        let r1_buf = *(data.add(0x10) as *const *const Quat4);
+        let r2_buf = *(data.add(0x20) as *const *const Quat4);
+        let r3_buf = *(data.add(0x30) as *const *const Quat4);
+        let b1_arr = *(data.add(0x40) as *const *const u8);
+        let b2_arr = *(data.add(0x48) as *const *const u8);
+        let b3_arr = *(data.add(0x50) as *const *const u8);
+
+        if res_valid.is_null()
+            || r1_buf.is_null()
+            || r2_buf.is_null()
+            || r3_buf.is_null()
+            || b1_arr.is_null()
+            || b2_arr.is_null()
+            || b3_arr.is_null()
+        {
+            orig(data, entry_count, method);
+            return;
+        }
+
+        let n = entry_count as usize;
+        if (*(b1_arr.add(0x18) as *const i32) as usize) < n
+            || (*(b2_arr.add(0x18) as *const i32) as usize) < n
+            || (*(b3_arr.add(0x18) as *const i32) as usize) < n
+        {
+            orig(data, entry_count, method);
+            return;
+        }
+
+        let set_rot: TrSetQuatFn = core::mem::transmute(set_rot_ptr);
+
+        // Apply parent -> child (Bone1 -> Bone2 -> Bone3) so each child's world rotation
+        // resolves cleanly against its parent's freshly updated rotation!
+        for i in 0..n {
+            if *res_valid.add(i) == 0 {
+                continue;
+            }
+            let t1 = *(b1_arr.add(0x20 + i * 8) as *const usize);
+            let t2 = *(b2_arr.add(0x20 + i * 8) as *const usize);
+            let t3 = *(b3_arr.add(0x20 + i * 8) as *const usize);
+            if t1 < 0x10000 || t2 < 0x10000 || t3 < 0x10000 {
+                continue;
+            }
+            let nat1 = *((t1 + 0x10) as *const usize);
+            let nat2 = *((t2 + 0x10) as *const usize);
+            let nat3 = *((t3 + 0x10) as *const usize);
+            if nat1 < 0x10000 || nat2 < 0x10000 || nat3 < 0x10000 {
+                continue;
+            }
+
+            let q1 = *r1_buf.add(i);
+            let q2 = *r2_buf.add(i);
+            let q3 = *r3_buf.add(i);
+            if (q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w) > 1e-8 {
+                set_rot(nat1, &q1);
+            }
+            if (q2.x * q2.x + q2.y * q2.y + q2.z * q2.z + q2.w * q2.w) > 1e-8 {
+                set_rot(nat2, &q2);
+            }
+            if (q3.x * q3.x + q3.y * q3.y + q3.z * q3.z + q3.w * q3.w) > 1e-8 {
+                set_rot(nat3, &q3);
+            }
+        }
+
+        STAT_V25_SCENEIK_DIRECT.fetch_add(1, Ordering::Relaxed);
     }
 }

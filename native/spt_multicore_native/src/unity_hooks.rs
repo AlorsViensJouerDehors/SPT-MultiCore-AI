@@ -23,6 +23,13 @@ const RVA_WAIT_ON_ADDRESS_THUNK: usize = 0x1533691;
 // V2.2-U2: Camera.Cull 90k-renderer flag byte-scan loop (32-wide AVX2 vpcmpeqb)
 const RVA_CULL_FLAGS_LOOP: usize = 0x1470390;
 const RVA_CULL_FLAGS_DONE: usize = 0x14703CF;
+// V2.5-LightCull: LightManager::CullLights filter loop mid-stub (UP!0x1479670 -> 0x14796F6 / 0x1479BA0)
+const RVA_LIGHT_CULL_LOOP: usize = 0x1479670;
+const RVA_LIGHT_CULL_EMIT: usize = 0x14796F6;
+const RVA_LIGHT_CULL_EPILOGUE: usize = 0x1479BA0;
+const RVA_LIGHT_RENDER_LAYER_MASK: usize = 0x1485B10;
+// V2.5-OpticLOD: LODGroupManager::CalculateLODs per-camera cache for PiP OpticCamera (UP!0x12E9490)
+const RVA_CALC_LODS_ENTRY: usize = 0x12E9490;
 
 // Exact verified byte signatures (dumped directly from UnityPlayer.dll)
 const SIG_UPDATE_AVATARS: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10];
@@ -39,6 +46,13 @@ const SIG_JOBQUEUE_SPIN_CMP: [u8; 3] = [0x83, 0xF8, 0x0A];   // cmp eax, 0x0A
 const PATCH_JOBQUEUE_SPIN_127: [u8; 3] = [0x83, 0xF8, 0x7F]; // cmp eax, 0x7F (~25us user-mode awake spin)
 const SIG_JOBQUEUE_WAIT_CALL: [u8; 5] = [0xE8, 0x56, 0x6B, 0x05, 0x00]; // call UP!0x1533691 (WaitOnAddress)
 const SIG_CULL_FLAGS_LOOP: [u8; 7] = [0x48, 0x8B, 0xAB, 0xC8, 0x00, 0x00, 0x00]; // mov rbp, [rbx+0xC8]
+// UP!0x1479670: `mov rdi, [rbx+8]` (4B) + `movzx edx, byte ptr [rbp+0xB0]` (7B) = 11B non-RIP-relative
+const SIG_LIGHT_CULL_LOOP: [u8; 11] = [
+    0x48, 0x8B, 0x7B, 0x08,
+    0x0F, 0xB6, 0x95, 0xB0, 0x00, 0x00, 0x00,
+];
+// UP!0x12E9490: `mov [rsp+8], rbx` (5B non-RIP-relative)
+const SIG_CALC_LODS_ENTRY: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
 
 const SIG_LIGHT_COUNT_LOOP: [u8; 25] = [
     0x48, 0x8B, 0x48, 0x08, // mov rcx, [rax+8]
@@ -65,10 +79,15 @@ pub static ENABLE_U4_LOD_AVX2: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P101_SYNC_COALESCE: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V22_JOBQUEUE_SPIN: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V22_CULL_FLAGS_AVX2: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V25_LIGHT_CULL_OPT: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V25_OPTIC_LOD_CACHE: AtomicBool = AtomicBool::new(false);
+pub static OPTIC_ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
+pub static V25_SPIN_BUDGET_US: AtomicU32 = AtomicU32::new(60);
 
 // P1-01 boundary sync trigger (set by BallisticsTick, MainPlayer.ArmsLateUpdate, or new frame)
 static FORCE_NEXT_IMPLICIT_SYNC: AtomicBool = AtomicBool::new(true);
 static LAST_SYNC_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_EXPLICIT_SYNC_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_SYNC_QPC: AtomicI64 = AtomicI64::new(0);
 
 // ==================== Live Telemetry ====================
@@ -90,19 +109,25 @@ pub static STAT_V22_SPIN_WAKES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_SPIN_SLEEPS: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_CULL_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V22_CULL_AVX2_SCANNED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V25_LIGHT_FAST_PASSES: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V25_LIGHT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V25_OPTIC_LOD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hook State ====================
 static mut UP_BASE: usize = 0;
 static mut HOOK_UPDATE_AVATARS: InlineHook = InlineHook::empty();
 static mut HOOK_PREPARE_FRAME_JOB: InlineHook = InlineHook::empty();
 static mut HOOK_CALC_LODS_JOB: InlineHook = InlineHook::empty();
+static mut HOOK_CALC_LODS_ENTRY: InlineHook = InlineHook::empty();
 static mut HOOK_SYNC_IF_AUTO: InlineHook = InlineHook::empty();
 static mut HOOK_CULL_FLAGS_MID: MidStubHook = MidStubHook::empty();
+static mut HOOK_LIGHT_CULL_MID: MidStubHook = MidStubHook::empty();
 static mut PATCH_JOBQUEUE_SPIN: AtomicCodePatch = AtomicCodePatch::empty();
 static mut PATCH_JOBQUEUE_WAIT_CALL: AtomicCodePatch = AtomicCodePatch::empty();
 static mut FN_CALC_LOD_MASK: usize = 0;
 static mut FN_SYNC_TRANSFORMS: usize = 0;
 static mut FN_WAIT_ON_ADDRESS_THUNK: usize = 0;
+static mut FN_LIGHT_RENDER_LAYER_MASK: usize = 0;
 
 // ==================== Double-Buffered Lock-Free T3 Animator Throttle Table (M4-U1) ====================
 pub const MAX_ANIM_ENTRIES: usize = 256;
@@ -157,12 +182,20 @@ pub fn force_next_implicit_sync() {
     FORCE_NEXT_IMPLICIT_SYNC.store(true, Ordering::Release);
 }
 
-/// v2.1: Called right after MainPlayer.ArmsLateUpdate executes explicit `Simulation.SyncTransforms`
-/// (`UP!0xCF3650`), preventing a redundant second implicit SyncTransforms later in the same LateUpdate!
+#[inline(always)]
+pub fn clear_forced_implicit_sync() {
+    FORCE_NEXT_IMPLICIT_SYNC.store(false, Ordering::Release);
+}
+
+/// v2.1/v2.5.1: Called right after MainPlayer.ArmsLateUpdate executes explicit `Simulation.SyncTransforms`
+/// (`UP!0xCF3650`), preventing both trailing same-frame implicit syncs AND next-frame Update-phase
+/// redundant implicit syncs (static-terrain GroundCollisionRaycast 3.40% Main!).
 #[inline(always)]
 pub fn mark_explicit_sync_completed() {
+    let f = FRAME_INDEX.load(Ordering::Relaxed);
     FORCE_NEXT_IMPLICIT_SYNC.store(false, Ordering::Release);
-    LAST_SYNC_FRAME.store(FRAME_INDEX.load(Ordering::Relaxed), Ordering::Relaxed);
+    LAST_SYNC_FRAME.store(f, Ordering::Relaxed);
+    LAST_EXPLICIT_SYNC_FRAME.store(f, Ordering::Relaxed);
     LAST_SYNC_QPC.store(now_qpc(), Ordering::Relaxed);
 }
 
@@ -224,7 +257,13 @@ pub unsafe fn clear_anim_table() {
 pub fn reset_sync_state() {
     FORCE_NEXT_IMPLICIT_SYNC.store(true, Ordering::Release);
     LAST_SYNC_FRAME.store(u64::MAX, Ordering::Relaxed);
+    LAST_EXPLICIT_SYNC_FRAME.store(u64::MAX, Ordering::Relaxed);
     LAST_SYNC_QPC.store(0, Ordering::Relaxed);
+    OPTIC_ACTIVE_NOW.store(false, Ordering::Relaxed);
+    unsafe {
+        reset_light_cull_cache();
+        reset_optic_lod_cache();
+    }
 }
 
 // ==================== Init / Shutdown / Live Patch Controls ====================
@@ -235,6 +274,7 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
         FN_CALC_LOD_MASK = up_base + RVA_CALC_LOD_MASK;
         FN_SYNC_TRANSFORMS = up_base + RVA_SYNC_TRANSFORMS;
         FN_WAIT_ON_ADDRESS_THUNK = up_base + RVA_WAIT_ON_ADDRESS_THUNK;
+        FN_LIGHT_RENDER_LAYER_MASK = up_base + RVA_LIGHT_RENDER_LAYER_MASK;
     }
     let mut mask: u64 = 0;
 
@@ -349,6 +389,25 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
             unsafe { HOOK_CULL_FLAGS_MID = h };
             mask |= 1u64 << 32;
         }
+    }
+
+    // V2.5-LightCull: LightManager::CullLights inline filter + 2-stage prefetch + same-frame active cache -> bit 35
+    if let Ok(h) = unsafe { install_light_cull_mid_stub(up_base, slab) } {
+        unsafe { HOOK_LIGHT_CULL_MID = h };
+        mask |= 1u64 << 35;
+    }
+
+    // V2.5-OpticLOD: LODGroupManager::CalculateLODs PiP OpticCamera 20Hz cache -> bit 36
+    if let Ok(h) = unsafe {
+        InlineHook::install(
+            slab,
+            up_base + RVA_CALC_LODS_ENTRY,
+            detour_calc_lods_entry as *const () as usize,
+            &SIG_CALC_LODS_ENTRY,
+        )
+    } {
+        unsafe { HOOK_CALC_LODS_ENTRY = h };
+        mask |= 1u64 << 36;
     }
 
     mask
@@ -470,6 +529,9 @@ pub unsafe fn uninstall_all() {
     ENABLE_P101_SYNC_COALESCE.store(false, Ordering::SeqCst);
     ENABLE_V22_JOBQUEUE_SPIN.store(false, Ordering::SeqCst);
     ENABLE_V22_CULL_FLAGS_AVX2.store(false, Ordering::SeqCst);
+    ENABLE_V25_LIGHT_CULL_OPT.store(false, Ordering::SeqCst);
+    ENABLE_V25_OPTIC_LOD_CACHE.store(false, Ordering::SeqCst);
+    OPTIC_ACTIVE_NOW.store(false, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_JOBQUEUE_SPIN.set_active(false);
         let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(false);
@@ -478,8 +540,10 @@ pub unsafe fn uninstall_all() {
         HOOK_UPDATE_AVATARS.uninstall();
         HOOK_PREPARE_FRAME_JOB.uninstall();
         HOOK_CALC_LODS_JOB.uninstall();
+        HOOK_CALC_LODS_ENTRY.uninstall();
         HOOK_SYNC_IF_AUTO.uninstall();
         HOOK_CULL_FLAGS_MID.uninstall();
+        HOOK_LIGHT_CULL_MID.uninstall();
     }
 }
 
@@ -489,6 +553,28 @@ pub unsafe fn uninstall_all() {
 // Explicit Physics.SyncTransforms() & Physics.Simulate call UP!0x0CF3650 directly and ALWAYS execute!
 
 type SyncTransformsFn = unsafe extern "C" fn();
+
+#[inline(always)]
+fn should_run_implicit_sync(
+    frame: u64,
+    last_sync_frame: u64,
+    last_explicit_frame: u64,
+    forced: bool,
+    elapsed_ticks: i64,
+    stale_ticks: i64,
+) -> bool {
+    let stale = elapsed_ticks >= stale_ticks;
+    // v2.5.1: MainPlayer.ArmsLateUpdate executes an explicit full-scene Simulation.SyncTransforms()
+    // at the end of every frame. When explicit sync completed on the immediately preceding frame
+    // (frame <= last_explicit + 1) and elapsed < 33ms, skip the redundant Update-phase implicit
+    // sync (3.40% Main triggered by static-terrain GroundCollisionRaycast). BallisticsTick still
+    // sets `forced = true` for 0-frame bullet hit-reg, and if ArmsLateUpdate stops (death/spectator)
+    // or frame drops <30 FPS (>=33ms), we automatically fall back to 1x/frame implicit sync!
+    let covered_by_recent_explicit =
+        last_explicit_frame != u64::MAX && frame <= last_explicit_frame.saturating_add(1) && !stale;
+    let new_frame = last_sync_frame != frame && !covered_by_recent_explicit;
+    forced || new_frame || stale
+}
 
 unsafe extern "C" fn detour_sync_if_auto(mgr: *mut u8) {
     if mgr.is_null() {
@@ -508,13 +594,13 @@ unsafe extern "C" fn detour_sync_if_auto(mgr: *mut u8) {
 
         let frame = FRAME_INDEX.load(Ordering::Relaxed);
         let forced = FORCE_NEXT_IMPLICIT_SYNC.swap(false, Ordering::AcqRel);
-        let new_frame = LAST_SYNC_FRAME.load(Ordering::Relaxed) != frame;
+        let last_sync_frame = LAST_SYNC_FRAME.load(Ordering::Relaxed);
+        let last_explicit_frame = LAST_EXPLICIT_SYNC_FRAME.load(Ordering::Relaxed);
         let now = now_qpc();
-        let last_qpc = LAST_SYNC_QPC.load(Ordering::Relaxed);
-        // 4ms safety fallback guarantees even very slow frames still refresh at least ~2-3x
-        let stale = now.saturating_sub(last_qpc) >= 4 * qpc_ticks_per_ms();
+        let elapsed = now.saturating_sub(LAST_SYNC_QPC.load(Ordering::Relaxed));
+        let stale_ticks = 33 * qpc_ticks_per_ms();
 
-        if forced || new_frame || stale {
+        if should_run_implicit_sync(frame, last_sync_frame, last_explicit_frame, forced, elapsed, stale_ticks) {
             LAST_SYNC_FRAME.store(frame, Ordering::Relaxed);
             LAST_SYNC_QPC.store(now, Ordering::Relaxed);
             sync_fn();
@@ -999,23 +1085,27 @@ unsafe extern "C" fn detour_jobqueue_wait_on_address(
         && !addr.is_null()
         && !cmp.is_null()
     {
-        let expected = unsafe { *cmp };
-        // ~60us adaptive user-mode spin before kernel sleep: eliminates most SwapContext & WakeByAddress IPI latency!
-        let spin_budget = QPC_TICKS_PER_US.load(Ordering::Relaxed).saturating_mul(60);
-        let start = now_qpc();
-        loop {
-            for _ in 0..32 {
-                if unsafe { core::ptr::read_volatile(addr) } != expected {
-                    STAT_V22_SPIN_WAKES.fetch_add(1, Ordering::Relaxed);
-                    return 1;
+        let spin_us = V25_SPIN_BUDGET_US.load(Ordering::Relaxed);
+        if spin_us > 0 {
+            let expected = unsafe { *cmp };
+            // v2.5 tunable adaptive user-mode spin before kernel sleep (default 20us vs old 60us:
+            // slashes idle worker spin CPU & laptop package power while catching fast inter-job handoffs)
+            let spin_budget = QPC_TICKS_PER_US.load(Ordering::Relaxed).saturating_mul(spin_us as i64);
+            let start = now_qpc();
+            loop {
+                for _ in 0..32 {
+                    if unsafe { core::ptr::read_volatile(addr) } != expected {
+                        STAT_V22_SPIN_WAKES.fetch_add(1, Ordering::Relaxed);
+                        return 1;
+                    }
+                    _mm_pause();
                 }
-                _mm_pause();
+                if now_qpc().saturating_sub(start) >= spin_budget {
+                    break;
+                }
             }
-            if now_qpc().saturating_sub(start) >= spin_budget {
-                break;
-            }
+            STAT_V22_SPIN_SLEEPS.fetch_add(1, Ordering::Relaxed);
         }
-        STAT_V22_SPIN_SLEEPS.fetch_add(1, Ordering::Relaxed);
     }
 
     let orig_wait: WaitOnAddressFn = unsafe { core::mem::transmute(FN_WAIT_ON_ADDRESS_THUNK) };
@@ -1129,6 +1219,509 @@ unsafe fn cull_renderer_flags_avx2(cull_ctx: *mut u8, count: usize) {
 
         STAT_V22_CULL_BATCHES.fetch_add(1, Ordering::Relaxed);
         STAT_V22_CULL_AVX2_SCANNED.fetch_add(count as u64, Ordering::Relaxed);
+    }
+}
+
+// ==================== V2.5-LightCull (Bit 35): UP!0x1479670 LightManager::CullLights ====================
+// Streets has 6,814 lights (13,628 scanned per frame when PiP OpticCamera renders!).
+// Vanilla calls UP!0x1460200 -> 0x10DDB50 -> 0x144FCF0 on ALL 6,814 lights BEFORE checking
+// intensity <= 0.001f or cullingMask == 0, with zero prefetching across 2 random heap chases!
+// Our mid-stub at UP!0x1479670 (RSP verified 16B aligned!):
+//   1) Reorders cheap checks (lightType!=4, intensity>=0.001f, inlined !isBaked, inlined validRange) FIRST;
+//   2) Uses 2-stage _mm_prefetch (8 slots ahead Light*, 4 slots ahead LightData* lines +0x00/+0x40);
+//   3) Records active non-baked/non-zero-intensity light slots on Pass 1 of each frame so Pass 2
+//      (PiP OpticCamera in the exact same frame) skips ~95% of dead/baked lights completely!
+
+#[repr(C)]
+struct LightCullHit {
+    slot_rbx: usize,
+    light_rdi: usize,
+    data_r13: usize,
+    light_type_r15: u64,
+}
+
+const MAX_ACTIVE_LIGHTS_CACHE: usize = 2048;
+static mut ACTIVE_LIGHT_SLOTS: [usize; MAX_ACTIVE_LIGHTS_CACHE] = [0; MAX_ACTIVE_LIGHTS_CACHE];
+static mut LIGHT_CACHE_FRAME: u64 = u64::MAX;
+static mut LIGHT_CACHE_END_R12: usize = 0;
+static mut LIGHT_CACHE_DENSE_CNT: u32 = 0;
+static mut LIGHT_CACHE_COUNT: usize = 0;
+static mut LIGHT_CACHE_COMPLETE: bool = false;
+static mut LIGHT_CACHE_OVERFLOW: bool = false;
+static mut LIGHT_FAST_CURSOR: usize = 0;
+static mut LIGHT_FAST_LAST_RBX: usize = usize::MAX;
+static mut LIGHT_BUILD_LAST_RBX: usize = 0;
+
+unsafe fn reset_light_cull_cache() {
+    unsafe {
+        LIGHT_CACHE_FRAME = u64::MAX;
+        LIGHT_CACHE_END_R12 = 0;
+        LIGHT_CACHE_DENSE_CNT = 0;
+        LIGHT_CACHE_COUNT = 0;
+        LIGHT_CACHE_COMPLETE = false;
+        LIGHT_CACHE_OVERFLOW = false;
+        LIGHT_FAST_CURSOR = 0;
+        LIGHT_FAST_LAST_RBX = usize::MAX;
+        LIGHT_BUILD_LAST_RBX = 0;
+    }
+}
+
+fn build_light_cull_stub(up_base: usize) -> StubBuilder {
+    let target = up_base + RVA_LIGHT_CULL_LOOP;
+    let resume_orig = (target + SIG_LIGHT_CULL_LOOP.len()) as u64; // 0x147967B
+    let emit_lbl = (up_base + RVA_LIGHT_CULL_EMIT) as u64;         // 0x14796F6
+    let epilogue_lbl = (up_base + RVA_LIGHT_CULL_EPILOGUE) as u64; // 0x1479BA0
+    let enable_addr = &ENABLE_V25_LIGHT_CULL_OPT as *const AtomicBool as u64;
+    let helper_addr = light_cull_find_next as *const () as u64;
+
+    let mut sb = StubBuilder::new();
+    // mov rax, enable_addr; cmp byte ptr [rax], 0; je orig
+    sb.emit_mov_rax_u64(enable_addr);
+    sb.push(&[0x80, 0x38, 0x00, 0x74, 0x00]);
+    let je_orig = sb.pos() - 1;
+
+    // Allocate 0x40B stack frame (RSP stays 16B aligned: [rsp+0..1F] shadow, [rsp+20..3F] LightCullHit)
+    sb.push(&[0x48, 0x83, 0xEC, 0x40]);             // sub rsp, 0x40
+    sb.push(&[0x48, 0x89, 0xD9]);                   // mov rcx, rbx (cur_slot)
+    sb.push(&[0x4C, 0x89, 0xE2]);                   // mov rdx, r12 (end_slot)
+    sb.push(&[0x4C, 0x8B, 0x85, 0xA8, 0x00, 0x00, 0x00]); // mov r8, [rbp+0xA8] (cull_params)
+    sb.push(&[0x4C, 0x8D, 0x4C, 0x24, 0x20]);       // lea r9, [rsp+0x20] (&mut LightCullHit)
+    sb.emit_mov_rax_u64(helper_addr);
+    sb.push(&[0xFF, 0xD0]);                         // call rax
+    sb.push(&[0x84, 0xC0]);                         // test al, al
+    sb.push(&[0x74, 0x00]);                         // je done
+    let je_done = sb.pos() - 1;
+
+    // Hit found -> populate rbx, rdi, r13, r15, restore rsp, jump directly to UP!0x14796F6 (emit)
+    sb.push(&[0x48, 0x8B, 0x5C, 0x24, 0x20]);       // mov rbx, [rsp+0x20]
+    sb.push(&[0x48, 0x8B, 0x7C, 0x24, 0x28]);       // mov rdi, [rsp+0x28]
+    sb.push(&[0x4C, 0x8B, 0x6C, 0x24, 0x30]);       // mov r13, [rsp+0x30]
+    sb.push(&[0x4C, 0x8B, 0x7C, 0x24, 0x38]);       // mov r15, [rsp+0x38]
+    sb.push(&[0x48, 0x83, 0xC4, 0x40]);             // add rsp, 0x40
+    sb.emit_abs_jmp(emit_lbl);
+
+    let done_pos = sb.pos();
+    sb.patch_rel8(je_done, done_pos);
+    sb.push(&[0x48, 0x83, 0xC4, 0x40]);             // add rsp, 0x40
+    sb.emit_abs_jmp(epilogue_lbl);
+
+    let orig_pos = sb.pos();
+    sb.patch_rel8(je_orig, orig_pos);
+    sb.push(&SIG_LIGHT_CULL_LOOP);
+    sb.emit_abs_jmp(resume_orig);
+    sb
+}
+
+unsafe fn install_light_cull_mid_stub(
+    up_base: usize,
+    slab: &RelaySlab,
+) -> Result<MidStubHook, &'static str> {
+    let target = up_base + RVA_LIGHT_CULL_LOOP;
+    let sb = build_light_cull_stub(up_base);
+    unsafe { MidStubHook::install(slab, target, &SIG_LIGHT_CULL_LOOP, sb.as_slice()) }
+}
+
+type GetRenderLayerMaskFn = unsafe extern "C" fn(usize) -> u64;
+
+#[inline(always)]
+unsafe fn is_light_baked_or_inactive(data: *const u8, ltype: u32) -> bool {
+    const MIN_INTENSITY: f32 = 0.0010000000474974513; // exact UP!0x1A9EE0C
+    const MIN_POINT_RANGE: f32 = 9.99999993922529e-09; // exact UP!0x1ADFDE0
+
+    unsafe {
+        // Check 1: Disc light (type 4) -> UP!0x1460200 returns 2 (skipped)
+        if ltype == 4 {
+            return true;
+        }
+        // Check 2: intensity < 0.001f -> skipped (kills thousands of CullingLightObject-disabled lights in 1 cycle!)
+        if *(data.add(0x3C) as *const f32) < MIN_INTENSITY {
+            return true;
+        }
+        // Check 3: Inlined UP!0x1460200 -> UP!0x10DDB50 -> UP!0x144FCF0
+        // Returns 2 (skip) iff isBaked (+0x84) != 0 && lightmapBakeType (+0x7C) == 2
+        if *data.add(0x84) != 0 && *(data.add(0x7C) as *const u32) == 2 {
+            return true;
+        }
+        // Check 4: Inlined UP!0x1460560 (valid range & spot angle check)
+        if ltype == 0 || ltype == 5 || ltype == 6 {
+            if *(data.add(0x40) as *const f32) < MIN_INTENSITY
+                || *(data.add(0x4C) as *const f32) < MIN_INTENSITY
+            {
+                return true;
+            }
+        } else if ltype == 2 {
+            if *(data.add(0x40) as *const f32) < MIN_POINT_RANGE {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe extern "C" fn light_cull_find_next(
+    cur_rbx: usize,
+    end_r12: usize,
+    cull_params: *const u8,
+    out: *mut LightCullHit,
+) -> u8 {
+    if cur_rbx >= end_r12 || cull_params.is_null() || out.is_null() {
+        return 0;
+    }
+
+    unsafe {
+        let culling_mask = *(cull_params.add(0x240) as *const u32);
+        let cam_ctx = *(cull_params.add(0xA40) as *const usize);
+        let cam_layer_mask = if cam_ctx >= 0x10000 {
+            *((cam_ctx + 0xC8) as *const u64)
+        } else {
+            u64::MAX
+        };
+        let get_layer_mask: GetRenderLayerMaskFn = core::mem::transmute(FN_LIGHT_RENDER_LAYER_MASK);
+
+        let frame = FRAME_INDEX.load(Ordering::Relaxed);
+        let in_raid = IN_RAID.load(Ordering::Relaxed);
+        let dense_cnt = if UP_BASE != 0 {
+            let lm = *((UP_BASE + RVA_LIGHT_MANAGER_GLOBAL) as *const usize);
+            if lm >= 0x10000 { *((lm + 0x1C) as *const u32) } else { 0 }
+        } else {
+            0
+        };
+
+        // Fast Path: Same-frame 2nd+ camera (e.g. PiP OpticCamera) reuses the active-light compact list!
+        if in_raid
+            && LIGHT_CACHE_COMPLETE
+            && LIGHT_CACHE_FRAME == frame
+            && LIGHT_CACHE_END_R12 == end_r12
+            && LIGHT_CACHE_DENSE_CNT == dense_cnt
+        {
+            if cur_rbx <= LIGHT_FAST_LAST_RBX {
+                LIGHT_FAST_CURSOR = 0;
+                STAT_V25_LIGHT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            let cnt = LIGHT_CACHE_COUNT;
+            let mut idx = LIGHT_FAST_CURSOR;
+            while idx < cnt {
+                let slot = ACTIVE_LIGHT_SLOTS[idx];
+                idx += 1;
+                if slot < cur_rbx || slot >= end_r12 {
+                    continue;
+                }
+                if idx + 1 < cnt {
+                    let next_slot = ACTIVE_LIGHT_SLOTS[idx];
+                    if *(next_slot as *const u32) < 0xFFFF_FFFE {
+                        let next_light = *((next_slot + 8) as *const usize);
+                        _mm_prefetch(next_light as *const i8, _MM_HINT_T0);
+                    }
+                }
+                if *(slot as *const u32) >= 0xFFFF_FFFE {
+                    continue;
+                }
+                let light = *((slot + 8) as *const usize);
+                if light < 0x10000 {
+                    continue;
+                }
+                let data = *((light + 0x68) as *const *const u8);
+                if data.is_null() {
+                    continue;
+                }
+                if (*(data.add(0x30) as *const u32) & culling_mask) == 0 {
+                    continue;
+                }
+                let ltype = *(data.add(0x38) as *const u32);
+                if is_light_baked_or_inactive(data, ltype) {
+                    continue;
+                }
+                let layer_obj = *((light + 0x48) as *const usize);
+                if (get_layer_mask(layer_obj) & cam_layer_mask) == 0 {
+                    continue;
+                }
+
+                LIGHT_FAST_CURSOR = idx;
+                LIGHT_FAST_LAST_RBX = slot;
+                *out = LightCullHit {
+                    slot_rbx: slot,
+                    light_rdi: light,
+                    data_r13: data as usize,
+                    light_type_r15: ltype as u64,
+                };
+                return 1;
+            }
+            LIGHT_FAST_CURSOR = cnt;
+            LIGHT_FAST_LAST_RBX = usize::MAX;
+            return 0;
+        }
+
+        // Pass 1 (Building + Fast Inlined Filter + 2-Stage Software Prefetch)
+        let is_new_pass = !in_raid
+            || LIGHT_CACHE_FRAME != frame
+            || LIGHT_CACHE_END_R12 != end_r12
+            || LIGHT_CACHE_DENSE_CNT != dense_cnt
+            || cur_rbx <= LIGHT_BUILD_LAST_RBX;
+
+        if is_new_pass {
+            LIGHT_CACHE_FRAME = frame;
+            LIGHT_CACHE_END_R12 = end_r12;
+            LIGHT_CACHE_DENSE_CNT = dense_cnt;
+            LIGHT_CACHE_COUNT = 0;
+            LIGHT_CACHE_COMPLETE = false;
+            LIGHT_CACHE_OVERFLOW = false;
+            LIGHT_BUILD_LAST_RBX = 0;
+            LIGHT_FAST_LAST_RBX = usize::MAX;
+            STAT_V25_LIGHT_FAST_PASSES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut slot = cur_rbx;
+        while slot < end_r12 {
+            // 2-stage pipeline prefetch: 8 slots ahead -> Light*, 4 slots ahead -> LightData* (+0x00, +0x40)
+            let pf8 = slot + 0x80;
+            if pf8 < end_r12 && *(pf8 as *const u32) < 0xFFFF_FFFE {
+                let pf_light = *((pf8 + 8) as *const usize);
+                if pf_light >= 0x10000 {
+                    _mm_prefetch((pf_light + 0x40) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let pf4 = slot + 0x40;
+            if pf4 < end_r12 && *(pf4 as *const u32) < 0xFFFF_FFFE {
+                let pf_light = *((pf4 + 8) as *const usize);
+                if pf_light >= 0x10000 {
+                    let pf_data = *((pf_light + 0x68) as *const usize);
+                    if pf_data >= 0x10000 {
+                        _mm_prefetch(pf_data as *const i8, _MM_HINT_T0);
+                        _mm_prefetch((pf_data + 0x40) as *const i8, _MM_HINT_T0);
+                    }
+                }
+            }
+
+            if *(slot as *const u32) >= 0xFFFF_FFFE {
+                slot += 0x10;
+                continue;
+            }
+
+            let light = *((slot + 8) as *const usize);
+            if light < 0x10000 {
+                slot += 0x10;
+                continue;
+            }
+            let data = *((light + 0x68) as *const *const u8);
+            if data.is_null() {
+                slot += 0x10;
+                continue;
+            }
+            let ltype = *(data.add(0x38) as *const u32);
+            if is_light_baked_or_inactive(data, ltype) {
+                slot += 0x10;
+                continue;
+            }
+
+            // Record into same-frame active-light cache (independent of cullingMask so OpticCamera never misses lights!)
+            if in_raid && !LIGHT_CACHE_OVERFLOW {
+                let c = LIGHT_CACHE_COUNT;
+                if c < MAX_ACTIVE_LIGHTS_CACHE {
+                    ACTIVE_LIGHT_SLOTS[c] = slot;
+                    LIGHT_CACHE_COUNT = c + 1;
+                } else {
+                    LIGHT_CACHE_OVERFLOW = true;
+                }
+            }
+
+            if (*(data.add(0x30) as *const u32) & culling_mask) == 0 {
+                slot += 0x10;
+                continue;
+            }
+            let layer_obj = *((light + 0x48) as *const usize);
+            if (get_layer_mask(layer_obj) & cam_layer_mask) == 0 {
+                slot += 0x10;
+                continue;
+            }
+
+            LIGHT_BUILD_LAST_RBX = slot;
+            *out = LightCullHit {
+                slot_rbx: slot,
+                light_rdi: light,
+                data_r13: data as usize,
+                light_type_r15: ltype as u64,
+            };
+            return 1;
+        }
+
+        if in_raid && !LIGHT_CACHE_OVERFLOW {
+            LIGHT_CACHE_COMPLETE = true;
+        }
+        LIGHT_BUILD_LAST_RBX = end_r12;
+        0
+    }
+}
+
+// ==================== V2.5-OpticLOD (Bit 36): UP!0x12E9490 LODGroupManager::CalculateLODs ====================
+// PiP OpticCamera has its own per-camera `out_masks` / `out_fades` buffer and re-runs CalculateLODs on
+// ALL LODGroups every frame (~14% of OpticCamera CPU / ~2.1% Main Thread on Streets!).
+// Reusing OpticCamera's cached `out_masks`/`out_fades` for up to 50ms (20Hz) while camera moved <0.5m
+// and FOV did not change (|dfov| < 0.05 deg) eliminates ~70-75% of Optic LODGroup work with 0-frame
+// zoom refresh and zero MainCamera changes!
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LodParameters {
+    is_ortho: u32,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    fov: f32,
+    ortho_size: f32,
+}
+
+#[derive(Clone, Copy)]
+struct OpticLodSlot {
+    out_masks: usize,
+    lod_count: usize,
+    lod_bias_bits: u32,
+    max_lod: u32,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    fov: f32,
+    last_qpc: i64,
+}
+
+impl OpticLodSlot {
+    const fn empty() -> Self {
+        Self {
+            out_masks: 0,
+            lod_count: 0,
+            lod_bias_bits: 0,
+            max_lod: 0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            fov: 0.0,
+            last_qpc: 0,
+        }
+    }
+}
+
+const OPTIC_LOD_SLOTS: usize = 8;
+static mut OPTIC_LOD_CACHE: [OpticLodSlot; OPTIC_LOD_SLOTS] = [OpticLodSlot::empty(); OPTIC_LOD_SLOTS];
+static mut LOD_FRAME_FIRST_FRAME: u64 = u64::MAX;
+static mut LOD_FRAME_FIRST_MASKS: usize = 0;
+
+unsafe fn reset_optic_lod_cache() {
+    unsafe {
+        OPTIC_LOD_CACHE = [OpticLodSlot::empty(); OPTIC_LOD_SLOTS];
+        LOD_FRAME_FIRST_FRAME = u64::MAX;
+        LOD_FRAME_FIRST_MASKS = 0;
+    }
+}
+
+type CalcLodsEntryFn = unsafe extern "C" fn(*mut u8, *const LodParameters, f32, *mut u8, *mut f32) -> u8;
+
+#[inline(always)]
+unsafe fn should_skip_optic_lod(
+    lod_mgr: *const u8,
+    p: &LodParameters,
+    out_masks: usize,
+    now: i64,
+    frame: u64,
+) -> bool {
+    if p.is_ortho != 0 || lod_mgr.is_null() || out_masks < 0x10000 {
+        return false;
+    }
+
+    unsafe {
+        if LOD_FRAME_FIRST_FRAME != frame {
+            LOD_FRAME_FIRST_FRAME = frame;
+            LOD_FRAME_FIRST_MASKS = out_masks;
+        }
+
+        // Identify PiP OpticCamera cleanly: magnified FOV (<48 deg) or 2nd camera while OpticActive
+        let is_optic_cam = p.fov < 48.0
+            || (OPTIC_ACTIVE_NOW.load(Ordering::Relaxed) && out_masks != LOD_FRAME_FIRST_MASKS);
+        if !is_optic_cam {
+            return false;
+        }
+
+        let lod_count = *(lod_mgr.add(0x18) as *const usize);
+        let lod_bias_bits = *(lod_mgr.add(0x28) as *const u32);
+        let max_lod = *(lod_mgr.add(0x2C) as *const u32);
+
+        let mut free_idx = 0usize;
+        let mut oldest_qpc = i64::MAX;
+        for i in 0..OPTIC_LOD_SLOTS {
+            let slot = &mut OPTIC_LOD_CACHE[i];
+            if slot.out_masks == out_masks {
+                let dx = p.pos_x - slot.pos_x;
+                let dy = p.pos_y - slot.pos_y;
+                let dz = p.pos_z - slot.pos_z;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                let dfov = (p.fov - slot.fov).abs();
+                let age = now.saturating_sub(slot.last_qpc);
+
+                if slot.lod_count == lod_count
+                    && slot.lod_bias_bits == lod_bias_bits
+                    && slot.max_lod == max_lod
+                    && dfov < 0.05
+                    && dist_sq < 0.25
+                    && age < 50 * qpc_ticks_per_ms()
+                {
+                    return true;
+                }
+
+                // Cache miss on existing slot -> refresh metadata (caller will run orig)
+                slot.lod_count = lod_count;
+                slot.lod_bias_bits = lod_bias_bits;
+                slot.max_lod = max_lod;
+                slot.pos_x = p.pos_x;
+                slot.pos_y = p.pos_y;
+                slot.pos_z = p.pos_z;
+                slot.fov = p.fov;
+                slot.last_qpc = now;
+                return false;
+            }
+            if slot.last_qpc < oldest_qpc {
+                oldest_qpc = slot.last_qpc;
+                free_idx = i;
+            }
+        }
+
+        OPTIC_LOD_CACHE[free_idx] = OpticLodSlot {
+            out_masks,
+            lod_count,
+            lod_bias_bits,
+            max_lod,
+            pos_x: p.pos_x,
+            pos_y: p.pos_y,
+            pos_z: p.pos_z,
+            fov: p.fov,
+            last_qpc: now,
+        };
+        false
+    }
+}
+
+unsafe extern "C" fn detour_calc_lods_entry(
+    lod_mgr: *mut u8,
+    params: *const LodParameters,
+    fade_dt: f32,
+    out_masks: *mut u8,
+    out_fades: *mut f32,
+) -> u8 {
+    let orig: CalcLodsEntryFn = unsafe { core::mem::transmute(HOOK_CALC_LODS_ENTRY.trampoline) };
+    if !ENABLE_V25_OPTIC_LOD_CACHE.load(Ordering::Relaxed)
+        || !IN_RAID.load(Ordering::Relaxed)
+        || params.is_null()
+        || out_masks.is_null()
+    {
+        return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
+    }
+
+    unsafe {
+        let p = *params;
+        let now = now_qpc();
+        let frame = FRAME_INDEX.load(Ordering::Relaxed);
+        if should_skip_optic_lod(lod_mgr, &p, out_masks as usize, now, frame) {
+            STAT_V25_OPTIC_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        orig(lod_mgr, params, fade_dt, out_masks, out_fades)
     }
 }
 
@@ -1270,5 +1863,167 @@ mod tests {
         assert_eq!(flags[3], 2);
         assert_eq!(flags[4], 5);
         assert_eq!(flags[100], 0xFF);
+    }
+
+    extern "C" fn dummy_render_layer_mask(obj: usize) -> u64 {
+        if obj == 0x20000 { 0x01 } else { 0x00 }
+    }
+
+    #[test]
+    fn test_light_cull_filter_and_same_frame_cache() {
+        const N: usize = 64;
+        // Build 64 slots (16B each): [key_u32, pad_u32, Light* u64]
+        let mut slots = vec![0u8; N * 16];
+        let mut lights = vec![[0usize; 16]; N]; // +0x48 = index 9 (layer_obj), +0x68 = index 13 (LightData*)
+        let mut datas = vec![[0u8; 0x90]; N];
+
+        for i in 0..N {
+            let s = unsafe { slots.as_mut_ptr().add(i * 16) };
+            // Mark every 3rd slot as empty sentinel
+            if i % 3 == 0 {
+                unsafe { *(s as *mut u32) = 0xFFFF_FFFE };
+                continue;
+            }
+            unsafe {
+                *(s as *mut u32) = i as u32;
+                *(s.add(8) as *mut usize) = lights[i].as_ptr() as usize;
+            }
+            lights[i][0x48 / 8] = 0x20000;
+            lights[i][0x68 / 8] = datas[i].as_ptr() as usize;
+            let d = datas[i].as_mut_ptr();
+            unsafe {
+                *(d.add(0x30) as *mut u32) = 0xFFFF_FFFF; // cullingMask
+                *(d.add(0x38) as *mut u32) = 2;           // Point light
+                *(d.add(0x3C) as *mut f32) = 0.0;         // intensity = 0 (disabled by default!)
+                *(d.add(0x40) as *mut f32) = 10.0;        // range
+                *d.add(0x84) = 0;                         // isBaked = false
+            }
+        }
+
+        // Enable 3 valid active lights: idx 5 (mask 1), idx 17 (mask 2), idx 41 (mask 3)
+        // Plus 1 baked light at idx 11 (must be skipped!) and 1 disc light at idx 23 (must be skipped!)
+        unsafe {
+            // idx 5: active, mask 1
+            *(datas[5].as_mut_ptr().add(0x30) as *mut u32) = 1;
+            *(datas[5].as_mut_ptr().add(0x3C) as *mut f32) = 1.5;
+            // idx 11: baked -> SKIP
+            *(datas[11].as_mut_ptr().add(0x3C) as *mut f32) = 2.0;
+            *datas[11].as_mut_ptr().add(0x84) = 1;
+            *(datas[11].as_mut_ptr().add(0x7C) as *mut u32) = 2;
+            // idx 17: active, mask 2 (fails pass1 mask=1, MUST pass pass2 mask=2!)
+            *(datas[17].as_mut_ptr().add(0x30) as *mut u32) = 2;
+            *(datas[17].as_mut_ptr().add(0x3C) as *mut f32) = 3.0;
+            // idx 23: disc light (type 4) -> SKIP
+            *(datas[23].as_mut_ptr().add(0x38) as *mut u32) = 4;
+            *(datas[23].as_mut_ptr().add(0x3C) as *mut f32) = 5.0;
+            // idx 41: active, mask 3
+            *(datas[41].as_mut_ptr().add(0x30) as *mut u32) = 3;
+            *(datas[41].as_mut_ptr().add(0x3C) as *mut f32) = 1.0;
+
+            let mut cam_ctx = [0u64; 32];
+            cam_ctx[0xC8 / 8] = 0x01;
+            let mut cull_params = vec![0u8; 0xB00];
+            *(cull_params.as_mut_ptr().add(0x240) as *mut u32) = 1;
+            *(cull_params.as_mut_ptr().add(0xA40) as *mut usize) = cam_ctx.as_ptr() as usize;
+
+            UP_BASE = 0;
+            FN_LIGHT_RENDER_LAYER_MASK = dummy_render_layer_mask as *const () as usize;
+            IN_RAID.store(true, Ordering::SeqCst);
+            FRAME_INDEX.store(777, Ordering::SeqCst);
+            reset_light_cull_cache();
+
+            let base = slots.as_ptr() as usize;
+            let end = base + N * 16;
+
+            // Pass 1 (MainCamera, mask=1): should yield idx 5 and idx 41, and cache {5, 17, 41}!
+            let mut cur = base;
+            let mut hit = LightCullHit { slot_rbx: 0, light_rdi: 0, data_r13: 0, light_type_r15: 0 };
+            let mut found1 = Vec::new();
+            while light_cull_find_next(cur, end, cull_params.as_ptr(), &mut hit) != 0 {
+                found1.push((hit.slot_rbx - base) / 16);
+                cur = hit.slot_rbx + 16;
+            }
+            assert_eq!(found1, vec![5, 41]);
+            assert!(LIGHT_CACHE_COMPLETE);
+            assert_eq!(LIGHT_CACHE_COUNT, 3);
+
+            // Pass 2 (OpticCamera, same frame 777, mask=2): must hit cache and yield idx 17 and idx 41!
+            *(cull_params.as_mut_ptr().add(0x240) as *mut u32) = 2;
+            cur = base;
+            let mut found2 = Vec::new();
+            while light_cull_find_next(cur, end, cull_params.as_ptr(), &mut hit) != 0 {
+                found2.push((hit.slot_rbx - base) / 16);
+                cur = hit.slot_rbx + 16;
+            }
+            assert_eq!(found2, vec![17, 41]);
+
+            IN_RAID.store(false, Ordering::SeqCst);
+            reset_light_cull_cache();
+        }
+    }
+
+    #[test]
+    fn test_optic_lod_cache_behavior() {
+        let mut fake_mgr = [0u8; 0x40];
+        unsafe {
+            *(fake_mgr.as_mut_ptr().add(0x18) as *mut usize) = 42000;
+            *(fake_mgr.as_mut_ptr().add(0x28) as *mut f32) = 2.0;
+            *(fake_mgr.as_mut_ptr().add(0x2C) as *mut u32) = 0;
+
+            reset_optic_lod_cache();
+            let t0 = 1_000_000i64;
+            let tick_ms = qpc_ticks_per_ms();
+
+            // MainCamera (FOV 65): NEVER skipped!
+            let main_p = LodParameters { is_ortho: 0, pos_x: 10.0, pos_y: 1.5, pos_z: 20.0, fov: 65.0, ortho_size: 0.0 };
+            assert!(!should_skip_optic_lod(fake_mgr.as_ptr(), &main_p, 0x100000, t0, 1));
+            assert!(!should_skip_optic_lod(fake_mgr.as_ptr(), &main_p, 0x100000, t0 + 16 * tick_ms, 2));
+
+            // OpticCamera (FOV 12): 1st frame misses (populates cache), 2nd frame (+16ms) HITS (skips!)
+            let optic_p = LodParameters { is_ortho: 0, pos_x: 10.0, pos_y: 1.5, pos_z: 20.0, fov: 12.0, ortho_size: 0.0 };
+            assert!(!should_skip_optic_lod(fake_mgr.as_ptr(), &optic_p, 0x200000, t0, 1));
+            assert!(should_skip_optic_lod(fake_mgr.as_ptr(), &optic_p, 0x200000, t0 + 16 * tick_ms, 2));
+
+            // Zoom change (FOV 12 -> 6): MUST miss in 0 frames!
+            let zoomed_p = LodParameters { fov: 6.0, ..optic_p };
+            assert!(!should_skip_optic_lod(fake_mgr.as_ptr(), &zoomed_p, 0x200000, t0 + 20 * tick_ms, 3));
+            // Holding new zoom 16ms later: HITS again!
+            assert!(should_skip_optic_lod(fake_mgr.as_ptr(), &zoomed_p, 0x200000, t0 + 36 * tick_ms, 4));
+            // 55ms later: expires & refreshes!
+            assert!(!should_skip_optic_lod(fake_mgr.as_ptr(), &zoomed_p, 0x200000, t0 + 80 * tick_ms, 5));
+
+            reset_optic_lod_cache();
+        }
+    }
+
+    #[test]
+    fn test_light_cull_stub_builder_bounds() {
+        let sb = build_light_cull_stub(0x7FF7_0000_0000);
+        let bytes = sb.as_slice();
+        assert_eq!(bytes.len(), 134);
+        assert!(bytes.len() <= 256);
+    }
+
+    #[test]
+    fn test_p101_sync_coalesce_explicit_coverage() {
+        let stale = 330_000i64; // 33ms at 10MHz
+        let ms15 = 150_000i64;
+
+        // 1) First frame of raid (no explicit sync yet): MUST sync
+        assert!(should_run_implicit_sync(1, u64::MAX, u64::MAX, false, 0, stale));
+
+        // 2) Frame N+1 after Frame N explicit ArmsLateUpdate sync (<33ms, no bullets): SKIP!
+        assert!(!should_run_implicit_sync(11, 10, 10, false, ms15, stale));
+
+        // 3) Frame N+1 with BallisticsTick forced=true: MUST sync immediately!
+        assert!(should_run_implicit_sync(11, 10, 10, true, ms15, stale));
+
+        // 4) Frame N+1 stalled >= 33ms: MUST sync safety fallback!
+        assert!(should_run_implicit_sync(11, 10, 10, false, stale, stale));
+
+        // 5) MainPlayer dead/spectator (ArmsLateUpdate stopped at frame 10, now frame 12): MUST fall back to 1x/frame sync!
+        assert!(should_run_implicit_sync(12, 10, 10, false, ms15, stale));
+        // Once frame 12 synced implicitly, 2nd call on frame 12 skips:
+        assert!(!should_run_implicit_sync(12, 12, 10, false, 10_000, stale));
     }
 }

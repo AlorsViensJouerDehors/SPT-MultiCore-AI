@@ -7,7 +7,7 @@ use crate::bsg_common::{
     is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
 };
 use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder};
-use crate::unity_hooks::{force_next_implicit_sync, mark_explicit_sync_completed};
+use crate::unity_hooks::{clear_forced_implicit_sync, force_next_implicit_sync, mark_explicit_sync_completed};
 
 // ==================== Verified GameAssembly.dll Physics RVAs (ALL ICF=1!) ====================
 const RVA_GROUND_COLLISION_RAYCAST: usize = 0x0888A90; // EFT.MovementContext.GroundCollisionRaycast
@@ -159,6 +159,7 @@ struct ExtrusionCacheEntry {
     query_radius: f32,
     effective_margin: f32,
     last_qpc: i64,
+    retry_expand_qpc: i64,
     last_count: i32,
     capacity: i32,
     valid: bool,
@@ -173,6 +174,7 @@ impl ExtrusionCacheEntry {
             query_radius: 0.0,
             effective_margin: 0.40,
             last_qpc: 0,
+            retry_expand_qpc: 0,
             last_count: 0,
             capacity: 0,
             valid: false,
@@ -190,6 +192,7 @@ struct CcNeighbourCacheEntry {
     extra_margin: f32,
     effective_margin: f32,
     last_qpc: i64,
+    retry_expand_qpc: i64,
     last_count: i32,
     capacity: i32,
     valid: bool,
@@ -203,6 +206,7 @@ impl CcNeighbourCacheEntry {
             extra_margin: 0.0,
             effective_margin: 0.40,
             last_qpc: 0,
+            retry_expand_qpc: 0,
             last_count: 0,
             capacity: 0,
             valid: false,
@@ -495,6 +499,9 @@ unsafe extern "C" fn detour_ballistics_tick(gw: *mut u8, dt: f32, method: *const
     force_next_implicit_sync();
     let orig: FloatMethodFn = unsafe { core::mem::transmute(HOOK_BALLISTICS_TICK.trampoline) };
     unsafe { orig(gw, dt, method) };
+    // v2.5 fix: disarm immediately after BallisticsTick returns so 0-bullet frames never leak
+    // an armed force-sync to downstream Raycast / CanStandAt / MgBelt queries!
+    clear_forced_implicit_sync();
 }
 
 unsafe extern "C" fn detour_arms_late_update(player: *mut u8, dt: f32, method: *const u8) {
@@ -826,12 +833,36 @@ unsafe extern "C" fn detour_extrusion_refresh(
             }
         }
 
-        // Cache miss: temporarily expand `_castHalo` by adaptive margin so vanilla runs exact superset query!
-        let margin = if entry.ext_ptr == ext as usize {
-            entry.effective_margin
-        } else {
-            0.40
-        };
+        // v2.5.1 saturation backoff fix: if margin == 0.0 (cooldown after dense bush/prone saturation),
+        // call vanilla ONCE with zero halo mutation — never double-call OverlapSphereNonAlloc per frame!
+        let same_entry = entry.ext_ptr == ext as usize;
+        let margin = if same_entry { entry.effective_margin } else { 0.40 };
+        let prev_retry = if same_entry { entry.retry_expand_qpc } else { 0 };
+        let ticks_ms = qpc_ticks_per_ms();
+
+        if margin <= 0.0 {
+            orig(ext, pos, motion, method);
+            let count = *(ext.add(EXT_OFF_NEIGHBOURS_CNT) as *const i32);
+            let base_cast_r = *(ext.add(EXT_OFF_CAST_RADIUS) as *const f32);
+            let (next_margin, next_retry) =
+                compute_cooldown_recovery(count, capacity, now, prev_retry, ticks_ms);
+            *entry = ExtrusionCacheEntry {
+                ext_ptr: ext as usize,
+                col_ptr: col,
+                last_query_pos: query_pos,
+                cached_base_radius: base_cast_r,
+                query_radius: base_cast_r + half_motion,
+                effective_margin: next_margin,
+                last_qpc: now,
+                retry_expand_qpc: next_retry,
+                last_count: count,
+                capacity,
+                valid: false,
+            };
+            return;
+        }
+
+        // Cache miss with margin > 0: temporarily expand `_castHalo` so vanilla runs exact superset query!
         let halo_ptr = ext.add(EXT_OFF_CAST_HALO) as *mut f32;
         let orig_halo = *halo_ptr;
         *halo_ptr = orig_halo + margin;
@@ -844,15 +875,13 @@ unsafe extern "C" fn detour_extrusion_refresh(
         *(ext.add(EXT_OFF_CAST_RADIUS) as *mut f32) = base_cast_r;
 
         let saturated = count >= capacity;
-        let mut next_margin = margin;
-        if saturated && margin > 0.0 {
-            // Re-query at exact vanilla radius and shrink margin to break dense-shelf saturation loops!
+        if saturated {
+            // Re-query ONCE at exact vanilla radius so physics receives exact nearest colliders
             orig(ext, pos, motion, method);
             count = *(ext.add(EXT_OFF_NEIGHBOURS_CNT) as *const i32);
-            next_margin = 0.12;
-        } else if !saturated && margin < 0.40 && count * 2 < capacity {
-            next_margin = 0.40;
         }
+        let (next_margin, next_retry) =
+            compute_margin_after_expanded(margin, saturated, count, capacity, now, ticks_ms);
 
         *entry = ExtrusionCacheEntry {
             ext_ptr: ext as usize,
@@ -862,10 +891,57 @@ unsafe extern "C" fn detour_extrusion_refresh(
             query_radius: base_cast_r + half_motion + margin,
             effective_margin: next_margin,
             last_qpc: now,
+            retry_expand_qpc: next_retry,
             last_count: count,
             capacity,
             valid: !saturated,
         };
+    }
+}
+
+/// Computes next expansion margin & cooldown when currently in `margin == 0.0` saturation cooldown.
+#[inline(always)]
+fn compute_cooldown_recovery(
+    count: i32,
+    capacity: i32,
+    now: i64,
+    prev_retry: i64,
+    ticks_ms: i64,
+) -> (f32, i64) {
+    if now < prev_retry {
+        return (0.0, prev_retry);
+    }
+    if count * 2 < capacity {
+        (0.40, 0)
+    } else if count * 4 < capacity * 3 {
+        (0.15, 0)
+    } else {
+        (0.0, now.saturating_add(500 * ticks_ms))
+    }
+}
+
+/// Computes next expansion margin & cooldown after an expanded (`margin > 0`) query.
+/// Breaks outdoor dense-collider double-call loops by dropping to `0.0` + 500ms cooldown when
+/// vanilla is already saturated OR even the shrunk `<= 0.15` margin saturated!
+#[inline(always)]
+fn compute_margin_after_expanded(
+    margin: f32,
+    expanded_saturated: bool,
+    final_count: i32,
+    capacity: i32,
+    now: i64,
+    ticks_ms: i64,
+) -> (f32, i64) {
+    if expanded_saturated {
+        if final_count >= capacity || margin <= 0.15 {
+            (0.0, now.saturating_add(500 * ticks_ms))
+        } else {
+            (0.12, 0)
+        }
+    } else if margin < 0.40 && final_count * 2 < capacity {
+        (0.40, 0)
+    } else {
+        (margin, 0)
     }
 }
 
@@ -931,11 +1007,32 @@ unsafe extern "C" fn detour_simple_cc_update_neighbours(
             }
         }
 
-        let margin = if entry.arr_ptr == neighbours_arr as usize {
-            entry.effective_margin
-        } else {
-            0.40
-        };
+        // v2.5.1 saturation backoff fix: single vanilla call during dense-clutter cooldown (zero 2x calls!)
+        let same_entry = entry.arr_ptr == neighbours_arr as usize;
+        let margin = if same_entry { entry.effective_margin } else { 0.40 };
+        let prev_retry = if same_entry { entry.retry_expand_qpc } else { 0 };
+        let ticks_ms = qpc_ticks_per_ms();
+
+        if margin <= 0.0 {
+            orig(cc, collider, neighbours_arr, desired_point, method);
+            let count = *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *const i32);
+            let (next_margin, next_retry) =
+                compute_cooldown_recovery(count, capacity, now, prev_retry, ticks_ms);
+            *entry = CcNeighbourCacheEntry {
+                arr_ptr: neighbours_arr as usize,
+                col_ptr: collider as usize,
+                last_desired: desired,
+                extra_margin: 0.0,
+                effective_margin: next_margin,
+                last_qpc: now,
+                retry_expand_qpc: next_retry,
+                last_count: count,
+                capacity,
+                valid: false,
+            };
+            return;
+        }
+
         let halo_ptr = cc.add(CC_OFF_CAST_HALO) as *mut f32;
         let orig_halo = *halo_ptr;
         *halo_ptr = orig_halo + margin;
@@ -944,14 +1041,12 @@ unsafe extern "C" fn detour_simple_cc_update_neighbours(
 
         let mut count = *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *const i32);
         let saturated = count >= capacity;
-        let mut next_margin = margin;
-        if saturated && margin > 0.0 {
+        if saturated {
             orig(cc, collider, neighbours_arr, desired_point, method);
             count = *(neighbours_arr.add(CC_ARR_OFF_COUNT) as *const i32);
-            next_margin = 0.12;
-        } else if !saturated && margin < 0.40 && count * 2 < capacity {
-            next_margin = 0.40;
         }
+        let (next_margin, next_retry) =
+            compute_margin_after_expanded(margin, saturated, count, capacity, now, ticks_ms);
 
         *entry = CcNeighbourCacheEntry {
             arr_ptr: neighbours_arr as usize,
@@ -960,6 +1055,7 @@ unsafe extern "C" fn detour_simple_cc_update_neighbours(
             extra_margin: margin,
             effective_margin: next_margin,
             last_qpc: now,
+            retry_expand_qpc: next_retry,
             last_count: count,
             capacity,
             valid: !saturated,
@@ -1085,5 +1181,47 @@ unsafe extern "C" fn detour_foliage_recalc(this: *mut u8, method: *const u8) {
         entry.ptr = this as usize;
         entry.last_qpc = now;
         orig(this, method);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p105_saturation_backoff_prevents_double_call_loop() {
+        let ticks_ms = 10_000i64;
+        let t0 = 1_000_000i64;
+        let cap = 16;
+
+        // Case 1: Expanded (0.40) saturates, vanilla also saturates (count=16) -> immediate 0.0 + 500ms cooldown!
+        let (m, retry) = compute_margin_after_expanded(0.40, true, 16, cap, t0, ticks_ms);
+        assert_eq!(m, 0.0);
+        assert_eq!(retry, t0 + 500 * ticks_ms);
+
+        // Case 2: Expanded (0.40) saturates, vanilla ok (count=10) -> shrink to 0.12 once
+        let (m2, r2) = compute_margin_after_expanded(0.40, true, 10, cap, t0, ticks_ms);
+        assert_eq!(m2, 0.12);
+        assert_eq!(r2, 0);
+
+        // Case 3: Shrunk (0.12) STILL saturates even if vanilla count=12 -> drop to 0.0 + 500ms cooldown!
+        let (m3, r3) = compute_margin_after_expanded(0.12, true, 12, cap, t0, ticks_ms);
+        assert_eq!(m3, 0.0);
+        assert_eq!(r3, t0 + 500 * ticks_ms);
+
+        // During cooldown (< 500ms), stay at 0.0 (1x vanilla call per frame, zero 2x queries)
+        let (mc, rc) = compute_cooldown_recovery(4, cap, t0 + 200 * ticks_ms, r3, ticks_ms);
+        assert_eq!(mc, 0.0);
+        assert_eq!(rc, r3);
+
+        // After cooldown (>= 500ms), uncluttered area (count=5 < cap/2) recovers straight to 0.40!
+        let (m_rec, r_rec) = compute_cooldown_recovery(5, cap, t0 + 500 * ticks_ms, r3, ticks_ms);
+        assert_eq!(m_rec, 0.40);
+        assert_eq!(r_rec, 0);
+
+        // After cooldown in moderately dense area (count=14 >= 3/4 cap), extend cooldown another 500ms
+        let (m_ext, r_ext) = compute_cooldown_recovery(14, cap, t0 + 500 * ticks_ms, r3, ticks_ms);
+        assert_eq!(m_ext, 0.0);
+        assert_eq!(r_ext, t0 + 1000 * ticks_ms);
     }
 }

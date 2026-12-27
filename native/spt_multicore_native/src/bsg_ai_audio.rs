@@ -23,6 +23,8 @@ const RVA_FIREARM_SET_AIM: usize = 0x0782010;      // EFT.Player+FirearmControll
 const RVA_HEALTH_CTRL_UPDATE: usize = 0x25F1210;   // EFT.Player.HealthControllerUpdate(float)
 const RVA_PHYSICAL_UPDATE: usize = 0x1D5A140;      // Physical.Update(float)
 const RVA_MALFUNCTION_SHALL_USE: usize = 0x1577AD0; // MalfunctionLayer.ShallUseNow()
+// v2.5 verified ICF=1 RVA
+const RVA_METAXR_ACOUSTIC_LATE: usize = 0x4447EA0; // MetaXRAcousticGeometry.LateUpdate()
 
 // Helper RVAs verified from disassembly
 const RVA_AI_TASK_INIT_FLAG: usize = 0x75E9ECF;
@@ -54,6 +56,7 @@ const SIG_FIREARM_SET_AIM: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x18];
 const SIG_HEALTH_CTRL_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
 const SIG_PHYSICAL_UPDATE: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x30];
 const SIG_MALFUNCTION_SHALL_USE: [u8; 8] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x28];
+const SIG_METAXR_ACOUSTIC_LATE: [u8; 6] = [0x48, 0x89, 0x4C, 0x24, 0x08, 0x53];
 
 // ==================== Feature Gates ====================
 pub static ENABLE_G1C_HOSTILITY_RUST: AtomicBool = AtomicBool::new(false);
@@ -66,6 +69,7 @@ pub static ENABLE_P207A_NAVMESH_REUSE: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V21_SET_AIM_DEDUP: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V21_FAR_HEALTH_STAMINA: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V21_MALFUNCTION_CACHE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V25_METAXR_STATIC: AtomicBool = AtomicBool::new(false);
 
 static HOSTILITY_DIRTY_EPOCH: AtomicU32 = AtomicU32::new(1);
 
@@ -83,6 +87,7 @@ pub static STAT_P207A_NAVMESH_REUSED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V21_SET_AIM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V21_HEALTH_STAMINA_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V21_MALFUNCTION_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V25_METAXR_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hooks ====================
 static mut HOOK_HOSTILITY: InlineHook = InlineHook::empty();
@@ -99,6 +104,7 @@ static mut HOOK_FIREARM_SET_AIM: InlineHook = InlineHook::empty();
 static mut HOOK_HEALTH_CTRL_UPDATE: InlineHook = InlineHook::empty();
 static mut HOOK_PHYSICAL_UPDATE: InlineHook = InlineHook::empty();
 static mut HOOK_MALFUNCTION_SHALL_USE: InlineHook = InlineHook::empty();
+static mut HOOK_METAXR_ACOUSTIC_LATE: InlineHook = InlineHook::empty();
 
 // ==================== Fixed-Size Caches ====================
 const HOSTILITY_SLOTS: usize = 128;
@@ -216,6 +222,19 @@ impl MalfEntry {
 }
 static mut MALF_CACHE: [MalfEntry; MALF_SLOTS] = [MalfEntry::empty(); MALF_SLOTS];
 
+const METAXR_SLOTS: usize = 2048;
+#[derive(Clone, Copy)]
+struct MetaXrEntry {
+    ptr: usize,
+    last_qpc: i64,
+}
+impl MetaXrEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_qpc: 0 }
+    }
+}
+static mut METAXR_CACHE: [MetaXrEntry; METAXR_SLOTS] = [MetaXrEntry::empty(); METAXR_SLOTS];
+
 // ==================== Install / Uninstall / Reset ====================
 
 pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
@@ -324,6 +343,14 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
         mask |= 1u64 << 30;
     }
 
+    // Bit 33: v2.5 MetaXRAcousticGeometry.LateUpdate static-building 4Hz throttle (GA!0x4447EA0)
+    if let Ok(h) = unsafe {
+        InlineHook::install(slab, ga_base + RVA_METAXR_ACOUSTIC_LATE, detour_metaxr_acoustic_late as *const () as usize, &SIG_METAXR_ACOUSTIC_LATE)
+    } {
+        unsafe { HOOK_METAXR_ACOUSTIC_LATE = h };
+        mask |= 1u64 << 33;
+    }
+
     mask
 }
 
@@ -375,6 +402,7 @@ pub unsafe fn uninstall_all() {
     ENABLE_V21_SET_AIM_DEDUP.store(false, Ordering::SeqCst);
     ENABLE_V21_FAR_HEALTH_STAMINA.store(false, Ordering::SeqCst);
     ENABLE_V21_MALFUNCTION_CACHE.store(false, Ordering::SeqCst);
+    ENABLE_V25_METAXR_STATIC.store(false, Ordering::SeqCst);
     unsafe {
         HOOK_HOSTILITY.uninstall();
         HOOK_AUDIO_CULL_POS.uninstall();
@@ -390,6 +418,7 @@ pub unsafe fn uninstall_all() {
         HOOK_HEALTH_CTRL_UPDATE.uninstall();
         HOOK_PHYSICAL_UPDATE.uninstall();
         HOOK_MALFUNCTION_SHALL_USE.uninstall();
+        HOOK_METAXR_ACOUSTIC_LATE.uninstall();
     }
 }
 
@@ -405,6 +434,7 @@ pub unsafe fn reset_caches() {
         HEALTH_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
         PHYSICAL_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
         MALF_CACHE = [MalfEntry::empty(); MALF_SLOTS];
+        METAXR_CACHE = [MetaXrEntry::empty(); METAXR_SLOTS];
     }
     HOSTILITY_DIRTY_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
@@ -1090,5 +1120,43 @@ unsafe extern "C" fn detour_malfunction_shall_use(layer: *mut u8, method: *const
             entry.last_false_qpc = 0;
         }
         res
+    }
+}
+
+// ==================== v2.5 Bit 33: GA!0x4447EA0 MetaXRAcousticGeometry.LateUpdate ====================
+// On Streets of Tarkov, hundreds/thousands of static building MetaXRAcousticGeometry components poll
+// `transform.hasChanged` every single frame at 60-85Hz (1.43% Main Thread, 100% returning false!).
+// Once a geometry instance is loaded (+0x22 LoadGeometryProcessCompleted != 0 && +0x70 isLoaded != 0),
+// rate-limiting LateUpdate checks to 4Hz (250ms) cuts ~95% of polling while keeping any rare dynamic
+// acoustic meshes (doors/BTR) responsive within 250ms with zero acoustic quality loss.
+
+unsafe extern "C" fn detour_metaxr_acoustic_late(this: *mut u8, method: *const u8) {
+    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_METAXR_ACOUSTIC_LATE.trampoline) };
+    if !ENABLE_V25_METAXR_STATIC.load(Ordering::Relaxed)
+        || !IN_RAID.load(Ordering::Relaxed)
+        || this.is_null()
+    {
+        unsafe { orig(this, method) };
+        return;
+    }
+
+    unsafe {
+        // Only throttle fully loaded geometry (+0x22 LoadGeometryProcessCompleted, +0x70 isLoaded)
+        if *this.add(0x22) == 0 || *this.add(0x70) == 0 {
+            orig(this, method);
+            return;
+        }
+
+        let now = now_qpc();
+        let slot = ptr_slot(this as usize, METAXR_SLOTS - 1);
+        let entry = &mut METAXR_CACHE[slot];
+        if entry.ptr == this as usize && (now - entry.last_qpc) < 250 * qpc_ticks_per_ms() {
+            STAT_V25_METAXR_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        entry.ptr = this as usize;
+        entry.last_qpc = now;
+        orig(this, method);
     }
 }

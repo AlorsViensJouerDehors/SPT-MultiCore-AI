@@ -107,6 +107,7 @@ internal static class ModConfig
     // 6. M1a / M3b: CPU Affinity & Job Workers
     internal static ConfigEntry<bool> M1aEnable;
     internal static ConfigEntry<bool> M1aUnlockAllLogicalCores;
+    internal static ConfigEntry<bool> M1aRespectExternalCcdAffinity;
     internal static ConfigEntry<int> M1aJobWorkerCount;
     internal static ConfigEntry<bool> M3bEnable;
     internal static ConfigEntry<int> M3bJobWorkerCount;
@@ -489,6 +490,12 @@ internal static class ModConfig
             "UnlockAllLogicalCores",
             true,
             "解除游戏‘仅物理核心’导致的 0x5555 锁核限制，释放全部逻辑核心（0xFFFF）并拦截 EFT 设置重锁");
+
+        M1aRespectExternalCcdAffinity = config.Bind(
+            "6. M1a (Affinity & Jobs)",
+            "RespectExternalCcdAffinity",
+            true,
+            "保留外部启动脚本（如 Ryzen 9 7950X 客户端 CCD0=0x0000FFFF / Fika-Headless CCD1=0xFFFF0000）设定的进程亲和性掩码，绝不强行重置为全核；仅在 EFT 奇偶锁物理核时于当前 CCD 内解锁超线程，CoreIsolated 模式也严格约束在当前 CCD 内");
 
         M1aJobWorkerCount = config.Bind(
             "6. M1a (Affinity & Jobs)",

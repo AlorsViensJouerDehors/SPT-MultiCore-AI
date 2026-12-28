@@ -159,11 +159,12 @@ internal static class AffinityTuner
 
         try
         {
-            ulong targetMask = ModConfig.M1aUnlockAllLogicalCores.Value && _systemMask != 0
-                ? _systemMask
-                : _origProcessMask;
+            RefreshLiveMasks();
+            ulong liveMask = CurrentProcessMask;
+            bool respectExternal = ModConfig.M1aRespectExternalCcdAffinity.Value;
+            ulong targetMask = ResolveTargetAffinityMask(liveMask, respectExternal);
 
-            if (targetMask != 0)
+            if (targetMask != 0 && targetMask != liveMask)
             {
                 if (!SetProcessAffinityMask(GetCurrentProcess(), new UIntPtr(targetMask)))
                 {
@@ -172,6 +173,7 @@ internal static class AffinityTuner
             }
 
             RefreshLiveMasks();
+            UpdateIsolationMasksForProcessMask(CurrentProcessMask);
 
             int desiredWorkers = ResolveDesiredJobWorkerCount(CurrentActiveCores, _jobWorkerMax);
             if (desiredWorkers > 0 && desiredWorkers <= _jobWorkerMax)
@@ -194,7 +196,7 @@ internal static class AffinityTuner
             if (wantIso)
             {
                 ApplyThreadIsolation(reason);
-                StatusShort = $"ISO({PhysicalCoreCount}P/{SystemLogicalCores}L M~C{_mainIdealCpu} R~C{_renderIdealCpu}) W:{CurrentJobWorkerCount}/{_jobWorkerMax}";
+                StatusShort = $"ISO({CurrentActiveCores}L M~C{_mainIdealCpu} R~C{_renderIdealCpu}) W:{CurrentJobWorkerCount}/{_jobWorkerMax}";
             }
             else
             {
@@ -207,7 +209,7 @@ internal static class AffinityTuner
             }
 
             Plugin.LogSource.LogInfo(
-                $"[M1a AffinityTuner] Applied ({reason}) | Mask: 0x{_origProcessMask:X}->0x{CurrentProcessMask:X} ({PhysicalCoreCount}P/{SystemLogicalCores}L) | " +
+                $"[M1a AffinityTuner] Applied ({reason}) | Mask: 0x{liveMask:X}->0x{CurrentProcessMask:X} ({CurrentActiveCores}/{SystemLogicalCores}L, RespectCcd={respectExternal}) | " +
                 $"Iso={_isolationCurrentlyApplied}(Gfx={_lastIsolatedGfx},Wrk={_lastIsolatedWorkers},M=0x{_mainThreadPinMask:X},R=0x{_renderThreadPinMask:X},W=0x{_workerPoolMask:X}) | " +
                 $"JobWorkers: {_origJobWorkerCount}->{CurrentJobWorkerCount} (Max={_jobWorkerMax})");
         }
@@ -228,7 +230,7 @@ internal static class AffinityTuner
             {
                 if (_isolationCurrentlyApplied)
                 {
-                    RestoreAllThreadsAffinity(_systemMask != 0 ? _systemMask : restoreMask);
+                    RestoreAllThreadsAffinity(restoreMask);
                     _isolationCurrentlyApplied = false;
                 }
                 SetProcessAffinityMask(GetCurrentProcess(), new UIntPtr(restoreMask));
@@ -346,47 +348,97 @@ internal static class AffinityTuner
                 return a.PrimaryLogicalCpu.CompareTo(b.PrimaryLogicalCpu);
             });
 
-            // v2.5.1 WPR-verified fix: NEVER hard-pin Main Thread to single logical core C0!
-            // Windows routes hardware IRQs / nvlddmkm DPCs / USB ISRs to Core 0 (caused 3.82% nvlddmkm hit),
-            // and hard single-core pinning trapped Main Thread behind real-time audio mixer threads for 3-4ms!
-            // Safe soft-isolation: skip Core 0 for Main/Render ideal cores, keep Main/Render on a multi-core
-            // mask (excluding Core 0) with SetThreadIdealProcessor, and keep spinning Job.Workers off Main's
-            // ideal physical core while leaving >= N-1 physical cores (7P/14L on 8C/16T) for workers + aux!
-            int startIdx = (_physicalCores.Count >= 4 && _physicalCores[0].PrimaryLogicalCpu == 0) ? 1 : 0;
-            var irqCore = startIdx == 1 ? _physicalCores[0] : null;
-            var mainCore = _physicalCores[startIdx];
-            var renderCore = _physicalCores[Math.Min(startIdx + 1, _physicalCores.Count - 1)];
-
-            ulong ccdMask = mainCore.L3Mask != 0 ? mainCore.L3Mask : _systemMask;
-            if (BitOperations.PopCount(ccdMask) < 8) ccdMask = _systemMask;
-
-            ulong nonIrqMask = irqCore != null ? (ccdMask & ~irqCore.FullMask) : ccdMask;
-            if (BitOperations.PopCount(nonIrqMask) < 4) nonIrqMask = _systemMask;
-
-            _mainIdealCpu = (uint)mainCore.PrimaryLogicalCpu;
-            _renderIdealCpu = (uint)renderCore.PrimaryLogicalCpu;
-            _mainThreadPinMask = nonIrqMask;
-            _renderThreadPinMask = nonIrqMask;
-
-            // Workers & aux threads get all remaining physical cores (excluding Main's ideal physical core)
-            // so Job.Workers have 7 physical cores on 8C/16T instead of cramming 8 workers into 6 cores!
-            ulong poolExcludingMain = ccdMask & ~mainCore.FullMask;
-            if (BitOperations.PopCount(poolExcludingMain) < 8)
-            {
-                poolExcludingMain = _systemMask & ~mainCore.FullMask;
-            }
-            _workerPoolMask = poolExcludingMain != 0 ? poolExcludingMain : _systemMask;
-            _nonMainRenderMask = _workerPoolMask;
+            UpdateIsolationMasksForProcessMask(CurrentProcessMask != 0 ? CurrentProcessMask : _systemMask);
 
             Plugin.LogSource.LogInfo(
                 $"[V2.5.1 Topology] Detected {_physicalCores.Count} physical cores / {SystemLogicalCores} logical CPUs | " +
-                $"Main~C{_mainIdealCpu}(mask=0x{_mainThreadPinMask:X}, eff={mainCore.EfficiencyClass}, L3={mainCore.L3Size / 1024}KB) | " +
+                $"ProcessMask=0x{CurrentProcessMask:X} | Main~C{_mainIdealCpu}(mask=0x{_mainThreadPinMask:X}) | " +
                 $"Render~C{_renderIdealCpu}(mask=0x{_renderThreadPinMask:X}) | Workers=0x{_workerPoolMask:X}");
         }
         catch (Exception ex)
         {
             Plugin.LogSource.LogWarning($"[V2.5 Topology] Discovery fallback: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Computes soft-isolation thread masks strictly inside the allowed process affinity mask so external
+    /// dual-CCD pinning (e.g. Client CCD0=0x0000FFFF, Headless CCD1=0xFFFF0000) is NEVER violated even in CoreIsolated mode.
+    /// </summary>
+    private static void UpdateIsolationMasksForProcessMask(ulong processMask)
+    {
+        _mainThreadPinMask = 0;
+        _renderThreadPinMask = 0;
+        _workerPoolMask = 0;
+        _nonMainRenderMask = 0;
+
+        if (_physicalCores.Count < 4) return;
+
+        ulong allowedMask = processMask != 0 ? processMask : _systemMask;
+        var scopedCores = new List<PhysicalCoreInfo>(_physicalCores.Count);
+        foreach (var core in _physicalCores)
+        {
+            if ((core.FullMask & allowedMask) != 0)
+            {
+                scopedCores.Add(core);
+            }
+        }
+
+        if (scopedCores.Count < 4) return;
+
+        int startIdx = (scopedCores.Count >= 4 && scopedCores[0].PrimaryLogicalCpu == 0) ? 1 : 0;
+        var irqCore = startIdx == 1 ? scopedCores[0] : null;
+        var mainCore = scopedCores[startIdx];
+        var renderCore = scopedCores[Math.Min(startIdx + 1, scopedCores.Count - 1)];
+
+        ulong domainMask = (mainCore.L3Mask != 0 ? (mainCore.L3Mask & allowedMask) : allowedMask);
+        if (BitOperations.PopCount(domainMask) < 8) domainMask = allowedMask;
+
+        ulong nonIrqMask = irqCore != null ? (domainMask & ~irqCore.FullMask) : domainMask;
+        if (BitOperations.PopCount(nonIrqMask) < 4) nonIrqMask = allowedMask;
+
+        _mainIdealCpu = (uint)mainCore.PrimaryLogicalCpu;
+        _renderIdealCpu = (uint)renderCore.PrimaryLogicalCpu;
+        _mainThreadPinMask = nonIrqMask & allowedMask;
+        _renderThreadPinMask = nonIrqMask & allowedMask;
+
+        ulong poolExcludingMain = domainMask & ~mainCore.FullMask;
+        if (BitOperations.PopCount(poolExcludingMain) < 8)
+        {
+            poolExcludingMain = allowedMask & ~mainCore.FullMask;
+        }
+        _workerPoolMask = (poolExcludingMain != 0 ? poolExcludingMain : allowedMask) & allowedMask;
+        _nonMainRenderMask = _workerPoolMask;
+    }
+
+    private static ulong ResolveTargetAffinityMask(ulong liveMask, bool respectExternalCcd)
+    {
+        if (!ModConfig.M1aUnlockAllLogicalCores.Value || _systemMask == 0)
+        {
+            return liveMask != 0 ? liveMask : _origProcessMask;
+        }
+
+        if (!respectExternalCcd)
+        {
+            return _systemMask;
+        }
+
+        ulong baseMask = liveMask != 0 ? liveMask : _origProcessMask;
+        if (baseMask == 0 || baseMask == _systemMask)
+        {
+            return _systemMask;
+        }
+
+        // Only unlock alternating physical-only masks (e.g. 0x55555555 / 0x00005555) within their own CCD group.
+        // External CCD masks with SMT already active (e.g. 0x0000FFFF or 0xFFFF0000) are preserved untouched.
+        bool isAlternatingPhysicalOnly = (baseMask & (baseMask << 1)) == 0;
+        if (isAlternatingPhysicalOnly)
+        {
+            ulong smtWithinGroup = (baseMask | (baseMask << 1)) & _systemMask;
+            return smtWithinGroup != 0 ? smtWithinGroup : baseMask;
+        }
+
+        return baseMask;
     }
 
     private static void ParseL3CacheDomains(List<(ulong Mask, uint Size)> output)
@@ -555,24 +607,25 @@ internal static class AffinityTuner
 
     private static int ResolveDesiredJobWorkerCount(int activeCores, int maxWorkers)
     {
+        int safeCoreCap = Math.Max(1, Math.Min(maxWorkers, activeCores > 1 ? activeCores - 1 : activeCores));
+
         if (ModConfig.IsM3bActive)
         {
             int m3Workers = ModConfig.M3bJobWorkerCount.Value;
             if (m3Workers <= 0)
             {
-                int phys = _physicalCores.Count > 0 ? _physicalCores.Count : Math.Max(4, SystemLogicalCores / 2);
-                // Under CoreIsolated mode, leave 2 physical cores for Main + Render and size workers to remaining physical cores
+                int phys = Math.Max(4, activeCores / 2);
                 m3Workers = ModConfig.V25CoreIsolationMode.Value == CoreIsolationMode.CoreIsolated && phys >= 6
-                    ? Math.Clamp(phys - 2, 4, Math.Min(8, maxWorkers))
-                    : Math.Clamp(phys - 1, 4, Math.Min(8, maxWorkers));
+                    ? Math.Clamp(phys - 2, 4, Math.Min(8, safeCoreCap))
+                    : Math.Clamp(phys - 1, 4, Math.Min(8, safeCoreCap));
             }
-            return Math.Clamp(m3Workers, 1, Math.Max(1, maxWorkers));
+            return Math.Clamp(m3Workers, 1, safeCoreCap);
         }
 
         int configured = ModConfig.M1aJobWorkerCount.Value;
         if (configured > 0)
         {
-            return Math.Clamp(configured, 1, Math.Max(1, maxWorkers));
+            return Math.Clamp(configured, 1, safeCoreCap);
         }
 
         if (activeCores <= 0) activeCores = Environment.ProcessorCount;
@@ -580,7 +633,7 @@ internal static class AffinityTuner
             ? Math.Max(2, activeCores - 1)
             : Math.Min(maxWorkers, Math.Max(4, activeCores - 1));
 
-        return Math.Clamp(autoTarget, 1, Math.Max(1, maxWorkers));
+        return Math.Clamp(autoTarget, 1, safeCoreCap);
     }
 
     private static void CaptureOriginals()

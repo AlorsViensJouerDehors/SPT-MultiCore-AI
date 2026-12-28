@@ -11,6 +11,8 @@ namespace SPTMultiCoreAI.Core;
 
 public class RuntimeBehaviour : MonoBehaviour
 {
+    public RuntimeBehaviour(IntPtr ptr) : base(ptr) { }
+
     private long _lastFrameTimestamp;
     private ulong _frameIndex;
     private int _lastAliveTotal = -1;

@@ -94,6 +94,7 @@ public class Plugin : BasePlugin
         ModConfig.M1Stage.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.M1aEnable.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M1aUnlockAllLogicalCores.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.M1aRespectExternalCcdAffinity.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M1aJobWorkerCount.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M3bEnable.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M3bJobWorkerCount.SettingChanged += OnAffinitySettingChanged;

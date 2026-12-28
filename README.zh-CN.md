@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v2.6.1`)
+# SPT-MultiCore-AI (`v2.6.2`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,22 @@
 
 ---
 
-## `v2.6.1` 更新亮点（对比 `v2.2.0`）
+## `v2.6.2` 更新亮点（对比 `v2.6.1`）
+
+- **Fika-Headless 无头端与多真人联机深度适配（新增配置组 `13. Fika Headless`）**：
+  - 自动检测无头端环境（`Application.isBatchMode`、`GraphicsDeviceType.Null`、`-batchmode`/`-nographics`、`com.fika.headless`），放通无 `GameWorld.MainPlayer` 的对局进退识别；无头端保持 `MAIN_PLAYER_PTR = 0`，避免远程真人误触发 `ArmsLateUpdate` 抑制 `P1-01 SyncTransforms`。
+  - Rust 原生库新增最多 16 人的双缓冲无锁**多真人豁免表（`m4_sync_human_players`）**，在 Fika-Headless 与 Fika 联机客户端下彻底避免第 2+ 名真人因持有非空 `Player.AIData` 而被 AI 专属物理/动画钩子误伤。
+  - 无头端自动屏蔽全部 19 项渲染/相机/灯光/阴影/音频/UI/IK/动画/`VisualPass` 钩子，仅保留纯 CPU/AI/物理/寻路/敌对优化；`UpdateHeadlessAiTables()` 单遍扫描 `AllAlivePlayersList` 并合并 `RegisteredPlayers` 存活真人锚点，带滞回带宽与受击 0 帧唤醒保护（`ForceWakeUntil`），并输出进局、周期与退局遥测日志。
+- **双 CCD / 外部绑核保护（`RespectExternalCcdAffinity`，默认 `true`）**：
+  - 保留外部启动脚本设定的 CCD 掩码（如 Ryzen 9 7950X 客户端 CCD0 `0x0000FFFF` / 无头端 CCD1 `0xFFFF0000`），仅在 EFT 奇偶锁物理核时于当前 CCD 内解锁超线程，`CoreIsolated` 与 `JobWorkerCount` 均严格约束在允许掩码内（感谢 `@misaka998235-bot` 在 Issue #2 中的贡献）。
+- **SAIN / Fika `SoftDependency` 与精确让渡钩子清单日志**：
+  - 声明对 `me.sol.sain`、`com.dafeiyu.sain5.fairplayfix`、`com.fika.core`、`com.fika.headless` 的软依赖，让其 Harmony/Dobby 补丁先挂载，Rust 启动签名校验随后干净让渡冲突方法（如 `bit 5: M4-G1b BotMover.ManualUpdate`），并在日志中逐 bit 打印精确的让渡清单。
+  - 若 `GameWorld.BallisticsTick` 被其他 Mod 先行挂载，自动启用轻量 C# Harmony 兜底，保证 `P1-01` 弹道 0 帧同步不退化。
+- **IL2CPP `MonoBehaviour` 构造补全**：为 `RuntimeBehaviour` 补全 `public RuntimeBehaviour(IntPtr ptr) : base(ptr)`，消除 IL2CPP 注入告警。
+
+---
+
+## `v2.5` → `v2.6.1` 核心特性回顾
 
 ### 1. 引擎底层与交火/户外图优化（`v2.5` → `v2.6.1`）
 - **ASLR 免疫双区分离中继（`v2.6.1`）**：彻底根治 Windows 11 + BepInEx 6 `.NET 10` 下 `GameAssembly.dll` 重定位至低地址堆区时无空闲页导致 `GA_SLAB` 分配失败、仅挂上 `10/39` 的偶发问题。
@@ -37,7 +52,7 @@
 
 ## 安装方式（社区发布包）
 
-1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.1-SPT5.0.0-EFT1.3.5.1.48982.zip`；
+1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.2-SPT5.0.0-EFT1.3.5.1.48982.zip`；
 2. 将压缩包内的 `BepInEx` 文件夹直接解压覆盖到 **EscapeFromTarkov.exe 所在的游戏根目录**；
 3. 确认以下文件就位：
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v2.6.1`)
+# SPT-MultiCore-AI (`v2.6.2`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,22 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ---
 
-## What's New in `v2.6.1` (since `v2.2.0`)
+## What's New in `v2.6.2` (since `v2.6.1`)
+
+- **Fika-Headless & Multi-Human Coop Support (`13. Fika Headless`)**:
+  - Automatically detects Fika-Headless processes (`Application.isBatchMode`, `GraphicsDeviceType.Null`, `-batchmode`/`-nographics`, `com.fika.headless`), recognizes headless raid enter/exit without `GameWorld.MainPlayer`, and keeps `MAIN_PLAYER_PTR = 0` so `P1-01 SyncTransforms` stays safely coalesced at 1x/frame + 0-frame `BallisticsTick`.
+  - Adds a zero-lock double-buffered **multi-human exemption table (`m4_sync_human_players`, up to 16 humans)** in `SPTMultiCoreAI_Native.dll`, preventing remote human players in Fika-Headless or Fika Coop Client from being misclassified as AI (`Player.AIData != null`) by AI-only physics/animation hooks.
+  - Disables all 19 render/camera/light/shadow/audio/UI/IK/animator/`VisualPass` hooks in headless mode while keeping all CPU/AI/physics/pathfinding/hostility takeovers active; single-pass `UpdateHeadlessAiTables()` merges `AllAlivePlayersList` + `RegisteredPlayers` human anchors with hysteresis and 0-frame hit-wakeup protection (`ForceWakeUntil`), plus periodic & raid-exit telemetry logs.
+- **Dual-CCD / External CPU Affinity Protection (`RespectExternalCcdAffinity`, default `true`)**:
+  - Preserves external process affinity masks (e.g., Ryzen 9 7950X Client CCD0 `0x0000FFFF` / Headless CCD1 `0xFFFF0000`), unlocking SMT only inside the active CCD when EFT applies alternating physical-core masks, and clamping `CoreIsolated` & `JobWorkerCount` strictly inside the allowed mask (thanks to `@misaka998235-bot` in Issue #2).
+- **SAIN / Fika `SoftDependency` & Exact Yielded-Hook Diagnostics**:
+  - Declares `SoftDependency` on `me.sol.sain`, `com.dafeiyu.sain5.fairplayfix`, `com.fika.core`, and `com.fika.headless` so their Harmony/Dobby patches load first and Rust's prologue signature verifier cleanly yields any conflicting method (e.g., `bit 5: M4-G1b BotMover.ManualUpdate`) with an explicit per-bit yielded-hook list in `LogOutput.log`.
+  - Adds automatic C# Harmony fallback for `GameWorld.BallisticsTick` if another mod patches it first, preserving 0-frame `P1-01` bullet sync.
+- **IL2CPP `MonoBehaviour` Constructor Fix**: adds `RuntimeBehaviour(IntPtr ptr) : base(ptr)` to eliminate IL2CPP injection warnings.
+
+---
+
+## Highlights from `v2.5` → `v2.6.1`
 
 ### 1. Engine, Combat & Outdoor Optimization (`v2.5` → `v2.6.1`)
 - **ASLR-proof split PE-cave relay (`v2.6.1`)**: eliminates intermittent partial-hook startup (`10/39`) when `GameAssembly.dll` relocates into low 64-bit heap space (`0x1F1...` / `0x255...`) with zero nearby free pages.
@@ -37,7 +52,7 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ## Installation (Release Package)
 
-1. Download `SPT-MultiCore-AI-v2.6.1-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
+1. Download `SPT-MultiCore-AI-v2.6.2-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
 2. Extract the `BepInEx` folder directly into your **EFT root directory** (next to `EscapeFromTarkov.exe`);
 3. Verify the files are in place:
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

@@ -3,8 +3,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::bsg_common::{
     GROUND_CACHE_MAX_AGE_MS, MAIN_PLAYER_CC_PTR, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME,
     MC_OFF_IS_PRONE, MC_OFF_PLAYER, MC_OFF_POSE_LEVEL, MC_OFF_PREV_GROUND_RES, MC_OFF_PREV_POS,
-    PLAYER_OFF_MC, Ray, RaycastHit, Vec3, is_ai_mc, is_ai_player, is_cc_t23, is_player_non_t0,
-    is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
+    PLAYER_OFF_MC, Ray, RaycastHit, Vec3, is_ai_mc, is_ai_player, is_cc_t23, is_human_cc,
+    is_player_non_t0, is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
 };
 use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder};
 use crate::unity_hooks::{clear_forced_implicit_sync, force_next_implicit_sync, mark_explicit_sync_completed};
@@ -65,6 +65,7 @@ pub static ENABLE_P102_CC_GROUNDED: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P105_PHYSICS_RUST: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P201_CANSTAND_FOLIAGE: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V21_FAR_DEPENETRATION: AtomicBool = AtomicBool::new(false);
+pub static BALLISTICS_TICK_HOOKED: AtomicBool = AtomicBool::new(false);
 
 // ==================== Telemetry ====================
 pub static STAT_G1A_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -368,6 +369,9 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
         )
     } {
         unsafe { HOOK_BALLISTICS_TICK = h };
+        BALLISTICS_TICK_HOOKED.store(true, Ordering::SeqCst);
+    } else {
+        BALLISTICS_TICK_HOOKED.store(false, Ordering::SeqCst);
     }
     if let Ok(h) = unsafe {
         InlineHook::install(
@@ -419,6 +423,7 @@ pub unsafe fn uninstall_all() {
     ENABLE_P105_PHYSICS_RUST.store(false, Ordering::SeqCst);
     ENABLE_P201_CANSTAND_FOLIAGE.store(false, Ordering::SeqCst);
     ENABLE_V21_FAR_DEPENETRATION.store(false, Ordering::SeqCst);
+    BALLISTICS_TICK_HOOKED.store(false, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_DEPENETRATION_DRAWRAY.set_active(false);
         HOOK_GROUND_RAYCAST.uninstall();
@@ -505,11 +510,13 @@ unsafe extern "C" fn detour_ballistics_tick(gw: *mut u8, dt: f32, method: *const
 }
 
 unsafe extern "C" fn detour_arms_late_update(player: *mut u8, dt: f32, method: *const u8) {
-    let is_main = (player as usize) == MAIN_PLAYER_PTR.load(Ordering::Relaxed);
+    let main_ptr = MAIN_PLAYER_PTR.load(Ordering::Relaxed);
+    let is_main = main_ptr != 0 && (player as usize) == main_ptr;
     let orig: FloatMethodFn = unsafe { core::mem::transmute(HOOK_ARMS_LATE_UPDATE.trampoline) };
     unsafe { orig(player, dt, method) };
     // v2.1: MainPlayer.ArmsLateUpdate calls explicit `Simulation.SyncTransforms` (`UP!0xCF3650`),
     // so mark the frame sync completed to eliminate redundant trailing implicit syncs!
+    // On Fika-Headless, MAIN_PLAYER_PTR stays 0 so remote players never falsely suppress sync.
     if is_main {
         mark_explicit_sync_completed();
     }
@@ -969,8 +976,9 @@ unsafe extern "C" fn detour_simple_cc_update_neighbours(
         return;
     }
 
-    // MainPlayer stays 100% exact vanilla (zero bridge tax!)
-    if (cc as usize) == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) {
+    // MainPlayer AND all synced human players (Fika Coop / Headless) stay 100% exact vanilla!
+    let cc_addr = cc as usize;
+    if cc_addr == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) || is_human_cc(cc_addr) {
         unsafe { orig(cc, collider, neighbours_arr, desired_point, method) };
         return;
     }

@@ -203,6 +203,11 @@ internal static class ModConfig
     internal static ConfigEntry<float> V25ShadowOutdoorScale;
     internal static ConfigEntry<float> V25ShadowIndoorScale;
 
+    // 13. Fika Headless Adapter
+    internal static ConfigEntry<bool> HeadlessEnable;
+    internal static ConfigEntry<bool> HeadlessFeedFarAiTables;
+    internal static ConfigEntry<int> HeadlessStatsLogIntervalSec;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1aEnable.Value;
@@ -315,7 +320,8 @@ internal static class ModConfig
             "|oshd=", (int)V25OpticShadowMode.Value,
             "|gshd=", (int)V25GlobalShadowMode.Value,
             "|casc=", (int)V25ShadowCascadeMode.Value,
-            "|lshd=", (int)V25LootShadowMode.Value);
+            "|lshd=", (int)V25LootShadowMode.Value,
+            "|hl=", Plugin.IsHeadlessModeActive ? "1" : "0");
 
         uint h = 2166136261u;
         for (int i = 0; i < sig.Length; i++)
@@ -994,5 +1000,26 @@ internal static class ModConfig
             new ConfigDescription(
                 "v2.5 E0-3 [Custom 室内/地堡阴影距离倍率]: 仅在 V25GlobalShadowMode=Custom 时生效（自动通过 EnvironmentManager 识别室内外）",
                 new AcceptableValueRange<float>(0.10f, 1.00f)));
+
+        // === 13. Fika Headless Adapter ===
+        HeadlessEnable = config.Bind(
+            "13. Fika Headless",
+            "EnableHeadlessMode",
+            true,
+            "在 Fika-Headless 无头端自动启用无头专属仿真优化模式（识别无 MainPlayer 的对局生命周期、激活 P1-01/P2-07a/P2-03a/G1a/G1c 等全量 AI 物理与调度优化，并自动关闭渲染/相机/阴影/HUD/骨骼裁剪）");
+
+        HeadlessFeedFarAiTables = config.Bind(
+            "13. Fika Headless",
+            "FeedFarAiTables",
+            true,
+            "在无头端基于全部存活真人玩家实时位置安全驱动远距非交战 AI 的 nonT0 与 T2/T3 物理/血量/体力优化表（进战/靠近/受击 0 帧唤醒并冲刷剩余 dt，绝不改动 Animator 与 Hitbox）");
+
+        HeadlessStatsLogIntervalSec = config.Bind(
+            "13. Fika Headless",
+            "StatsLogIntervalSec",
+            60,
+            new ConfigDescription(
+                "无头端局内每隔 N 秒向 BepInEx/LogOutput.log 输出一行 Rust 遥测汇总（0=仅退局输出）",
+                new AcceptableValueRange<int>(0, 600)));
     }
 }

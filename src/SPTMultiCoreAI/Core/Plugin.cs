@@ -7,19 +7,35 @@ using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
 using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Rendering;
+using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace SPTMultiCoreAI.Core;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+// Soft-depend on SAIN / FairPlayFix / Fika so their Harmony/Dobby patches attach FIRST.
+// Any method already patched by SAIN or Fika (e.g. BotMover.ManualUpdate) is then cleanly
+// skipped by Rust's prologue byte signature verifier without double-hooking or overwriting.
+[BepInDependency("me.sol.sain", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.dafeiyu.sain5.fairplayfix", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.fika.core", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.fika.headless", BepInDependency.DependencyFlags.SoftDependency)]
 public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "2.6.1";
+    public const string PluginVersion = "2.6.2";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
     internal static bool MyAILimitDetected { get; private set; }
+    internal static bool IsHeadlessProcess { get; private set; }
+    internal static bool FikaCoreDetected { get; private set; }
+    internal static bool FikaHeadlessPluginDetected { get; private set; }
+    internal static bool SainDetected { get; private set; }
+    internal static bool SainFairPlayFixDetected { get; private set; }
+
+    internal static bool IsHeadlessModeActive => IsHeadlessProcess && ModConfig.HeadlessEnable.Value;
 
     public override void Load()
     {
@@ -27,34 +43,51 @@ public class Plugin : BasePlugin
         ModConfig.Bind(Config);
         HookLiveConfigChanges();
 
-        LogSource.LogInfo($"[{PluginName} v{PluginVersion}] Loading on .NET {Environment.Version}, OS={Environment.OSVersion}, LogicalCores={Environment.ProcessorCount}");
+        DetectRuntimeEnvironment();
+
+        LogSource.LogInfo(
+            $"[{PluginName} v{PluginVersion}] Loading on .NET {Environment.Version}, OS={Environment.OSVersion}, " +
+            $"LogicalCores={Environment.ProcessorCount}, Mode={(IsHeadlessProcess ? "Fika-Headless" : "Client")}, " +
+            $"FikaCore={FikaCoreDetected}, FikaHeadless={FikaHeadlessPluginDetected}, SAIN={SainDetected}");
 
         CheckPluginCoexistence();
         Il2CppLayoutVerifier.VerifyAll();
 
         HarmonyInstance = new Harmony(PluginGuid);
 
-        // Initialize Rust v2.0 native hooks FIRST so verified native prologues are hooked cleanly before Harmony touches anything
+        // Initialize Rust native hooks (after SAIN/Fika due to SoftDependency, so any already-hooked prologue is cleanly yielded)
         NativeBridge.Initialize();
 
-        // Minimal functional C# Harmony hooks (5 total: 1 affinity guard + 4 BodyLod/wakeup hooks; all physics/AI/render hooks live in zero-bridge Rust!)
+        // Minimal functional C# Harmony hooks (affinity guard + BodyLod/wakeup hooks; headless skips all rendering/camera/shadow/profiler hooks)
         AffinityTuner.Initialize(HarmonyInstance);
         BodyLodPatches.Apply(HarmonyInstance);
-        OpticCameraOptimizer.Initialize();
-        LootShadowOptimizer.Initialize(HarmonyInstance);
-
-        // Optional M0 profiler hooks (default Off = 0 profiler Harmony hooks)
-        ProfilerPatches.Apply(HarmonyInstance, ModConfig.HookTier.Value);
+        if (!IsHeadlessModeActive)
+        {
+            OpticCameraOptimizer.Initialize();
+            LootShadowOptimizer.Initialize(HarmonyInstance);
+            ProfilerPatches.Apply(HarmonyInstance, ModConfig.HookTier.Value);
+        }
 
         AddComponent<RuntimeBehaviour>();
 
-        LogSource.LogInfo(
-            $"[{PluginName} v{PluginVersion}] Ready | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | " +
-            $"RustV2={(NativeBridge.IsLoaded ? $"Mask=0x{NativeBridge.InstalledMask:X7}/Flags=0x{NativeBridge.ActiveFlags:X7}" : "OFF")} | " +
-            $"M1Hooks={BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount} | " +
-            $"ProfilerTier={ModConfig.HookTier.Value} ({ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}) | " +
-            $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage, {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump | " +
-            $"{ModConfig.ModifierKey.Value}+[F5:SpinUs F6:StealSpin F7:Iso F8:Win120/600 F9:T2Par F10:Wrk F11:NativeVP]");
+        if (IsHeadlessModeActive)
+        {
+            LogSource.LogInfo(
+                $"[{PluginName} v{PluginVersion}] Ready | Mode=Headless-SimOnly | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | " +
+                $"RustV2={(NativeBridge.IsLoaded ? $"Mask=0x{NativeBridge.InstalledMask:X10}/Flags=0x{NativeBridge.ActiveFlags:X10}" : "OFF")} | " +
+                $"M1Hooks={BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount} | " +
+                $"FeedFarAiTables={ModConfig.HeadlessFeedFarAiTables.Value} | StatsLogInterval={ModConfig.HeadlessStatsLogIntervalSec.Value}s");
+        }
+        else
+        {
+            LogSource.LogInfo(
+                $"[{PluginName} v{PluginVersion}] Ready | Mode=Client | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | " +
+                $"RustV2={(NativeBridge.IsLoaded ? $"Mask=0x{NativeBridge.InstalledMask:X10}/Flags=0x{NativeBridge.ActiveFlags:X10}" : "OFF")} | " +
+                $"M1Hooks={BodyLodPatches.AttachedCount}/{BodyLodPatches.TotalAttemptedCount} | " +
+                $"ProfilerTier={ModConfig.HookTier.Value} ({ProfilerPatches.AttachedCount}/{ProfilerPatches.TotalAttemptedCount}) | " +
+                $"Hotkeys: {ModConfig.CycleM1StageKey.Value}=Stage, {ModConfig.CycleHudKey.Value}=HUD, {ModConfig.ToggleRuntimeKey.Value}=Pause, {ModConfig.DumpReportKey.Value}=Dump | " +
+                $"{ModConfig.ModifierKey.Value}+[F5:SpinUs F6:StealSpin F7:Iso F8:Win120/600 F9:T2Par F10:Wrk F11:NativeVP]");
+        }
     }
 
     private static void HookLiveConfigChanges()
@@ -71,9 +104,12 @@ public class Plugin : BasePlugin
             AffinityTuner.ApplyCurrentPolicy("StageChanged");
             // Restore tracked AI cleanly BEFORE toggling M4-U1 so enabled/speed state transitions are 100% spotless
             BodyLodController.RestoreAllTrackedToVanilla("StageChanged");
-            OpticCameraOptimizer.EnsureShadowRestored();
-            GlobalShadowOptimizer.OnConfigOrStageChanged("StageChanged");
-            LootShadowOptimizer.OnConfigOrStageChanged("StageChanged");
+            if (!IsHeadlessModeActive)
+            {
+                OpticCameraOptimizer.EnsureShadowRestored();
+                GlobalShadowOptimizer.OnConfigOrStageChanged("StageChanged");
+                LootShadowOptimizer.OnConfigOrStageChanged("StageChanged");
+            }
             NativeBridge.ApplyCurrentPolicy("StageChanged");
             NativeBridge.ResetRaidCaches();
             NativeBridge.ResetStats();
@@ -98,6 +134,8 @@ public class Plugin : BasePlugin
         ModConfig.M1aJobWorkerCount.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M3bEnable.SettingChanged += OnAffinitySettingChanged;
         ModConfig.M3bJobWorkerCount.SettingChanged += OnAffinitySettingChanged;
+        ModConfig.HeadlessEnable.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.HeadlessFeedFarAiTables.SettingChanged += OnNativeConfigChanged;
         ModConfig.M1bKeepT2NativeParallel.SettingChanged += OnStageOrRuntimeChanged;
 
         // M4 v1 native flags
@@ -196,6 +234,52 @@ public class Plugin : BasePlugin
         ModConfig.V25ShadowIndoorScale.SettingChanged += OnShadowSettingChanged;
         ModConfig.V25LootShadowMode.SettingChanged += OnLootShadowSettingChanged;
         ModConfig.V25LootShadowMaxExtent.SettingChanged += OnLootShadowSettingChanged;
+    }
+
+    private static void DetectRuntimeEnvironment()
+    {
+        bool headless = false;
+        try
+        {
+            if (Application.isBatchMode) headless = true;
+        }
+        catch { }
+
+        try
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) headless = true;
+        }
+        catch { }
+
+        try
+        {
+            foreach (string arg in Environment.GetCommandLineArgs())
+            {
+                if (string.Equals(arg, "-batchmode", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "-nographics", StringComparison.OrdinalIgnoreCase))
+                {
+                    headless = true;
+                    break;
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var plugins = IL2CPPChainloader.Instance?.Plugins;
+            if (plugins != null)
+            {
+                FikaHeadlessPluginDetected = plugins.ContainsKey("com.fika.headless");
+                if (FikaHeadlessPluginDetected) headless = true;
+                FikaCoreDetected = plugins.ContainsKey("com.fika.core");
+                SainDetected = plugins.ContainsKey("me.sol.sain");
+                SainFairPlayFixDetected = plugins.ContainsKey("com.dafeiyu.sain5.fairplayfix");
+            }
+        }
+        catch { }
+
+        IsHeadlessProcess = headless;
     }
 
     private static void CheckPluginCoexistence()

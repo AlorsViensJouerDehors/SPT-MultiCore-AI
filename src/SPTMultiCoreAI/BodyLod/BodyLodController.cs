@@ -89,9 +89,15 @@ internal static class BodyLodController
     private static readonly NativeT23EntityInput[] _t23Entities = new NativeT23EntityInput[Capacity];
     private static readonly NativeAnimThrottleInput[] _nativeAnimInputs = new NativeAnimThrottleInput[NativeAnimCapacity];
     private static readonly NativeVisualPropSkipInput[] _visualPropSkips = new NativeVisualPropSkipInput[Capacity];
+    private static readonly Vector3[] _humanAnchorScratch = new Vector3[RaidContext.MaxHumanAnchors];
+    private static readonly NativeHumanEntityInput[] _humanEntityScratch = new NativeHumanEntityInput[RaidContext.MaxHumanAnchors];
+    private static readonly string[] _humanProfileScratch = new string[RaidContext.MaxHumanAnchors];
+    private static readonly Vector3[] _headlessAiPosScratch = new Vector3[Capacity];
+    private static readonly bool[] _headlessAiEligibleScratch = new bool[Capacity];
 
     private static int _frameCounter;
     private static bool _wasM1bActive;
+    private static bool _wasHeadlessTablesPopulated;
     private static int _lastFrameCount;
     private static float _lastShotHostilityDirtyRealtime = -10f;
 
@@ -159,10 +165,12 @@ internal static class BodyLodController
 
         DualFrustumExtractor.Reset();
         NativeBridge.SyncAnimTable(null, 0);
+        NativeBridge.SyncHumanPlayers(null, 0);
         NativeBridge.SyncNonT0Players(null, 0);
         NativeBridge.SyncT23Entities(null, 0);
         NativeBridge.SyncVisualPropSkips(null, 0);
         _wasM1bActive = false;
+        _wasHeadlessTablesPopulated = false;
         _frameCounter = 0;
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
         CountOpticWakes = CountHitWakes = 0;
@@ -246,6 +254,7 @@ internal static class BodyLodController
         int evalCount = 0;
         int combatAi = 0;
         int culledHiddenAi = 0;
+        int remoteHumanCount = 0;
         IntPtr mainPtr = RaidContext.MainPlayerPtr;
         var inputs = LodWorkerScheduler.InputBuffer;
 
@@ -256,7 +265,23 @@ internal static class BodyLodController
 
             IntPtr ptr = p.Pointer;
             if (ptr == IntPtr.Zero || ptr == mainPtr) continue;
-            if (!p.IsAI) continue;
+            if (!p.IsAI)
+            {
+                // Exempt remote human teammates (Fika Coop Client) from Rust AI-only hooks
+                bool isRemoteHuman = true;
+                try { if (p.AIData?.BotOwner != null) isRemoteHuman = false; } catch { }
+                if (isRemoteHuman && remoteHumanCount < RaidContext.MaxHumanAnchors)
+                {
+                    IntPtr ccPtr = IntPtr.Zero;
+                    try { var cc = p.CharacterController?.TryCast<SimpleCharacterController>(); if (cc != null) ccPtr = cc.Pointer; } catch { }
+                    _humanEntityScratch[remoteHumanCount++] = new NativeHumanEntityInput
+                    {
+                        PlayerPtr = ptr,
+                        CcPtr = ccPtr
+                    };
+                }
+                continue;
+            }
 
             long ptrKey = ptr.ToInt64();
             AiBodyState st = GetOrCreateSlot(ptrKey, p);
@@ -366,6 +391,10 @@ internal static class BodyLodController
 
         // Feed RaidContext directly from this single cached pass (zero redundant IL2CPP traversal!)
         RaidContext.PublishLodSnapshot(evalCount, combatAi, culledHiddenAi, _aiPtrScratch, evalCount, null);
+        if (NativeBridge.IsLoaded && NativeBridge.SupportsMultiHumanExemption)
+        {
+            NativeBridge.SyncHumanPlayers(_humanEntityScratch, remoteHumanCount);
+        }
 
         _lastFrameCount = evalCount;
 
@@ -387,6 +416,311 @@ internal static class BodyLodController
         };
 
         LodWorkerScheduler.BeginEvaluation(evalCount, in cam, in parms, ModConfig.M1bUseBackgroundWorker.Value);
+    }
+
+    /// <summary>
+    /// Fika-Headless simulation-only single-pass AI &amp; human anchor updater:
+    /// NEVER strips EnabledAnimators, NEVER throttles Animator, NEVER disables TriggerColliderSearcher,
+    /// NEVER skips VisualPass/PropUpdate, and NEVER forces botPlayerCulling Hidden (so hitboxes &amp; skeletal sync
+    /// stay 100% vanilla even at 200m+ sniping).
+    /// Scans AllAlivePlayersList ONCE per frame (plus merges any ObservedPlayerView humans from RegisteredPlayers),
+    /// syncs all alive humans into Rust's multi-human exemption table, discovers specialized
+    /// AICoreAgent&lt;BotLogicDecision&gt;.MeasureStep, and feeds distance-based non-T0 / far non-combat T2/T3
+    /// entity tables with hysteresis and 0-frame hit-wakeup protection.
+    /// </summary>
+    internal static void UpdateHeadlessAiTables()
+    {
+        if (!RaidContext.IsInRaid)
+        {
+            return;
+        }
+
+        if (!ModConfig.RuntimeActive.Value || ModConfig.M1Stage.Value == M1StagePreset.Off)
+        {
+            if (_wasHeadlessTablesPopulated && NativeBridge.IsLoaded)
+            {
+                NativeBridge.SyncAnimTable(null, 0);
+                NativeBridge.SyncVisualPropSkips(null, 0);
+                NativeBridge.SyncNonT0Players(null, 0);
+                NativeBridge.SyncT23Entities(null, 0);
+                _wasHeadlessTablesPopulated = false;
+            }
+            return;
+        }
+
+        _frameCounter++;
+
+        var gw = RaidContext.GameWorld;
+        var aliveList = gw?.AllAlivePlayersList;
+        if (aliveList == null)
+        {
+            return;
+        }
+
+        float now = Time.realtimeSinceStartup;
+        int listCount = aliveList.Count;
+        int aiCount = 0;
+        int combatAi = 0;
+        int humanAnchorCount = 0;
+        int humanEntityCount = 0;
+        int humanProfileCount = 0;
+
+        // Pass 1 (single IL2CPP traversal of AllAlivePlayersList): classify all humans and bots
+        for (int i = 0; i < listCount; i++)
+        {
+            var p = aliveList[i];
+            if (p == null) continue;
+
+            IntPtr ptr = p.Pointer;
+            if (ptr == IntPtr.Zero) continue;
+
+            if (!p.IsAI)
+            {
+                bool isHuman = true;
+                try { if (p.AIData?.BotOwner != null) isHuman = false; } catch { }
+                if (isHuman)
+                {
+                    if (humanEntityCount < RaidContext.MaxHumanAnchors)
+                    {
+                        IntPtr ccPtr = IntPtr.Zero;
+                        try
+                        {
+                            var cc = p.CharacterController?.TryCast<SimpleCharacterController>();
+                            if (cc != null) ccPtr = cc.Pointer;
+                        }
+                        catch { }
+
+                        _humanEntityScratch[humanEntityCount++] = new NativeHumanEntityInput
+                        {
+                            PlayerPtr = ptr,
+                            CcPtr = ccPtr
+                        };
+                    }
+
+                    if (humanAnchorCount < RaidContext.MaxHumanAnchors)
+                    {
+                        _humanAnchorScratch[humanAnchorCount++] = p.Position;
+                    }
+
+                    if (humanProfileCount < RaidContext.MaxHumanAnchors)
+                    {
+                        string pid = null;
+                        try { pid = p.ProfileId; } catch { }
+                        if (!string.IsNullOrEmpty(pid))
+                        {
+                            _humanProfileScratch[humanProfileCount++] = pid;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if (aiCount >= Capacity) continue;
+
+            long ptrKey = ptr.ToInt64();
+            AiBodyState st = GetOrCreateSlot(ptrKey, p);
+            if (st == null) continue;
+
+            st.LastSeenFrame = _frameCounter;
+
+            var bot = st.BotOwner;
+            if (bot == null)
+            {
+                bot = p.AIData?.BotOwner;
+                if (bot != null) st.BotOwner = bot;
+            }
+
+            if (bot != null && !NativeBridge.SpecializedMeasureStepAttempted)
+            {
+                try
+                {
+                    var agent = bot.Brain?.Agent;
+                    if (agent != null && agent.Pointer != IntPtr.Zero)
+                    {
+                        NativeBridge.TryRegisterSpecializedMeasureStep(agent.Pointer);
+                    }
+                }
+                catch { }
+            }
+
+            bool isCombat = false;
+            if (bot != null)
+            {
+                var mem = st.CachedBotMemory ?? (st.CachedBotMemory = bot.Memory);
+                if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
+                {
+                    isCombat = true;
+                    combatAi++;
+                }
+            }
+            bool forceWaked = now < st.ForceWakeUntil;
+            st.IsCombatNow = isCombat || forceWaked;
+
+            if (((_frameCounter + st.StableSlot) & 3) == 0)
+            {
+                try
+                {
+                    var hc = st.CachedHealth ?? (st.CachedHealth = p.HealthController);
+                    st.CachedIsDead = hc != null && !hc.IsAlive;
+                }
+                catch
+                {
+                    st.CachedIsDead = false;
+                }
+            }
+
+            bool eligibleForFar = !st.IsCombatNow && !st.CachedIsDead;
+            _frameSlotOrder[aiCount] = st.StableSlot;
+            _aiPtrScratch[aiCount] = ptr;
+            _headlessAiEligibleScratch[aiCount] = eligibleForFar;
+            if (eligibleForFar)
+            {
+                _headlessAiPosScratch[aiCount] = p.Position;
+            }
+            aiCount++;
+        }
+
+        // Supplement any alive remote human IPlayer (e.g. ObservedPlayerView) from RegisteredPlayers
+        try
+        {
+            var reg = gw.RegisteredPlayers;
+            if (reg != null)
+            {
+                int regCount = reg.Count;
+                for (int i = 0; i < regCount && humanAnchorCount < RaidContext.MaxHumanAnchors; i++)
+                {
+                    var ip = reg[i];
+                    if (ip == null || ip.IsAI) continue;
+                    try
+                    {
+                        var hc = ip.HealthController;
+                        if (hc != null && !hc.IsAlive) continue;
+                    }
+                    catch { }
+
+                    string pid = null;
+                    try { pid = ip.ProfileId; } catch { }
+                    if (!string.IsNullOrEmpty(pid) && RaidContext.ContainsProfile(_humanProfileScratch, humanProfileCount, pid))
+                    {
+                        continue;
+                    }
+
+                    _humanAnchorScratch[humanAnchorCount++] = ip.Position;
+                    if (!string.IsNullOrEmpty(pid) && humanProfileCount < RaidContext.MaxHumanAnchors)
+                    {
+                        _humanProfileScratch[humanProfileCount++] = pid;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // Pass 2 (pure managed math, zero IL2CPP crossings): distance-based non-T0 & T2/T3 classification with hysteresis
+        bool feedFarTables = ModConfig.IsV2Active && ModConfig.HeadlessFeedFarAiTables.Value && humanAnchorCount > 0;
+        float hyst = Math.Max(0f, ModConfig.M1bHysteresisMeters.Value);
+        float t0ExitDist = ModConfig.M1bT0MaxDistance.Value;
+        float t0EnterDist = t0ExitDist + hyst;
+        float t2ExitDist = ModConfig.M1bT1MaxDistance.Value;
+        float t2EnterDist = t2ExitDist + hyst;
+
+        float t0ExitSq = t0ExitDist * t0ExitDist;
+        float t0EnterSq = t0EnterDist * t0EnterDist;
+        float t2ExitSq = t2ExitDist * t2ExitDist;
+        float t2EnterSq = t2EnterDist * t2EnterDist;
+
+        int c0 = 0, c1 = 0, c2 = 0;
+        int nonT0Count = 0;
+        int t23Count = 0;
+
+        for (int i = 0; i < aiCount; i++)
+        {
+            var st = _slots[_frameSlotOrder[i]];
+            if (!feedFarTables || !_headlessAiEligibleScratch[i])
+            {
+                st.Tier = BodyLodTier.T0_Full;
+                c0++;
+                continue;
+            }
+
+            Vector3 pos = _headlessAiPosScratch[i];
+            float minDistSq = float.MaxValue;
+            for (int h = 0; h < humanAnchorCount; h++)
+            {
+                Vector3 d = pos - _humanAnchorScratch[h];
+                float dSq = d.x * d.x + d.y * d.y + d.z * d.z;
+                if (dSq < minDistSq) minDistSq = dSq;
+            }
+
+            bool wantT23 = st.Tier >= BodyLodTier.T2_FarVisible ? (minDistSq > t2ExitSq) : (minDistSq > t2EnterSq);
+            bool wantNonT0 = wantT23 || (st.Tier >= BodyLodTier.T1_MidOrOptic ? (minDistSq > t0ExitSq) : (minDistSq > t0EnterSq));
+
+            if (wantT23)
+            {
+                st.Tier = BodyLodTier.T2_FarVisible;
+                c2++;
+                IntPtr ptr = _aiPtrScratch[i];
+                if (nonT0Count < Capacity) _nonT0PlayerPtrs[nonT0Count++] = ptr;
+
+                if (t23Count < Capacity)
+                {
+                    if (st.SimpleCcPtr == IntPtr.Zero)
+                    {
+                        try { var cc = st.Player?.CharacterController?.TryCast<SimpleCharacterController>(); if (cc != null) st.SimpleCcPtr = cc.Pointer; } catch { }
+                    }
+                    if (st.PhysicalPtr == IntPtr.Zero)
+                    {
+                        try { var phys = st.Player?.Physical; if (phys != null) st.PhysicalPtr = phys.Pointer; } catch { }
+                    }
+                    _t23Entities[t23Count++] = new NativeT23EntityInput
+                    {
+                        PlayerPtr = ptr,
+                        CcPtr = st.SimpleCcPtr,
+                        PhysicalPtr = st.PhysicalPtr
+                    };
+                }
+            }
+            else if (wantNonT0)
+            {
+                st.Tier = BodyLodTier.T1_MidOrOptic;
+                c1++;
+                if (nonT0Count < Capacity) _nonT0PlayerPtrs[nonT0Count++] = _aiPtrScratch[i];
+            }
+            else
+            {
+                st.Tier = BodyLodTier.T0_Full;
+                c0++;
+            }
+        }
+
+        CountT0 = c0;
+        CountT1 = c1;
+        CountT2 = c2;
+        CountT3 = 0;
+
+        RaidContext.PublishHeadlessSnapshot(
+            aiCount,
+            combatAi,
+            _aiPtrScratch,
+            aiCount,
+            _humanAnchorScratch,
+            humanAnchorCount,
+            _humanEntityScratch,
+            humanEntityCount);
+
+        if (NativeBridge.IsLoaded)
+        {
+            NativeBridge.SyncHumanPlayers(_humanEntityScratch, humanEntityCount);
+            NativeBridge.SyncAnimTable(null, 0);
+            NativeBridge.SyncVisualPropSkips(null, 0);
+            NativeBridge.SyncNonT0Players(_nonT0PlayerPtrs, nonT0Count);
+            NativeBridge.SyncT23Entities(_t23Entities, t23Count);
+            _wasHeadlessTablesPopulated = nonT0Count > 0 || t23Count > 0;
+        }
+
+        if ((_frameCounter & 63) == 0)
+        {
+            PruneStaleSlots();
+        }
     }
 
     /// <summary>
@@ -818,6 +1152,20 @@ internal static class BodyLodController
         var st = _slots[slotIdx];
         if (!st.Occupied) return;
 
+        if (Plugin.IsHeadlessModeActive)
+        {
+            // Keep shot bot at full-rate simulation for HitWakeDurationSec even before BotMemory flips IsUnderFire
+            st.ForceWakeUntil = now + ModConfig.M1cHitWakeDurationSec.Value;
+            st.LastPromoteTime = now;
+            st.IsCombatNow = true;
+            if (st.Tier != BodyLodTier.T0_Full)
+            {
+                st.Tier = BodyLodTier.T0_Full;
+                CountHitWakes++;
+            }
+            return;
+        }
+
         // v2.5 smart combat LOD: don't force-wake far completely offscreen AI fighting other bots!
         // Any shot taken by the player (inside frustum or close range) still wakes in 0 frames.
         if (ModConfig.V25LodSmartCombatCull.Value &&
@@ -854,7 +1202,10 @@ internal static class BodyLodController
         NativeBridge.MarkHostilityDirty();
 
         if (player == null) return;
-        NativeBridge.ClearVisualPropSkip(player.Pointer);
+        if (!Plugin.IsHeadlessModeActive)
+        {
+            NativeBridge.ClearVisualPropSkip(player.Pointer);
+        }
 
         long key = player.Pointer.ToInt64();
         if (!_ptrToSlot.TryGetValue(key, out int slotIdx)) return;
@@ -862,11 +1213,14 @@ internal static class BodyLodController
         var st = _slots[slotIdx];
         if (!st.Occupied) return;
 
-        try
+        if (!Plugin.IsHeadlessModeActive)
         {
-            RestorePlayerToVanilla(st, flushAnimator: true);
+            try
+            {
+                RestorePlayerToVanilla(st, flushAnimator: true);
+            }
+            catch { }
         }
-        catch { }
 
         UnregisterSlot(st);
     }

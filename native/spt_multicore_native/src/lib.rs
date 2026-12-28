@@ -11,7 +11,7 @@ mod win32;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bsg_common::{T23EntityInput, VisualPropSkipInput};
+use bsg_common::{HumanEntityInput, T23EntityInput, VisualPropSkipInput};
 use hook::RelaySlab;
 use unity_hooks::AnimThrottleInput;
 use win32::get_module_base;
@@ -313,11 +313,45 @@ pub extern "C" fn m4_set_raid_state(in_raid: u8, main_player_ptr: usize, main_pl
     bsg_common::MAIN_PLAYER_CC_PTR.store(if active { main_player_cc_ptr } else { 0 }, Ordering::SeqCst);
     if !active {
         unity_hooks::reset_sync_state();
+        bsg_common::clear_human_players();
         bsg_common::clear_non_t0_players();
         bsg_common::clear_t23_entities();
         bsg_common::clear_visual_prop_skips();
     }
     unsafe { unity_hooks::sync_v22_jobqueue_spin_patches() };
+}
+
+/// Syncs live human player/SimpleCC pointers (up to 16) for multi-human Fika-Headless & Fika Coop exemption.
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_sync_human_players(entries: *const HumanEntityInput, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { bsg_common::sync_human_players(entries, count as usize) };
+}
+
+/// Auxiliary hook diagnostic flags:
+///   bit 0 (0x1): `GameWorld.BallisticsTick` P1-01 sync trigger hooked natively.
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_get_aux_hook_flags() -> u32 {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let mut flags = 0u32;
+    if bsg_physics::BALLISTICS_TICK_HOOKED.load(Ordering::Relaxed) {
+        flags |= 1u32 << 0;
+    }
+    flags
+}
+
+/// Fallback P1-01 BallisticsTick guard callable from C# Harmony if another mod hooked BallisticsTick first.
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_ballistics_sync_guard(active: u8) {
+    if active != 0 {
+        unity_hooks::force_next_implicit_sync();
+    } else {
+        unity_hooks::clear_forced_implicit_sync();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -414,6 +448,7 @@ pub extern "C" fn m4_reset_raid_caches() {
     unsafe {
         unity_hooks::clear_anim_table();
         unity_hooks::reset_sync_state();
+        bsg_common::clear_human_players();
         bsg_common::clear_non_t0_players();
         bsg_common::clear_t23_entities();
         bsg_common::clear_visual_prop_skips();

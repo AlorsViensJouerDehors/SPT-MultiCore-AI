@@ -1,6 +1,6 @@
 [package]
 name = "spt_multicore_native"
-version = "2.6.1"
+version = "2.6.2"
 edition = "2024"
 
 [lib]

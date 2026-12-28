@@ -89,6 +89,24 @@ static mut NON_T0_BUFS: [[usize; MAX_NON_T0_PLAYERS]; 2] = [[0; MAX_NON_T0_PLAYE
 static mut NON_T0_COUNTS: [usize; 2] = [0, 0];
 static ACTIVE_NON_T0_BUF: AtomicUsize = AtomicUsize::new(0);
 
+// Multi-human player exemption table (for Fika-Headless & Fika Coop teammates, up to 16 humans).
+// CRITICAL: Human players in EFT also have non-null `Player.AIData` (`IsAI == false`), so single-slot
+// `MAIN_PLAYER_PTR` / `MAIN_PLAYER_CC_PTR` alone cannot exempt human #2+ in multiplayer/headless raids.
+pub const MAX_HUMAN_PLAYERS: usize = 16;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HumanEntityInput {
+    pub player_ptr: usize,
+    pub cc_ptr: usize,
+}
+impl HumanEntityInput {
+    pub const EMPTY: Self = Self { player_ptr: 0, cc_ptr: 0 };
+}
+static mut HUMAN_BUFS: [[HumanEntityInput; MAX_HUMAN_PLAYERS]; 2] =
+    [[HumanEntityInput::EMPTY; MAX_HUMAN_PLAYERS]; 2];
+static mut HUMAN_COUNTS: [usize; 2] = [0, 0];
+static ACTIVE_HUMAN_BUF: AtomicUsize = AtomicUsize::new(0);
+
 // v2.1: T2/T3 far/offscreen non-combat AI entity table (Player*, SimpleCC*, Physical*) synced once/frame
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -155,11 +173,13 @@ pub fn ptr_slot(p: usize, mask: usize) -> usize {
     ((p >> 4) ^ (p >> 12)) & mask
 }
 
-/// Triple-verified SPT AI player guard.
-/// CRITICAL: BSG's `MovementContext._isBot (+0x48)` stays 0 on SPT bots; ALWAYS verify via `Player*`!
+/// Triple-verified SPT/Fika AI player guard.
+/// CRITICAL: BSG's `MovementContext._isBot (+0x48)` stays 0 on SPT bots, while human players in EFT
+/// ALSO carry a non-null `Player.AIData` (`IsAI == false`). We therefore exempt `MAIN_PLAYER_PTR`,
+/// `IsYourPlayer`, AND the synced multi-human table before accepting `Player.AIData != null`.
 #[inline(always)]
 pub unsafe fn is_ai_player(player: usize) -> bool {
-    if player < 0x10000 || player == MAIN_PLAYER_PTR.load(Ordering::Relaxed) {
+    if player < 0x10000 || player == MAIN_PLAYER_PTR.load(Ordering::Relaxed) || is_human_player(player) {
         return false;
     }
     unsafe {
@@ -168,6 +188,66 @@ pub unsafe fn is_ai_player(player: usize) -> bool {
         }
         *((player + PLAYER_OFF_AI_DATA) as *const usize) >= 0x10000
     }
+}
+
+pub unsafe fn sync_human_players(entries: *const HumanEntityInput, count: usize) {
+    let next = ACTIVE_HUMAN_BUF.load(Ordering::Acquire) ^ 1;
+    let clamped = count.min(MAX_HUMAN_PLAYERS);
+    unsafe {
+        let dst = &mut HUMAN_BUFS[next];
+        let mut n = 0usize;
+        if !entries.is_null() {
+            for i in 0..clamped {
+                let e = *entries.add(i);
+                if e.player_ptr >= 0x10000 || e.cc_ptr >= 0x10000 {
+                    dst[n] = e;
+                    n += 1;
+                }
+            }
+        }
+        HUMAN_COUNTS[next] = n;
+    }
+    ACTIVE_HUMAN_BUF.store(next, Ordering::Release);
+}
+
+pub fn clear_human_players() {
+    unsafe { sync_human_players(core::ptr::null(), 0) };
+}
+
+#[inline(always)]
+pub fn is_human_player(player: usize) -> bool {
+    if player < 0x10000 {
+        return false;
+    }
+    let idx = ACTIVE_HUMAN_BUF.load(Ordering::Acquire);
+    unsafe {
+        let count = HUMAN_COUNTS[idx];
+        let buf = &HUMAN_BUFS[idx];
+        for i in 0..count {
+            if buf[i].player_ptr == player {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(always)]
+pub fn is_human_cc(cc: usize) -> bool {
+    if cc < 0x10000 {
+        return false;
+    }
+    let idx = ACTIVE_HUMAN_BUF.load(Ordering::Acquire);
+    unsafe {
+        let count = HUMAN_COUNTS[idx];
+        let buf = &HUMAN_BUFS[idx];
+        for i in 0..count {
+            if buf[i].cc_ptr == cc {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Triple-verified SPT AI MovementContext guard.
@@ -204,7 +284,7 @@ pub unsafe fn sync_non_t0_players(ptrs: *const usize, count: usize) {
 
 #[inline(always)]
 pub fn is_player_non_t0(player: usize) -> bool {
-    if player < 0x10000 {
+    if player < 0x10000 || is_human_player(player) {
         return false;
     }
     let idx = ACTIVE_NON_T0_BUF.load(Ordering::Acquire);
@@ -250,7 +330,7 @@ pub fn clear_t23_entities() {
 
 #[inline(always)]
 pub fn is_player_t23(player: usize) -> bool {
-    if player < 0x10000 {
+    if player < 0x10000 || is_human_player(player) {
         return false;
     }
     let idx = ACTIVE_T23_BUF.load(Ordering::Acquire);
@@ -268,7 +348,7 @@ pub fn is_player_t23(player: usize) -> bool {
 
 #[inline(always)]
 pub fn is_cc_t23(cc: usize) -> bool {
-    if cc < 0x10000 || cc == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) {
+    if cc < 0x10000 || cc == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) || is_human_cc(cc) {
         return false;
     }
     let idx = ACTIVE_T23_BUF.load(Ordering::Acquire);
@@ -346,7 +426,7 @@ pub fn clear_player_visual_prop_skip(player: usize) {
 
 #[inline(always)]
 pub fn get_player_visual_prop_skip_flags(player: usize) -> u8 {
-    if player < 0x10000 {
+    if player < 0x10000 || is_human_player(player) {
         return 0;
     }
     let idx = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire);
@@ -360,4 +440,56 @@ pub fn get_player_visual_prop_skip_flags(player: usize) -> u8 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multi_human_exemption_overrides_all_ai_tables() {
+        let h1_p: usize = 0x2000_1000;
+        let h1_cc: usize = 0x2000_1100;
+        let h2_p: usize = 0x2000_2000;
+        let h2_cc: usize = 0x2000_2100;
+        let bot_p: usize = 0x3000_1000;
+        let bot_cc: usize = 0x3000_1100;
+
+        let humans = [
+            HumanEntityInput { player_ptr: h1_p, cc_ptr: h1_cc },
+            HumanEntityInput { player_ptr: h2_p, cc_ptr: h2_cc },
+        ];
+        unsafe { sync_human_players(humans.as_ptr(), humans.len()) };
+
+        assert!(is_human_player(h1_p));
+        assert!(is_human_player(h2_p));
+        assert!(!is_human_player(bot_p));
+        assert!(is_human_cc(h1_cc));
+        assert!(is_human_cc(h2_cc));
+        assert!(!is_human_cc(bot_cc));
+
+        // Even if a human pointer accidentally appeared in non-T0 or T23 tables, exemption wins!
+        let non_t0 = [h2_p, bot_p];
+        let t23 = [
+            T23EntityInput { player_ptr: h2_p, cc_ptr: h2_cc, physical_ptr: 0x2000_2200 },
+            T23EntityInput { player_ptr: bot_p, cc_ptr: bot_cc, physical_ptr: 0x3000_1200 },
+        ];
+        unsafe {
+            sync_non_t0_players(non_t0.as_ptr(), non_t0.len());
+            sync_t23_entities(t23.as_ptr(), t23.len());
+        }
+
+        assert!(!is_player_non_t0(h2_p));
+        assert!(is_player_non_t0(bot_p));
+        assert!(!is_player_t23(h2_p));
+        assert!(is_player_t23(bot_p));
+        assert!(!is_cc_t23(h2_cc));
+        assert!(is_cc_t23(bot_cc));
+
+        clear_human_players();
+        clear_non_t0_players();
+        clear_t23_entities();
+        assert!(!is_human_player(h1_p));
+        assert!(!is_human_cc(h2_cc));
+    }
 }

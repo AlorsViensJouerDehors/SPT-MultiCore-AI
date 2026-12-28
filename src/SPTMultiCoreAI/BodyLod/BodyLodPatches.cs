@@ -29,8 +29,9 @@ internal static class BodyLodPatches
         TotalAttemptedCount = 0;
         FailedHooks.Clear();
 
+        bool headless = Plugin.IsHeadlessModeActive;
         bool useNativeVisualProp = NativeBridge.HasBit(NativeBridge.BitV25NativeVisualProp);
-        if (!useNativeVisualProp)
+        if (!headless && !useNativeVisualProp)
         {
             Patch(harmony, typeof(Player), "VisualPass", AnyInstance, nameof(VisualPass_Prefix), Priority.High);
             Patch(harmony, typeof(Player), "PropUpdate", AnyInstance, nameof(PropUpdate_Prefix), Priority.High);
@@ -38,14 +39,65 @@ internal static class BodyLodPatches
         Patch(harmony, typeof(Player), "ApplyShot", AnyInstance, nameof(ApplyShot_Prefix), Priority.First);
         Patch(harmony, typeof(LocalPlayer), "OnDead", AnyInstance, nameof(LocalPlayer_OnDead_Prefix), Priority.First);
 
+        // If another mod (e.g. Fika) hooked GameWorld.BallisticsTick before Rust native init,
+        // attach a lightweight Harmony fallback guard so P1-01 bullet hit-reg sync stays 0-frame!
+        bool needBallisticsFallback = NativeBridge.IsLoaded && !NativeBridge.HasBallisticsTickHook;
+        if (needBallisticsFallback)
+        {
+            PatchWithPostfix(
+                harmony,
+                typeof(GameWorld),
+                "BallisticsTick",
+                AnyInstance,
+                nameof(BallisticsTick_Prefix),
+                nameof(BallisticsTick_Postfix),
+                Priority.First);
+        }
+
         if (FailedHooks.Count > 0)
         {
             Plugin.LogSource.LogWarning($"[M1 BodyLodPatches] {FailedHooks.Count} hooks failed: {string.Join("; ", FailedHooks)}");
         }
         else
         {
-            string vpMode = useNativeVisualProp ? "VisualPass+PropUpdate in zero-bridge Rust (0 per-frame Harmony hooks!)" : "C# Harmony fallback";
+            string vpMode = headless
+                ? (needBallisticsFallback ? "Headless-SimOnly (ApplyShot+OnDead+BallisticsTick fallback)" : "Headless-SimOnly (ApplyShot+OnDead only)")
+                : (useNativeVisualProp ? "VisualPass+PropUpdate in zero-bridge Rust (0 per-frame Harmony hooks!)" : "C# Harmony fallback");
             Plugin.LogSource.LogInfo($"[M1 BodyLodPatches] Attached {AttachedCount}/{TotalAttemptedCount} functional M1 hooks cleanly ({vpMode}).");
+        }
+    }
+
+    private static void PatchWithPostfix(
+        Harmony harmony,
+        Type targetType,
+        string methodName,
+        BindingFlags flags,
+        string prefixName,
+        string postfixName,
+        int priority)
+    {
+        TotalAttemptedCount++;
+        string label = $"{targetType.Name}.{methodName}";
+        try
+        {
+            var target = targetType.GetMethod(methodName, flags);
+            if (target == null)
+            {
+                FailedHooks.Add($"{label} (not found)");
+                return;
+            }
+
+            var preMethod = typeof(BodyLodPatches).GetMethod(prefixName, BindingFlags.Static | BindingFlags.NonPublic);
+            var postMethod = typeof(BodyLodPatches).GetMethod(postfixName, BindingFlags.Static | BindingFlags.NonPublic);
+            var pre = new HarmonyMethod(preMethod) { priority = priority };
+            var post = new HarmonyMethod(postMethod) { priority = Priority.Last };
+
+            harmony.Patch(target, prefix: pre, postfix: post);
+            AttachedCount++;
+        }
+        catch (Exception ex)
+        {
+            FailedHooks.Add($"{label} ({ex.GetType().Name}: {ex.Message})");
         }
     }
 
@@ -98,5 +150,15 @@ internal static class BodyLodPatches
     private static void LocalPlayer_OnDead_Prefix(LocalPlayer __instance)
     {
         BodyLodController.OnPlayerDeadRestore(__instance);
+    }
+
+    private static void BallisticsTick_Prefix()
+    {
+        NativeBridge.SetBallisticsSyncGuard(true);
+    }
+
+    private static void BallisticsTick_Postfix()
+    {
+        NativeBridge.SetBallisticsSyncGuard(false);
     }
 }

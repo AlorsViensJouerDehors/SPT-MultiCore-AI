@@ -28,6 +28,13 @@ internal struct NativeT23EntityInput
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct NativeHumanEntityInput
+{
+    public IntPtr PlayerPtr;
+    public IntPtr CcPtr;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct NativeVisualPropSkipInput
 {
     public IntPtr PlayerPtr;
@@ -162,6 +169,50 @@ internal static class NativeBridge
     internal const ulong BitV25NativeVisualProp = 1UL << 37;
     internal const ulong BitV26JobQueueStealSpin = 1UL << 38;
 
+    private const int TotalExpectedHookBits = 39;
+    private static readonly string[] HookBitLabels =
+    {
+        "bit 0: M4-U1 Animator::UpdateAvatars+PrepareFrameJob",
+        "bit 1: M4-U2 JobQueue::Steal TSO Fence",
+        "bit 2: M4-U3 LightManager O(1) Count",
+        "bit 3: M4-U4 LODGroupManager AVX2",
+        "bit 4: M4-G1a MovementContext.GroundCollisionRaycast",
+        "bit 5: M4-G1b BotMover.ManualUpdate",
+        "bit 6: M4-G1c BotGroupHostility",
+        "bit 7: V2-P102 SimpleCC.Move _isGrounded",
+        "bit 8: V2-P301 Clouds.LateUpdate",
+        "bit 9: V2-P103 AudioSourceCullingHandler.GetPosition",
+        "bit 10: V2-P303 ScopeOverlayRenderer",
+        "bit 11: V2-P105 PhysicsRust (Extrusion/SimpleCC/WeaponOverlap)",
+        "bit 12: V2-P201 CanStandAt+Foliage",
+        "bit 13: V2-P101 SyncTransformsIfAutoSyncEnabled",
+        "bit 14: V2-P401 Player.FBBIKUpdate",
+        "bit 15: V2-P202 HealNode+BotSurgicalKit",
+        "bit 16: V2-P104 MuzzleManager",
+        "bit 17: V2-P107 WeaponOverHeatSystem",
+        "bit 18: V2-P305 UnsafeUtility.IsArrayBlittable",
+        "bit 19: V2-P309 WeatherControllerRs",
+        "bit 20: V2-P306a CanvasViewChangeTrigger",
+        "bit 21: V2-P108 Hideout+BetterSource+SpringMag",
+        "bit 22: V2-P402 Flares.CalculateInstantBatches",
+        "bit 23: V2-P203a AICoreAgent.MeasureStep",
+        "bit 24: V2-P204a AIRegularTaskGroup.UpdateGroup",
+        "bit 25: V2-P207a BotPathFinderCorePoints.FindPath",
+        "bit 26: V2-NOP Debug.DrawRay+LootLog",
+        "bit 27: V2.1-AIM FirearmController.SetAim",
+        "bit 28: V2.1-DEP SimpleCC.ResolveUnityDepenetrationBug",
+        "bit 29: V2.1-HS HealthControllerUpdate+Physical.Update",
+        "bit 30: V2.1-MLF MalfunctionLayer.ShallUseNow",
+        "bit 31: V2.2-U1 JobQueue WaitOnAddress Spin",
+        "bit 32: V2.2-U2 Camera.Cull Flags AVX2",
+        "bit 33: V2.5-MXR MetaXRAcousticGeometry.LateUpdate",
+        "bit 34: V2.5-IK SceneIk Direct Writeback",
+        "bit 35: V2.5-LTC LightManager::CullLights",
+        "bit 36: V2.5-OLD LODGroupManager PiP Optic Cache",
+        "bit 37: V2.5-VP Player.VisualPass+PropUpdate",
+        "bit 38: V2.6-STL JobQueue::Steal Spin Limit"
+    };
+
     internal const byte SkipFlagVisual = 1 << 0;
     internal const byte SkipFlagProp = 1 << 1;
 
@@ -193,6 +244,8 @@ internal static class NativeBridge
     private delegate void GetStatsDelegate(out NativeStatsSnapshot stats);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void GetInitDiagDelegate(out IntPtr upBase, out IntPtr gaBase, out IntPtr upSlab, out IntPtr gaSlab);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint GetU32Delegate();
 
     private static IntPtr _libHandle;
     private static InitDelegate _fnInit;
@@ -206,10 +259,13 @@ internal static class NativeBridge
     private static SetPtrDelegate _fnSetSharedNavMeshPath;
     private static RegisterFnDelegate _fnRegisterSpecMeasureStep;
     private static SyncPtrTableDelegate _fnSyncAnimTable;
+    private static SyncPtrTableDelegate _fnSyncHumanPlayers;
     private static SyncPtrTableDelegate _fnSyncNonT0Players;
     private static SyncPtrTableDelegate _fnSyncT23Entities;
     private static SyncPtrTableDelegate _fnSyncVisualPropSkips;
     private static SetPtrDelegate _fnClearVisualPropSkip;
+    private static GetU32Delegate _fnGetAuxHookFlags;
+    private static SetU8Delegate _fnSetBallisticsSyncGuard;
     private static VoidDelegate _fnMarkHostilityDirty;
     private static VoidDelegate _fnResetRaidCaches;
     private static VoidDelegate _fnResetStats;
@@ -221,6 +277,8 @@ internal static class NativeBridge
     private static NavMeshPath _sharedNavMeshPath;
     internal static bool SpecializedMeasureStepAttempted { get; private set; }
     internal static bool SpecializedMeasureStepHooked { get; private set; }
+    internal static bool HasBallisticsTickHook { get; private set; } = true;
+    internal static bool SupportsMultiHumanExemption => _fnSyncHumanPlayers != null;
 
     internal static bool IsLoaded { get; private set; }
     internal static ulong InstalledMask { get; private set; }
@@ -266,10 +324,13 @@ internal static class NativeBridge
             _fnSetSharedNavMeshPath = Bind<SetPtrDelegate>("m4_set_shared_navmesh_path");
             _fnRegisterSpecMeasureStep = Bind<RegisterFnDelegate>("m4_register_specialized_measure_step");
             _fnSyncAnimTable = Bind<SyncPtrTableDelegate>("m4_sync_anim_table");
+            _fnSyncHumanPlayers = TryBind<SyncPtrTableDelegate>("m4_sync_human_players");
             _fnSyncNonT0Players = Bind<SyncPtrTableDelegate>("m4_sync_non_t0_players");
             _fnSyncT23Entities = Bind<SyncPtrTableDelegate>("m4_sync_t23_entities");
             _fnSyncVisualPropSkips = Bind<SyncPtrTableDelegate>("m4_sync_visual_prop_skips");
             _fnClearVisualPropSkip = Bind<SetPtrDelegate>("m4_clear_player_visual_prop_skip");
+            _fnGetAuxHookFlags = TryBind<GetU32Delegate>("m4_get_aux_hook_flags");
+            _fnSetBallisticsSyncGuard = TryBind<SetU8Delegate>("m4_set_ballistics_sync_guard");
             _fnMarkHostilityDirty = Bind<VoidDelegate>("m4_mark_hostility_dirty");
             _fnResetRaidCaches = Bind<VoidDelegate>("m4_reset_raid_caches");
             _fnResetStats = Bind<VoidDelegate>("m4_reset_stats");
@@ -279,15 +340,40 @@ internal static class NativeBridge
 
             InstalledMask = _fnInit();
             IsLoaded = true;
+            HasBallisticsTickHook = _fnGetAuxHookFlags == null || ((_fnGetAuxHookFlags() & 1u) != 0);
 
             _fnGetInitDiag(out IntPtr upBase, out IntPtr gaBase, out IntPtr upSlab, out IntPtr gaSlab);
             int installedBits = System.Numerics.BitOperations.PopCount(InstalledMask);
             Plugin.LogSource.LogInfo(
-                $"[Native v{Plugin.PluginVersion}] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X10} ({installedBits}/39 hooks verified) | UP=0x{upBase.ToInt64():X}(slab=0x{upSlab.ToInt64():X}) GA=0x{gaBase.ToInt64():X}(slab=0x{gaSlab.ToInt64():X})");
-            if (installedBits < 39)
+                $"[Native v{Plugin.PluginVersion}] Loaded {NativeDllName} cleanly | InstalledMask=0x{InstalledMask:X10} ({installedBits}/{TotalExpectedHookBits} hooks verified, BallisticsHook={HasBallisticsTickHook}, MultiHumanExemption={SupportsMultiHumanExemption}) | UP=0x{upBase.ToInt64():X}(slab=0x{upSlab.ToInt64():X}) GA=0x{gaBase.ToInt64():X}(slab=0x{gaSlab.ToInt64():X})");
+
+            if (installedBits < TotalExpectedHookBits)
             {
-                Plugin.LogSource.LogWarning(
-                    $"[Native v{Plugin.PluginVersion}] Partial hook attach ({installedBits}/39)! Check UP/GA slab addresses above.");
+                string missingList = FormatMissingHooks(InstalledMask);
+                bool knownSainYield = installedBits == TotalExpectedHookBits - 1 &&
+                                      Plugin.SainDetected &&
+                                      !HasBit(BitG1bPoseConverge);
+                if (knownSainYield)
+                {
+                    Plugin.LogSource.LogInfo(
+                        $"[Native v{Plugin.PluginVersion}] [Coexistence] SAIN coexistence active ({installedBits}/{TotalExpectedHookBits}): cleanly yielded [{missingList}].");
+                }
+                else if (Plugin.SainDetected || Plugin.FikaCoreDetected || Plugin.IsHeadlessProcess)
+                {
+                    Plugin.LogSource.LogWarning(
+                        $"[Native v{Plugin.PluginVersion}] [Coexistence] Partial hook attach ({installedBits}/{TotalExpectedHookBits}) with SAIN={Plugin.SainDetected}/FikaCore={Plugin.FikaCoreDetected}/Headless={Plugin.IsHeadlessProcess} | Yielded/Unattached: [{missingList}]");
+                }
+                else
+                {
+                    Plugin.LogSource.LogWarning(
+                        $"[Native v{Plugin.PluginVersion}] Partial hook attach ({installedBits}/{TotalExpectedHookBits})! Unattached: [{missingList}] | Check UP/GA slab addresses above.");
+                }
+            }
+
+            if (!HasBallisticsTickHook)
+            {
+                Plugin.LogSource.LogInfo(
+                    $"[Native v{Plugin.PluginVersion}] [Coexistence] GameWorld.BallisticsTick prologue already patched by another mod; C# Harmony fallback guard will maintain P1-01 0-frame ballistics sync.");
             }
 
             ApplyCurrentPolicy("Init");
@@ -308,6 +394,26 @@ internal static class NativeBridge
         return Marshal.GetDelegateForFunctionPointer<T>(proc);
     }
 
+    private static T TryBind<T>(string exportName) where T : Delegate
+    {
+        return NativeLibrary.TryGetExport(_libHandle, exportName, out IntPtr proc)
+            ? Marshal.GetDelegateForFunctionPointer<T>(proc)
+            : null;
+    }
+
+    private static string FormatMissingHooks(ulong installedMask)
+    {
+        var missing = new System.Collections.Generic.List<string>(8);
+        for (int b = 0; b < HookBitLabels.Length; b++)
+        {
+            if ((installedMask & (1UL << b)) == 0)
+            {
+                missing.Add(HookBitLabels[b]);
+            }
+        }
+        return string.Join(", ", missing);
+    }
+
     internal static void ApplyCurrentPolicy(string reason)
     {
         if (!IsLoaded) return;
@@ -315,18 +421,19 @@ internal static class NativeBridge
         ulong flags = 0;
         uint hostilityMs = 0;
         uint groundAgeMs = (uint)Math.Clamp(ModConfig.M4G1aGroundCacheMaxAgeMs.Value, 15, 200);
+        bool headless = Plugin.IsHeadlessModeActive;
 
-        if (ModConfig.IsM1cActive && ModConfig.V25NativeVisualProp.Value && HasBit(BitV25NativeVisualProp))
+        if (!headless && ModConfig.IsM1cActive && ModConfig.V25NativeVisualProp.Value && HasBit(BitV25NativeVisualProp))
         {
             flags |= BitV25NativeVisualProp;
         }
 
         if (ModConfig.IsM4Active)
         {
-            if (ModConfig.M4U1AnimParallel.Value && HasBit(BitU1AnimParallel)) flags |= BitU1AnimParallel;
+            if (!headless && ModConfig.M4U1AnimParallel.Value && HasBit(BitU1AnimParallel)) flags |= BitU1AnimParallel;
             if (ModConfig.M4U2JobQueueTso.Value && HasBit(BitU2JobQueueTso)) flags |= BitU2JobQueueTso;
-            if (ModConfig.M4U3LightO1.Value && HasBit(BitU3LightO1)) flags |= BitU3LightO1;
-            if (ModConfig.M4U4LodAvx2.Value && HasBit(BitU4LodAvx2)) flags |= BitU4LodAvx2;
+            if (!headless && ModConfig.M4U3LightO1.Value && HasBit(BitU3LightO1)) flags |= BitU3LightO1;
+            if (!headless && ModConfig.M4U4LodAvx2.Value && HasBit(BitU4LodAvx2)) flags |= BitU4LodAvx2;
             if (ModConfig.M4G1aGroundRayCache.Value && HasBit(BitG1aGroundRay)) flags |= BitG1aGroundRay;
             if (ModConfig.M4G1bPoseConverge.Value && HasBit(BitG1bPoseConverge)) flags |= BitG1bPoseConverge;
             if (ModConfig.M4G1cHostilityRust.Value && HasBit(BitG1cHostility))
@@ -339,21 +446,21 @@ internal static class NativeBridge
         if (ModConfig.IsV2Active)
         {
             if (ModConfig.V2P102CcGrounded.Value && HasBit(BitP102CcGrounded)) flags |= BitP102CcGrounded;
-            if (ModConfig.V2P301Clouds10Hz.Value && HasBit(BitP301Clouds10Hz)) flags |= BitP301Clouds10Hz;
-            if (ModConfig.V2P103AudioCullPos.Value && HasBit(BitP103AudioCullPos)) flags |= BitP103AudioCullPos;
-            if (ModConfig.V2P303Scope6mCull.Value && HasBit(BitP303Scope6mCull)) flags |= BitP303Scope6mCull;
+            if (!headless && ModConfig.V2P301Clouds10Hz.Value && HasBit(BitP301Clouds10Hz)) flags |= BitP301Clouds10Hz;
+            if (!headless && ModConfig.V2P103AudioCullPos.Value && HasBit(BitP103AudioCullPos)) flags |= BitP103AudioCullPos;
+            if (!headless && ModConfig.V2P303Scope6mCull.Value && HasBit(BitP303Scope6mCull)) flags |= BitP303Scope6mCull;
             if (ModConfig.V2P105PhysicsRust.Value && HasBit(BitP105PhysicsRust)) flags |= BitP105PhysicsRust;
             if (ModConfig.V2P201CanStandFoliage.Value && HasBit(BitP201CanStandFoliage)) flags |= BitP201CanStandFoliage;
             if (ModConfig.V2P101SyncCoalesce.Value && HasBit(BitP101SyncCoalesce)) flags |= BitP101SyncCoalesce;
-            if (ModConfig.V2P401FbbikFarSkip.Value && HasBit(BitP401FbbikFarSkip)) flags |= BitP401FbbikFarSkip;
+            if (!headless && ModConfig.V2P401FbbikFarSkip.Value && HasBit(BitP401FbbikFarSkip)) flags |= BitP401FbbikFarSkip;
             if (ModConfig.V2P202HealLogFix.Value && HasBit(BitP202HealLogFix)) flags |= BitP202HealLogFix;
-            if (ModConfig.V2P104MuzzleCool.Value && HasBit(BitP104MuzzleCool)) flags |= BitP104MuzzleCool;
-            if (ModConfig.V2P107OverheatCold.Value && HasBit(BitP107OverheatCold)) flags |= BitP107OverheatCold;
+            if (!headless && ModConfig.V2P104MuzzleCool.Value && HasBit(BitP104MuzzleCool)) flags |= BitP104MuzzleCool;
+            if (!headless && ModConfig.V2P107OverheatCold.Value && HasBit(BitP107OverheatCold)) flags |= BitP107OverheatCold;
             if (ModConfig.V2P305BlittableCache.Value && HasBit(BitP305BlittableCache)) flags |= BitP305BlittableCache;
-            if (ModConfig.V2P309Weather10Hz.Value && HasBit(BitP309Weather10Hz)) flags |= BitP309Weather10Hz;
-            if (ModConfig.V2P306aSoftMask5Hz.Value && HasBit(BitP306aSoftMask5Hz)) flags |= BitP306aSoftMask5Hz;
-            if (ModConfig.V2P108MiscCleanup.Value && HasBit(BitP108MiscCleanup)) flags |= BitP108MiscCleanup;
-            if (ModConfig.V2P402FlaresBatch.Value && HasBit(BitP402FlaresBatch)) flags |= BitP402FlaresBatch;
+            if (!headless && ModConfig.V2P309Weather10Hz.Value && HasBit(BitP309Weather10Hz)) flags |= BitP309Weather10Hz;
+            if (!headless && ModConfig.V2P306aSoftMask5Hz.Value && HasBit(BitP306aSoftMask5Hz)) flags |= BitP306aSoftMask5Hz;
+            if (!headless && ModConfig.V2P108MiscCleanup.Value && HasBit(BitP108MiscCleanup)) flags |= BitP108MiscCleanup;
+            if (!headless && ModConfig.V2P402FlaresBatch.Value && HasBit(BitP402FlaresBatch)) flags |= BitP402FlaresBatch;
             if (ModConfig.V2P203aMeasureStep.Value && HasBit(BitP203aMeasureStep)) flags |= BitP203aMeasureStep;
             if (ModConfig.V2P204aAiTaskNoAlloc.Value && HasBit(BitP204aAiTaskNoAlloc)) flags |= BitP204aAiTaskNoAlloc;
             if (ModConfig.V2P207aNavMeshReuse.Value && HasBit(BitP207aNavMeshReuse)) flags |= BitP207aNavMeshReuse;
@@ -364,11 +471,11 @@ internal static class NativeBridge
             if (ModConfig.V21MalfunctionCache.Value && HasBit(BitV21MalfunctionCache)) flags |= BitV21MalfunctionCache;
             if (ModConfig.V22JobQueueSpin.Value && HasBit(BitV22JobQueueSpin)) flags |= BitV22JobQueueSpin;
             if (ModConfig.V26JobQueueStealSpinPatch.Value && HasBit(BitV26JobQueueStealSpin)) flags |= BitV26JobQueueStealSpin;
-            if (ModConfig.V22CullFlagsAvx2.Value && HasBit(BitV22CullFlagsAvx2)) flags |= BitV22CullFlagsAvx2;
-            if (ModConfig.V25MetaXrStaticThrottle.Value && HasBit(BitV25MetaXrStatic)) flags |= BitV25MetaXrStatic;
-            if (ModConfig.V25P401SceneIkDirect.Value && HasBit(BitV25SceneIkDirect)) flags |= BitV25SceneIkDirect;
-            if (ModConfig.V25LightCullOpt.Value && HasBit(BitV25LightCullOpt)) flags |= BitV25LightCullOpt;
-            if (ModConfig.V25OpticLodCache.Value && HasBit(BitV25OpticLodCache)) flags |= BitV25OpticLodCache;
+            if (!headless && ModConfig.V22CullFlagsAvx2.Value && HasBit(BitV22CullFlagsAvx2)) flags |= BitV22CullFlagsAvx2;
+            if (!headless && ModConfig.V25MetaXrStaticThrottle.Value && HasBit(BitV25MetaXrStatic)) flags |= BitV25MetaXrStatic;
+            if (!headless && ModConfig.V25P401SceneIkDirect.Value && HasBit(BitV25SceneIkDirect)) flags |= BitV25SceneIkDirect;
+            if (!headless && ModConfig.V25LightCullOpt.Value && HasBit(BitV25LightCullOpt)) flags |= BitV25LightCullOpt;
+            if (!headless && ModConfig.V25OpticLodCache.Value && HasBit(BitV25OpticLodCache)) flags |= BitV25OpticLodCache;
         }
 
         uint spinUs = (uint)Math.Clamp(ModConfig.V25JobQueueSpinUs.Value, 0, 100);
@@ -377,14 +484,14 @@ internal static class NativeBridge
         _fnSetFlags(flags);
         ActiveFlags = flags;
 
-        if ((flags & BitU3LightO1) != 0 && RaidContext.IsInRaid)
+        if (!headless && (flags & BitU3LightO1) != 0 && RaidContext.IsInRaid)
         {
             TryProbeAndEnableLightO1(reason);
         }
 
         int activeCount = System.Numerics.BitOperations.PopCount(flags);
         Plugin.LogSource.LogInfo(
-            $"[Native v2] Policy applied ({reason}) | Stage={ModConfig.M1Stage.Value} | Flags=0x{flags:X7} ({activeCount} active, HostMs={hostilityMs}, GndMs={groundAgeMs})");
+            $"[Native v2] Policy applied ({reason}) | Mode={(headless ? "Headless" : "Client")} | Stage={ModConfig.M1Stage.Value} | Flags=0x{flags:X10} ({activeCount} active, HostMs={hostilityMs}, GndMs={groundAgeMs}, SpinUs={spinUs})");
     }
 
     /// <summary>
@@ -481,6 +588,26 @@ internal static class NativeBridge
     internal static void SetOpticActive(bool active)
     {
         if (IsLoaded) _fnSetOpticActive?.Invoke(active ? (byte)1 : (byte)0);
+    }
+
+    internal static void SetBallisticsSyncGuard(bool active)
+    {
+        if (IsLoaded) _fnSetBallisticsSyncGuard?.Invoke(active ? (byte)1 : (byte)0);
+    }
+
+    internal static unsafe void SyncHumanPlayers(NativeHumanEntityInput[] buffer, int count)
+    {
+        if (!IsLoaded || _fnSyncHumanPlayers == null) return;
+        if (count <= 0 || buffer == null)
+        {
+            _fnSyncHumanPlayers(IntPtr.Zero, 0);
+            return;
+        }
+
+        fixed (NativeHumanEntityInput* ptr = buffer)
+        {
+            _fnSyncHumanPlayers((IntPtr)ptr, (uint)count);
+        }
     }
 
     internal static unsafe void SyncAnimTable(NativeAnimThrottleInput[] buffer, int count)

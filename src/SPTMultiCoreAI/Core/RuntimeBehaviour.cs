@@ -16,8 +16,10 @@ public class RuntimeBehaviour : MonoBehaviour
     private long _lastFrameTimestamp;
     private ulong _frameIndex;
     private int _lastAliveTotal = -1;
+    private int _lastHumanAnchorCount = -1;
     private bool _lightO1ProbedThisRaid;
     private float _raidEnterRealtime;
+    private float _nextHeadlessStatsLogTime;
 
     private void Awake()
     {
@@ -31,9 +33,12 @@ public class RuntimeBehaviour : MonoBehaviour
         RaidContext.OnRaidEnter -= HandleRaidEnter;
         RaidContext.OnRaidExit -= HandleRaidExit;
         BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
-        OpticCameraOptimizer.Shutdown();
-        GlobalShadowOptimizer.Shutdown();
-        LootShadowOptimizer.Shutdown();
+        if (!Plugin.IsHeadlessModeActive)
+        {
+            OpticCameraOptimizer.Shutdown();
+            GlobalShadowOptimizer.Shutdown();
+            LootShadowOptimizer.Shutdown();
+        }
         NativeBridge.SetRaidState(false, IntPtr.Zero, IntPtr.Zero);
         NativeBridge.Shutdown();
         AffinityTuner.ShutdownAndRestore();
@@ -44,44 +49,86 @@ public class RuntimeBehaviour : MonoBehaviour
     {
         _lightO1ProbedThisRaid = false;
         _lastAliveTotal = -1;
+        _lastHumanAnchorCount = -1;
         _raidEnterRealtime = Time.realtimeSinceStartup;
+        _nextHeadlessStatsLogTime = _raidEnterRealtime + Math.Max(10, ModConfig.HeadlessStatsLogIntervalSec.Value);
 
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
-        OpticCameraOptimizer.OnRaidReset();
-        GlobalShadowOptimizer.OnRaidEnter();
-        LootShadowOptimizer.OnRaidEnter();
+        bool headless = Plugin.IsHeadlessModeActive;
+        if (!headless)
+        {
+            OpticCameraOptimizer.OnRaidReset();
+            GlobalShadowOptimizer.OnRaidEnter();
+            LootShadowOptimizer.OnRaidEnter();
+        }
 
         IntPtr mainCcPtr = IntPtr.Zero;
-        try
+        if (!RaidContext.IsHeadlessRaid)
         {
-            var cc = RaidContext.MainPlayer?.CharacterController?.TryCast<SimpleCharacterController>();
-            if (cc != null) mainCcPtr = cc.Pointer;
+            try
+            {
+                var cc = RaidContext.MainPlayer?.CharacterController?.TryCast<SimpleCharacterController>();
+                if (cc != null) mainCcPtr = cc.Pointer;
+            }
+            catch { }
         }
-        catch { }
 
         NativeBridge.EnsureV2RaidResources();
         NativeBridge.SetRaidState(true, RaidContext.MainPlayerPtr, mainCcPtr);
         NativeBridge.ResetRaidCaches();
+        if (RaidContext.HumanEntityCount > 0)
+        {
+            NativeBridge.SyncHumanPlayers(RaidContext.HumanEntities, RaidContext.HumanEntityCount);
+        }
         NativeBridge.ResetStats();
         NativeBridge.ApplyCurrentPolicy("OnRaidEnter");
         AffinityTuner.ApplyCurrentPolicy("OnRaidEnter");
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
-        ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M4/V2, F6:HUD", 6.0f);
+
+        if (!headless)
+        {
+            ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M4/V2, F6:HUD", 6.0f);
+        }
+        else
+        {
+            Plugin.LogSource.LogInfo(
+                $"[Headless] Raid optimizations ACTIVE | Scene='{RaidContext.ActiveSceneName}' | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | " +
+                $"Flags=0x{NativeBridge.ActiveFlags:X10} | Humans={RaidContext.HumanAnchorCount} (ExemptEntities={RaidContext.HumanEntityCount}) | " +
+                $"FeedFarAiTables={ModConfig.HeadlessFeedFarAiTables.Value}");
+        }
     }
 
     private void HandleRaidExit()
     {
+        bool headless = Plugin.IsHeadlessModeActive;
+        if (headless && NativeBridge.IsLoaded)
+        {
+            LogHeadlessTelemetrySummary("RaidExit");
+        }
+
         _lightO1ProbedThisRaid = false;
         _lastAliveTotal = -1;
+        _lastHumanAnchorCount = -1;
 
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
-        OpticCameraOptimizer.OnRaidReset();
-        GlobalShadowOptimizer.OnRaidExit();
-        LootShadowOptimizer.OnRaidExit();
+        if (!headless)
+        {
+            OpticCameraOptimizer.OnRaidReset();
+            GlobalShadowOptimizer.OnRaidExit();
+            LootShadowOptimizer.OnRaidExit();
+        }
         NativeBridge.SetRaidState(false, IntPtr.Zero, IntPtr.Zero);
-        NativeBridge.RestoreLightO1ForMenu();
+        if (!headless)
+        {
+            NativeBridge.RestoreLightO1ForMenu();
+        }
         NativeBridge.ResetRaidCaches();
         HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
+
+        if (headless)
+        {
+            Plugin.LogSource.LogInfo("[Headless] Raid optimizations RESTORED to idle state (caches & human/AI tables cleared).");
+        }
     }
 
     private void Update()
@@ -90,7 +137,8 @@ public class RuntimeBehaviour : MonoBehaviour
         double frameMs = (nowTs - _lastFrameTimestamp) * 1000.0 / Stopwatch.Frequency;
         _lastFrameTimestamp = nowTs;
 
-        if (RaidContext.IsInRaid && ModConfig.RuntimeActive.Value)
+        bool headlessMode = Plugin.IsHeadlessModeActive;
+        if (!headlessMode && RaidContext.IsInRaid && ModConfig.RuntimeActive.Value)
         {
             HierarchicalProfiler.EndFrameAndRecord(frameMs);
         }
@@ -100,7 +148,10 @@ public class RuntimeBehaviour : MonoBehaviour
         }
 
         RaidContext.Tick();
-        HandleHotkeys();
+        if (!headlessMode)
+        {
+            HandleHotkeys();
+        }
 
         if (!RaidContext.IsInRaid)
         {
@@ -110,11 +161,44 @@ public class RuntimeBehaviour : MonoBehaviour
         // Advance frame counter for Rust V2 P1-01 frame-boundary SyncTransforms coalescing
         NativeBridge.SetFrameIndex(++_frameIndex);
 
-        // Zero-latency hostility dirty trigger on player/bot spawn or death
-        int aliveTotal = RaidContext.GameWorld?.AllAlivePlayersList?.Count ?? 0;
-        if (aliveTotal != _lastAliveTotal)
+        if (headlessMode)
         {
-            _lastAliveTotal = aliveTotal;
+            // Single-pass scan for human anchors/exemptions + AI tables
+            BodyLodController.UpdateHeadlessAiTables();
+
+            // Zero-latency hostility dirty trigger on player/bot spawn, extraction or death (including ObservedPlayer humans)
+            int aliveTotal = RaidContext.GameWorld?.AllAlivePlayersList?.Count ?? 0;
+            int humanCount = RaidContext.HumanAnchorCount;
+            if (aliveTotal != _lastAliveTotal || humanCount != _lastHumanAnchorCount)
+            {
+                _lastAliveTotal = aliveTotal;
+                _lastHumanAnchorCount = humanCount;
+                NativeBridge.MarkHostilityDirty();
+            }
+
+            if (!_lightO1ProbedThisRaid &&
+                ModConfig.IsV2Active &&
+                ModConfig.V25CoreIsolationMode.Value == CoreIsolationMode.CoreIsolated &&
+                (Time.realtimeSinceStartup - _raidEnterRealtime) >= 2.0f)
+            {
+                _lightO1ProbedThisRaid = true;
+                AffinityTuner.ApplyCurrentPolicy("HeadlessAuto2s");
+            }
+
+            int logSec = ModConfig.HeadlessStatsLogIntervalSec.Value;
+            if (logSec > 0 && Time.realtimeSinceStartup >= _nextHeadlessStatsLogTime)
+            {
+                _nextHeadlessStatsLogTime = Time.realtimeSinceStartup + logSec;
+                LogHeadlessTelemetrySummary("Periodic");
+            }
+            return;
+        }
+
+        // Zero-latency hostility dirty trigger on player/bot spawn or death
+        int clientAliveTotal = RaidContext.GameWorld?.AllAlivePlayersList?.Count ?? 0;
+        if (clientAliveTotal != _lastAliveTotal)
+        {
+            _lastAliveTotal = clientAliveTotal;
             NativeBridge.MarkHostilityDirty();
         }
 
@@ -142,6 +226,22 @@ public class RuntimeBehaviour : MonoBehaviour
 
         // Phase 2: Apply lightweight main-thread Body LOD transitions & flush Rust double-buffered tables
         BodyLodController.EndFrameApply();
+    }
+
+    private static void LogHeadlessTelemetrySummary(string tag)
+    {
+        if (!NativeBridge.IsLoaded) return;
+        var s = NativeBridge.GetStats();
+        double syncPct = s.P101SyncTotal > 0 ? s.P101SyncSkipped * 100.0 / s.P101SyncTotal : 0.0;
+        double gndPct = s.G1aGroundTotal > 0 ? s.G1aGroundHits * 100.0 / s.G1aGroundTotal : 0.0;
+        double hostPct = s.G1cHostilityTotal > 0 ? s.G1cHostilitySkipped * 100.0 / s.G1cHostilityTotal : 0.0;
+        Plugin.LogSource.LogInfo(
+            $"[Headless Telemetry:{tag}] AI={RaidContext.AliveAiCount} (Combat={RaidContext.CombatAiCount}, T0={BodyLodController.CountT0}/T1={BodyLodController.CountT1}/T2={BodyLodController.CountT2}, Humans={RaidContext.HumanAnchorCount}/{RaidContext.HumanEntityCount}) | " +
+            $"SyncSkip={syncPct:F1}% ({s.P101SyncSkipped}) | HostSkip={hostPct:F1}% | GndHit={gndPct:F1}% | " +
+            $"Phy={s.P105ExtHits + s.P105CcHits}(Wpn={s.P105WpnSkipped}) | CanStand={s.P201CanStandHits} | NavReuse={s.P207aNavMeshReused} | " +
+            $"MeasureSkip={s.P203aMeasureBypassed} | AiTask={s.P204aNoAllocCalls} | " +
+            $"Aim={s.V21SetAimSkipped} Dep={s.V21DepenetrationSkipped} HS={s.V21HealthStaminaSkipped} Mlf={s.V21MalfunctionSkipped} | " +
+            $"HitWakes={BodyLodController.CountHitWakes} | SpinUs={ModConfig.V25JobQueueSpinUs.Value}({s.V26SpinTotalUs / 1000.0:F0}ms)");
     }
 
     private void HandleHotkeys()
@@ -278,11 +378,13 @@ public class RuntimeBehaviour : MonoBehaviour
 
     private void LateUpdate()
     {
+        if (Plugin.IsHeadlessModeActive) return;
         OpticCameraOptimizer.EnsureShadowRestored();
     }
 
     private void OnGUI()
     {
+        if (Plugin.IsHeadlessModeActive) return;
         ProfilerHud.Render();
     }
 }

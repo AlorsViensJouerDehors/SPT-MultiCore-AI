@@ -24,7 +24,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "2.6.2";
+    public const string PluginVersion = "2.6.3";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;

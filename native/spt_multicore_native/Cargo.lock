@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "spt_multicore_native"
-version = "2.6.1"
+version = "2.6.3"

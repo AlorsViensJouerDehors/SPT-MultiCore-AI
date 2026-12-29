@@ -256,6 +256,7 @@ internal static class NativeBridge
     private static SetBsgParamsDelegate _fnSetBsgParams;
     private static SetU32Delegate _fnSetSpinUs;
     private static SetU8Delegate _fnSetOpticActive;
+    private static SetPtrDelegate _fnSetOpticCameraPtr;
     private static SetPtrDelegate _fnSetSharedNavMeshPath;
     private static RegisterFnDelegate _fnRegisterSpecMeasureStep;
     private static SyncPtrTableDelegate _fnSyncAnimTable;
@@ -321,6 +322,7 @@ internal static class NativeBridge
             _fnSetBsgParams = Bind<SetBsgParamsDelegate>("m4_set_bsg_params");
             _fnSetSpinUs = Bind<SetU32Delegate>("m4_set_spin_us");
             _fnSetOpticActive = Bind<SetU8Delegate>("m4_set_optic_active");
+            _fnSetOpticCameraPtr = TryBind<SetPtrDelegate>("m4_set_optic_camera_ptr");
             _fnSetSharedNavMeshPath = Bind<SetPtrDelegate>("m4_set_shared_navmesh_path");
             _fnRegisterSpecMeasureStep = Bind<RegisterFnDelegate>("m4_register_specialized_measure_step");
             _fnSyncAnimTable = Bind<SyncPtrTableDelegate>("m4_sync_anim_table");
@@ -588,6 +590,11 @@ internal static class NativeBridge
     internal static void SetOpticActive(bool active)
     {
         if (IsLoaded) _fnSetOpticActive?.Invoke(active ? (byte)1 : (byte)0);
+    }
+
+    internal static void SetOpticCameraPtr(IntPtr nativeCamPtr)
+    {
+        if (IsLoaded) _fnSetOpticCameraPtr?.Invoke(nativeCamPtr);
     }
 
     internal static void SetBallisticsSyncGuard(bool active)

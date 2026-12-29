@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using EFT.CameraControl;
 using SPTMultiCoreAI.Core;
 using SPTMultiCoreAI.Native;
@@ -9,7 +10,9 @@ namespace SPTMultiCoreAI.BodyLod;
 
 /// <summary>
 /// V2.5 Unified Camera PreCull/PostRender Shadow Coordinator (PiP OpticCamera + E0-3 Global Adaptive Shadow):
-/// - Tracks the live OpticCamera pointer and notifies Rust `m4_set_optic_active` on state transitions only (0 calls/frame steady-state).
+/// - Tracks the live OpticCamera managed pointer (for shadow coordination) AND its exact native `UnityEngine::Camera*`
+///   (`m_CachedPtr` at `+0x10`) for Rust's `UP!0x144CAA0` (`Camera::Cull`) TLS RAII guard (bit 36), notifying Rust
+///   ONLY on state/pointer transitions (0 P/Invoke calls/frame steady-state).
 /// - Acts as the SINGLE owner of `QualitySettings.shadowDistance` override/restore across both MainCamera (`E0-3`
 ///   via `GlobalShadowOptimizer`) and PiP `OpticCamera` (`V25OpticShadowMode`) so the two levers NEVER fight or
 ///   corrupt each other's saved vanilla shadow distance, and EFT's `EnvironmentManager.Update()` always sees the
@@ -22,6 +25,7 @@ internal static class OpticCameraOptimizer
 {
     private static bool _callbacksAttached;
     private static bool _lastSentOpticActive;
+    private static IntPtr _lastSentOpticNativePtr;
     private static IntPtr _opticCamPtr;
     private static Camera.CameraCallback _preCullCallback;
     private static Camera.CameraCallback _postRenderCallback;
@@ -51,6 +55,7 @@ internal static class OpticCameraOptimizer
     internal static void Shutdown()
     {
         EnsureShadowRestored();
+        SyncOpticCameraPtr(IntPtr.Zero);
         if (_lastSentOpticActive)
         {
             _lastSentOpticActive = false;
@@ -73,6 +78,7 @@ internal static class OpticCameraOptimizer
     internal static void OnRaidReset()
     {
         EnsureShadowRestored();
+        SyncOpticCameraPtr(IntPtr.Zero);
         _opticCamPtr = IntPtr.Zero;
         ShadowReliefPasses = 0;
         if (_lastSentOpticActive)
@@ -84,26 +90,34 @@ internal static class OpticCameraOptimizer
 
     /// <summary>
     /// Called once per frame in RuntimeBehaviour.Update after DualFrustumExtractor updates.
-    /// Zero allocations; only invokes Rust P/Invoke when optic active state actually changes.
+    /// Zero allocations; only invokes Rust P/Invoke when optic active state or native Camera* actually changes.
     /// </summary>
     internal static void SyncFrameState(bool opticActiveNow)
     {
-        if (opticActiveNow != _lastSentOpticActive)
-        {
-            _lastSentOpticActive = opticActiveNow;
-            NativeBridge.SetOpticActive(opticActiveNow);
-        }
-
+        IntPtr nativeOpticPtr = IntPtr.Zero;
         if (opticActiveNow)
         {
             try
             {
                 var opticCam = CameraManager.Instance?.OpticCameraManager?.Camera;
-                _opticCamPtr = opticCam != null ? opticCam.Pointer : IntPtr.Zero;
+                if (opticCam != null && opticCam.Pointer != IntPtr.Zero)
+                {
+                    _opticCamPtr = opticCam.Pointer;
+                    IntPtr cached = Marshal.ReadIntPtr(opticCam.Pointer, 0x10);
+                    if (cached.ToInt64() >= 0x10000)
+                    {
+                        nativeOpticPtr = cached;
+                    }
+                }
+                else
+                {
+                    _opticCamPtr = IntPtr.Zero;
+                }
             }
             catch
             {
                 _opticCamPtr = IntPtr.Zero;
+                nativeOpticPtr = IntPtr.Zero;
             }
         }
         else
@@ -111,8 +125,25 @@ internal static class OpticCameraOptimizer
             _opticCamPtr = IntPtr.Zero;
         }
 
+        // Sync native Camera* BEFORE enabling OPTIC_ACTIVE_NOW so bit 36 always sees the exact pointer.
+        SyncOpticCameraPtr(nativeOpticPtr);
+        if (opticActiveNow != _lastSentOpticActive)
+        {
+            _lastSentOpticActive = opticActiveNow;
+            NativeBridge.SetOpticActive(opticActiveNow);
+        }
+
         // Always restore before Update/LateUpdate finish so EnvironmentManager sees true vanilla distance
         EnsureShadowRestored();
+    }
+
+    private static void SyncOpticCameraPtr(IntPtr nativePtr)
+    {
+        if (nativePtr != _lastSentOpticNativePtr)
+        {
+            _lastSentOpticNativePtr = nativePtr;
+            NativeBridge.SetOpticCameraPtr(nativePtr);
+        }
     }
 
     internal static void EnsureShadowRestored()

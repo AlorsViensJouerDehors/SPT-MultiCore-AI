@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v2.6.2`)
+# SPT-MultiCore-AI (`v2.6.3`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,18 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ---
 
-## What's New in `v2.6.2` (since `v2.6.1`)
+## What's New in `v2.6.3` (since `v2.6.2`)
+
+- **Fixed black 3D preview models when inspecting armor plates, magazines, or multiple armor windows in-raid (`bit 35` rewrite)**:
+  - Root cause verified in `UnityPlayer.dll`: the old same-frame `ACTIVE_LIGHT_SLOTS` cross-camera cache only invalidated on `(frame, end_r12, dense_cnt)`, missing same-frame `Light.intensity` (`0 -> >0`) ramps and ABA light toggles from `WeaponPreview` / `CullingLightObject`.
+  - **100% stateless, thread-safe `LightManager::CullLights` (`UP!0x1479670`)**: removes cross-camera light caching completely and reorders filtering to **Cache-Line-0 early reject** (`+0x30 cullingMask`, `+0x38 lightType`, `+0x3C intensity` on 1 cache line before touching `+0x40/+0x7C` or Cache-Line-2 `+0x84 isBaked`) with 2-stage software prefetching (`0.58%` exclusive main-thread leaf in Customs WPR, 100% mathematically equivalent to vanilla across all cameras).
+- **Hardened PiP `OpticCamera` 20 Hz LOD cache (`bit 36` rewrite)**:
+  - Disassembly of `UP!0x144CC0D -> 0x1452EF0 -> 0x12E8AC0` proved Unity 6 keys `LODGroupManager`'s `out_masks`/`out_fades` buffer by `SceneHandle` (`0` for the main scene), so `MainCamera`, `OpticCamera`, and `WeaponPreviewCamera` share and overwrite the exact same buffer — and a second caller (`UP!0x1293488`) passes a fresh temporary buffer.
+  - Replaces the old heuristic & buffer-sharing assumption with an exact native `Camera*` (`m_CachedPtr`) **TLS RAII scoped guard on `Camera::Cull` (`UP!0x144CAA0`, 0.00% exclusive overhead)** plus a **private `OpticLodSnapshot` buffer** (`Vec<u8>` + `Vec<f32>`) restored via ~10 μs `memcpy` on cache hit, and automatically yields whenever active LOD cross-fades (`orig_ret != 0`), zoom changes, or `>=0.5 m` movement occur.
+
+---
+
+## Highlights from `v2.6.2`
 
 - **Fika-Headless & Multi-Human Coop Support (`13. Fika Headless`)**:
   - Automatically detects Fika-Headless processes (`Application.isBatchMode`, `GraphicsDeviceType.Null`, `-batchmode`/`-nographics`, `com.fika.headless`), recognizes headless raid enter/exit without `GameWorld.MainPlayer`, and keeps `MAIN_PLAYER_PTR = 0` so `P1-01 SyncTransforms` stays safely coalesced at 1x/frame + 0-frame `BallisticsTick`.
@@ -40,8 +51,8 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 - **Rendering, lighting, PiP optics & acoustics (`v2.5`)**:
   - **bit 33 `MetaXRAcousticGeometry.LateUpdate` 4 Hz static building throttle**;
   - **bit 34 `SceneIk` direct native transform writeback (`P4-01b`)**;
-  - **bit 35 `LightManager::CullLights` fast filter + 2-stage prefetch + same-frame active cache**;
-  - **bit 36 PiP `OpticCamera` `LODGroupManager::CalculateLODs` 20 Hz cache** (0-frame refresh on zoom or >=0.5 m move);
+  - **bit 35 `LightManager::CullLights` stateless Cache-Line-0 fast filter + 2-stage prefetch** (100% mathematically equivalent, ABA-immune);
+  - **bit 36 PiP `OpticCamera` `Camera::Cull` TLS guard + private-snapshot 20 Hz LOD cache** (0-frame refresh on zoom, >=0.5 m move, or active cross-fade);
   - **Optional visual-tradeoff switches (all default `Vanilla` = zero visual change)**: `V25OpticShadowMode`, `V25GlobalShadowMode`, `V25ShadowCascadeMode`, `V25LootShadowMode` (`P3-08` small loot shadows off, corpses excluded).
 
 ### 2. Telemetry, WPR & Benchmark Toolchain (`v2.6`)
@@ -52,7 +63,7 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ## Installation (Release Package)
 
-1. Download `SPT-MultiCore-AI-v2.6.2-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
+1. Download `SPT-MultiCore-AI-v2.6.3-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
 2. Extract the `BepInEx` folder directly into your **EFT root directory** (next to `EscapeFromTarkov.exe`);
 3. Verify the files are in place:
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

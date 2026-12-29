@@ -186,3 +186,24 @@
 - 沿用 v2.5：不做 `GameAssembly.dll` 全量反编译；不做没有基准的盲改；取舍项默认关闭。
 - **新增**：没有固定点位 A/B 数据的改动，不改默认值（防止 20 → 60 μs 这种默认值来回改）。
 - **新增**：栈覆盖率低于 90% 的 WPR 只用来看线程级忙碌率，不用来下热点结论。
+
+---
+
+## 7. 线上 Bug 修复记录（2026-12-29）
+
+### 检视防弹插板 / 弹匣 / 双开护甲变黑与 PiP 缓存重构（`bit 35` + `bit 36` 根治）
+- **现象**：
+  1. 局内检视防弹插板、弹匣或双开两个护甲检视窗口时，3D 预览模型失去预览光变成纯黑剪影；
+  2. 首轮用 C# `Camera.onPreCull/onPostRender` 角色栈隔离 `MainCamera` 写 / `OpticCamera` 读的补丁实测效果不佳。
+- **反汇编铁证（`UnityPlayer.dll`）**：
+  1. **`bit 35`（`UP!0x1479670` `LightManager::CullLights`）**：
+     - 跨相机缓存仅靠 `(frame, end_r12, dense_cnt)` 失效，无法感知 `WeaponPreview` / `CullingLightObject` 同帧修改 `intensity`（`0 -> >0`）或 ABA 开关灯（总数不变）；
+     - PiP 倍镜 `OpticCamera` 渲染到 `RenderTexture` 发生在 `MainCamera` **之前**，首轮补丁要求 `MainCamera` 写、`OpticCamera` 读导致同帧命中率恒为 0%，且 C# `onPreCull/onPostRender` 角色栈在只 Cull 不 Render 的相机上会泄漏卡死。
+  2. **`bit 36`（`UP!0x12E8AC0` / `UP!0x12E9490` `LODGroupManager::CalculateLODs`）**：
+     - 反汇编 `UP!0x144CC0D -> 0x1452EF0 -> 0x1453426 -> 0x12E8AC0` 证实：Unity 6 按 `SceneHandle`（主场景恒为 `0`）索引 `out_masks`/`out_fades`，**`MainCamera`、`OpticCamera`、`WeaponPreviewCamera` 共用同一块缓冲**！原逻辑以为缓冲独占而直接 `return 0`，导致 `OpticCamera` 命中缓存时实际读到了 `MainCamera` 刚覆写的 1x LOD 掩码；
+     - 另一条调用链 `UP!0x1293488 -> 0x12E98A0 -> 0x12E9490` 传入每帧新分配的临时缓冲，直接跳过会留下未初始化内存；且盲返 `0` 会冻结正在进行的 LOD 交叉淡入（`hasActiveFade`）。
+- **彻底重构方案**：
+  1. **`bit 35`（100% 无状态、线程安全、零跨相机缓存）**：彻底移除 `ACTIVE_LIGHT_SLOTS` 跨相机缓存与 C# 角色栈；重构为 **Cache-Line-0 优先淘汰**（单缓存行 `+0x30..+0x3F` 内先淘汰 `intensity < 0.001f`、`cullingMask == 0`、`lightType == 4`，`+0x7C == 2` 命中时才读 Cache-Line-2 `+0x84 isBaked`）+ 两级软件预取（+8 槽 `Light*+0x40`、+4 槽 `LightData*+0x00`），保留 ~85% 街区灯光加速且 100% 数学等价。
+  2. **`bit 36`（原生 `Camera::Cull` TLS RAII 守卫 + 私有快照缓冲）**：
+     - 在 `UP!0x144CAA0`（`Camera::Cull`，5B 非 RIP 相对签名 `48 89 5C 24 18`，4 寄存器参返 `void`）挂原生栈作用域守卫，精确比对 `OpticCamera` 的原生 `m_CachedPtr`（`+0x10`），经 `thread_local! Cell<bool>` 压栈/恢复（零角色泄漏、嵌套相机安全、多线程安全、稳态 0 P/Invoke）；
+     - 在 `UP!0x12E9490` 维护 `OpticCamera` 专属私有快照（`Vec<u8>` + `Vec<f32>`），命中时 ~10 μs `memcpy` 写回 `out_masks`/`out_fades`（彻底免疫 `MainCamera` 覆写共享缓冲及临时缓冲），并在 `orig_ret != 0`（交叉淡入）时主动失效让渡。

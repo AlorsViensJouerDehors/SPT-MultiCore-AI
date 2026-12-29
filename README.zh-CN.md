@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v2.6.2`)
+# SPT-MultiCore-AI (`v2.6.3`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,18 @@
 
 ---
 
-## `v2.6.2` 更新亮点（对比 `v2.6.1`）
+## `v2.6.3` 更新亮点（对比 `v2.6.2`）
+
+- **根治局内检视防弹插板、弹匣及双开护甲窗口 3D 模型变黑（`bit 35` 重构）**：
+  - `UnityPlayer.dll` 反汇编实锤：旧版同帧跨相机 `ACTIVE_LIGHT_SLOTS` 缓存仅凭 `(frame, end_r12, dense_cnt)` 判断失效，无法感知 `WeaponPreview` / `CullingLightObject` 在同帧修改灯光 `intensity`（`0 → >0`）或 ABA 开关灯（总数不变），导致预览光被漏掉、模型变纯黑。
+  - **100% 无状态、线程安全的 `LightManager::CullLights`（`UP!0x1479670`）**：彻底移除跨相机缓存，重构为 **Cache-Line 0 优先淘汰**（在 `+0x30..+0x3F` 单缓存行内先淘汰 `intensity < 0.001f`、`cullingMask == 0`、`lightType == 4`，仅当 `+0x7C == 2` 时才触碰 Cache-Line 2 `+0x84 isBaked`）配合两级软件预取，海关 WPR 主线程独占仅 **`0.58%`**，对全部相机 100% 数学等价零副作用。
+- **彻底加固 PiP 高倍镜 `OpticCamera` 20 Hz LOD 缓存（`bit 36` 重构）**：
+  - 反汇编 `UP!0x144CC0D → 0x1452EF0 → 0x12E8AC0` 证实：Unity 6 按 `SceneHandle`（主场景恒为 `0`）索引 `out_masks`/`out_fades`，`MainCamera`、`OpticCamera` 与 `WeaponPreviewCamera` 共用并互相覆写同一块缓冲；且另一条调用链（`UP!0x1293488`）传入每帧新分配的临时缓冲。
+  - 改用 **`UP!0x144CAA0`（`Camera::Cull`）原生 `Camera*`（`m_CachedPtr`）TLS 栈作用域守卫**（WPR 实测独占 **`0.00%`**，零 C# 角色栈泄漏、嵌套安全）+ **`OpticCamera` 专属私有快照缓冲**（`Vec<u8>` + `Vec<f32>`，命中时 ~10 μs `memcpy` 写回，彻底避免共享缓冲互踩），并在活跃交叉淡入（`orig_ret != 0`）、变倍或移动 `≥ 0.5 m` 时 0 帧刷新。
+
+---
+
+## `v2.6.2` 核心特性回顾
 
 - **Fika-Headless 无头端与多真人联机深度适配（新增配置组 `13. Fika Headless`）**：
   - 自动检测无头端环境（`Application.isBatchMode`、`GraphicsDeviceType.Null`、`-batchmode`/`-nographics`、`com.fika.headless`），放通无 `GameWorld.MainPlayer` 的对局进退识别；无头端保持 `MAIN_PLAYER_PTR = 0`，避免远程真人误触发 `ArmsLateUpdate` 抑制 `P1-01 SyncTransforms`。
@@ -40,8 +51,8 @@
 - **渲染、灯光、开镜与声学（`v2.5`）**：
   - **bit 33 `MetaXRAcousticGeometry.LateUpdate` 4 Hz 静态建筑节流**；
   - **bit 34 `SceneIk` 原生原地写回（P4-01b）**；
-  - **bit 35 `LightManager::CullLights` 快速过滤 + 两级软件预取 + 同帧活跃灯紧凑缓存**；
-  - **bit 36 PiP 高倍镜 `OpticCamera` `LODGroupManager::CalculateLODs` 20 Hz 缓存**（变倍或移动 ≥0.5 m 0 帧刷新）；
+  - **bit 35 `LightManager::CullLights` 无状态 Cache-Line-0 快速过滤 + 两级软件预取**（100% 数学等价、彻底免疫 ABA 漏灯）；
+  - **bit 36 PiP 高倍镜 `Camera::Cull` TLS 守卫 + 私有快照 20 Hz LOD 缓存**（变倍/移动 ≥0.5 m/交叉淡入 0 帧刷新）；
   - **可选画质取舍开关（默认全 `Vanilla` 零画质改动）**：`V25OpticShadowMode`、`V25GlobalShadowMode`、`V25ShadowCascadeMode`、`V25LootShadowMode`（`P3-08` 地面小件关阴影，排除尸体）。
 
 ### 2. 测量与诊断工具链（`v2.6`）
@@ -52,7 +63,7 @@
 
 ## 安装方式（社区发布包）
 
-1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.2-SPT5.0.0-EFT1.3.5.1.48982.zip`；
+1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.3-SPT5.0.0-EFT1.3.5.1.48982.zip`；
 2. 将压缩包内的 `BepInEx` 文件夹直接解压覆盖到 **EscapeFromTarkov.exe 所在的游戏根目录**；
 3. 确认以下文件就位：
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

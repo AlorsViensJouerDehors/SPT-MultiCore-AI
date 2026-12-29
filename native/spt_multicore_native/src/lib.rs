@@ -59,8 +59,8 @@ static mut INSTALLED_MASK: u64 = 0;
 ///   bit 32: V2.2-U2  UnityPlayer Camera.Cull 90k-Renderer Flag 32-Wide AVX2 Scan (UP!0x1470390)
 ///   bit 33: V2.5-MXR MetaXRAcousticGeometry.LateUpdate 4Hz Static Building Throttle (GA!0x4447EA0)
 ///   bit 34: V2.5-IK  SceneIk Direct Native Transform Writeback (GA!0x0F85F20 + GA!0x0FE0970)
-///   bit 35: V2.5-LTC LightManager::CullLights Inlined Filter + Prefetch + Same-Frame Active Cache (UP!0x1479670)
-///   bit 36: V2.5-OLD LODGroupManager::CalculateLODs PiP OpticCamera 20Hz Cache (UP!0x12E9490)
+///   bit 35: V2.5-LTC LightManager::CullLights Stateless Line-0 Filter + 2-Stage Prefetch (UP!0x1479670)
+///   bit 36: V2.5-OLD Camera::Cull TLS Guard + Private-Snapshot PiP OpticCamera 20Hz LOD Cache (UP!0x144CAA0 + UP!0x12E9490)
 ///   bit 37: V2.5-VP  Zero-Bridge Rust Player.VisualPass + Player.PropUpdate Skip (GA!0x25B6BF0 + GA!0x25B9490)
 ///   bit 38: V2.6-STL UnityPlayer JobQueue::Steal 0x0A->0x7F Spin Limit Patch (UP!0x14DCAB2)
 #[repr(C)]
@@ -376,6 +376,11 @@ pub extern "C" fn m4_set_spin_us(spin_us: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn m4_set_optic_active(active: u8) {
     unity_hooks::OPTIC_ACTIVE_NOW.store(active != 0, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_optic_camera_ptr(cam_ptr: usize) {
+    unity_hooks::set_optic_camera_ptr(cam_ptr);
 }
 
 #[unsafe(no_mangle)]

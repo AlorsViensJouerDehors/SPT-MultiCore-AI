@@ -944,13 +944,13 @@ internal static class ModConfig
             "11. V2.5 (Engine, Topology & PiP)",
             "V25LightCullOpt",
             true,
-            "v2.5 [UnityPlayer.dll]: LightManager::CullLights 街区大灯加速（内联烘焙/范围检查 + intensity 提前淘汰 + 两级软件预取 + 同帧活跃灯紧凑缓存供 PiP 副相机秒扫，100% 数学零副作用）");
+            "v2.5 [UnityPlayer.dll]: LightManager::CullLights 街区大灯加速（100% 无状态单缓存行优先淘汰 intensity/cullingMask + 内联烘焙/范围检查 + 两级软件预取，彻底移除跨相机缓存以杜绝检视防弹插板/弹匣/双护甲变黑与动态灯 ABA 漏灯，数学 100% 零副作用）");
 
         V25OpticLodCache = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",
             "V25OpticLodCache",
             true,
-            "v2.5 [UnityPlayer.dll]: PiP 高倍镜 OpticCamera 专属 LODGroup 20Hz 缓存（变倍或移动 >=0.5m 0 帧刷新，跳过 70%~75% 副相机重复全图 LODGroup 计算，主相机 100% 原版）");
+            "v2.5 [UnityPlayer.dll]: PiP 高倍镜 OpticCamera 专属 LODGroup 20Hz 私有快照缓存（原生 Camera::Cull 精确比对 OpticCamera 指针 + 独立私有快照避免与主相机共享缓冲互踩 + 交叉淡入/变倍/移位 0 帧刷新，主相机与检视相机 100% 原版）");
 
         V25OpticShadowMode = config.Bind(
             "11. V2.5 (Engine, Topology & PiP)",

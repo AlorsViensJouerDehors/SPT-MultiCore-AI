@@ -24,7 +24,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "2.6.3";
+    public const string PluginVersion = "3.0.0-test";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -198,6 +198,14 @@ public class Plugin : BasePlugin
         };
         ModConfig.V25LightCullOpt.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25OpticLodCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3Enable.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V3KinematicLocomotion.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3T3BodyAnimStride.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V3FarArmsLateThrottle.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3MultiCoreBrainPool.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3BrainWorkerCount.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3BrainIntervalMs.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3AsyncBatchRaycast.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.V25OpticShadowMode.SettingChanged += (_, _) =>
         {
             OpticCameraOptimizer.EnsureShadowRestored();

@@ -5,6 +5,7 @@ using AnimationSystem;
 using EFT;
 using EFT.HealthSystem;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.MultiCore;
 using SPTMultiCoreAI.Native;
 using UnityEngine;
 
@@ -79,6 +80,11 @@ internal static class BodyLodController
         public BasePlayerCulling.EMode LastForcedCullingMode;
         public float PendingAnimDt;
         public float PendingArmsAnimDt;
+
+        // v3.0 Brain-tier classification (one-shot cached, decoupled from BodyLodTier)
+        public bool BrainRoleChecked;
+        public bool IsBossOrGuard;
+        public bool IsSainBot;
     }
 
     private static readonly AiBodyState[] _slots = new AiBodyState[Capacity];
@@ -86,6 +92,7 @@ internal static class BodyLodController
     private static readonly int[] _frameSlotOrder = new int[Capacity];
     private static readonly IntPtr[] _aiPtrScratch = new IntPtr[Capacity];
     private static readonly IntPtr[] _nonT0PlayerPtrs = new IntPtr[Capacity];
+    private static readonly IntPtr[] _t3ArmsPlayerPtrs = new IntPtr[Capacity];
     private static readonly NativeT23EntityInput[] _t23Entities = new NativeT23EntityInput[Capacity];
     private static readonly NativeAnimThrottleInput[] _nativeAnimInputs = new NativeAnimThrottleInput[NativeAnimCapacity];
     private static readonly NativeVisualPropSkipInput[] _visualPropSkips = new NativeVisualPropSkipInput[Capacity];
@@ -161,6 +168,9 @@ internal static class BodyLodController
             s.CullingForcedByUs = false;
             s.PendingAnimDt = 0f;
             s.PendingArmsAnimDt = 0f;
+            s.BrainRoleChecked = false;
+            s.IsBossOrGuard = false;
+            s.IsSainBot = false;
         }
 
         DualFrustumExtractor.Reset();
@@ -169,6 +179,7 @@ internal static class BodyLodController
         NativeBridge.SyncNonT0Players(null, 0);
         NativeBridge.SyncT23Entities(null, 0);
         NativeBridge.SyncVisualPropSkips(null, 0);
+        NativeBridge.SyncT3ArmsPlayers(null, 0);
         _wasM1bActive = false;
         _wasHeadlessTablesPopulated = false;
         _frameCounter = 0;
@@ -185,6 +196,7 @@ internal static class BodyLodController
         NativeBridge.SyncNonT0Players(null, 0);
         NativeBridge.SyncT23Entities(null, 0);
         NativeBridge.SyncVisualPropSkips(null, 0);
+        NativeBridge.SyncT3ArmsPlayers(null, 0);
         int restored = 0;
         for (int i = 0; i < Capacity; i++)
         {
@@ -322,6 +334,18 @@ internal static class BodyLodController
 
             if (bot != null)
             {
+                if (!st.BrainRoleChecked)
+                {
+                    st.BrainRoleChecked = true;
+                    try { st.IsBossOrGuard = MultiCoreBrainCoordinator.IsTrueMapBossOrGuardRole(bot.Role); } catch { }
+                    st.IsSainBot = MultiCoreBrainCoordinator.DetectBotSainBrain(bot);
+                }
+
+                if (ModConfig.IsV3Active && ModConfig.V3MultiCoreBrainPool.Value)
+                {
+                    MultiCoreBrainCoordinator.TryUploadStaticCoversOnce(bot, _frameCounter);
+                }
+
                 var mem = st.CachedBotMemory ?? (st.CachedBotMemory = bot.Memory);
                 if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
                 {
@@ -398,6 +422,10 @@ internal static class BodyLodController
 
         _lastFrameCount = evalCount;
 
+        int t3Stride = NativeBridge.IsV3KinematicActiveNow
+            ? Math.Max(4, ModConfig.V3T3BodyAnimStride.Value)
+            : Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value);
+
         var parms = new LodEvalParams
         {
             T0MaxDist = ModConfig.M1bT0MaxDistance.Value,
@@ -408,7 +436,7 @@ internal static class BodyLodController
             Hysteresis = ModConfig.M1bHysteresisMeters.Value,
             DowngradeCooldownSec = ModConfig.M1bDowngradeCooldownSec.Value,
             T2AnimStride = Math.Max(1, ModConfig.M1bT2AnimatorStrideFrames.Value),
-            T3AnimStride = Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value),
+            T3AnimStride = t3Stride,
             T3VisualPassStride = Math.Max(2, ModConfig.M1cT3VisualPassStrideFrames.Value),
             MainSphereRadius = 2.6f,
             OpticSphereRadius = 3.8f,
@@ -546,6 +574,18 @@ internal static class BodyLodController
             bool isCombat = false;
             if (bot != null)
             {
+                if (!st.BrainRoleChecked)
+                {
+                    st.BrainRoleChecked = true;
+                    try { st.IsBossOrGuard = MultiCoreBrainCoordinator.IsTrueMapBossOrGuardRole(bot.Role); } catch { }
+                    st.IsSainBot = MultiCoreBrainCoordinator.DetectBotSainBrain(bot);
+                }
+
+                if (ModConfig.IsV3Active && ModConfig.V3MultiCoreBrainPool.Value)
+                {
+                    MultiCoreBrainCoordinator.TryUploadStaticCoversOnce(bot, _frameCounter);
+                }
+
                 var mem = st.CachedBotMemory ?? (st.CachedBotMemory = bot.Memory);
                 if (mem != null && (mem.HaveEnemy || mem.IsUnderFire))
                 {
@@ -755,7 +795,13 @@ internal static class BodyLodController
         int nativeAnimCount = 0;
         int nonT0Count = 0;
         int t23Count = 0;
+        int t3ArmsCount = 0;
         int visualPropSkipCount = 0;
+        bool v3Active = ModConfig.IsV3Active;
+        bool v3ArmsLate = NativeBridge.IsV3ArmsLateActiveNow;
+        var mcInputs = MultiCoreBrainCoordinator.SharedBotInputBuffer;
+        int mcBotCount = 0;
+        int brainNear = 0, brainFar = 0, brainBoss = 0, brainSain = 0;
 
         for (int i = 0; i < count; i++)
         {
@@ -837,6 +883,42 @@ internal static class BodyLodController
                 };
             }
 
+            if (v3ArmsLate &&
+                tier == BodyLodTier.T3_OffscreenOrOccluded &&
+                !st.IsCombatNow &&
+                !st.CachedIsDead &&
+                now >= st.ForceWakeUntil &&
+                t3ArmsCount < Capacity)
+            {
+                _t3ArmsPlayerPtrs[t3ArmsCount++] = new IntPtr(st.PtrKey);
+            }
+
+            if (v3Active && mcBotCount < mcInputs.Length)
+            {
+                BotBrainTier bTier = MultiCoreBrainCoordinator.ClassifyBrainTier(
+                    st.IsBossOrGuard,
+                    st.IsSainBot,
+                    st.IsCombatNow,
+                    st.Distance,
+                    tier);
+                switch (bTier)
+                {
+                    case BotBrainTier.NearMain: brainNear++; break;
+                    case BotBrainTier.FarMultiCore: brainFar++; break;
+                    case BotBrainTier.ExemptBoss: brainBoss++; break;
+                    default: brainSain++; break;
+                }
+                mcInputs[mcBotCount++] = new NativeMcBotInput
+                {
+                    PlayerPtr = new IntPtr(st.PtrKey),
+                    BotPtr = st.BotOwner != null ? st.BotOwner.Pointer : IntPtr.Zero,
+                    BodyTier = (byte)tier,
+                    BrainTier = (byte)bTier,
+                    IsAlive = st.CachedIsDead ? (byte)0 : (byte)1,
+                    IsCombat = st.IsCombatNow ? (byte)1 : (byte)0
+                };
+            }
+
             ApplyToPlayer(st, tier, dt, stripAnimators, disableFarTrigger, animMode, syncCulling, u1NativeParallel, ref animThrottled, ref armsAnimThrottled, ref forcedHidden, ref nativeAnimCount);
         }
 
@@ -854,6 +936,7 @@ internal static class BodyLodController
         {
             NativeBridge.SyncNonT0Players(_nonT0PlayerPtrs, nonT0Count);
             NativeBridge.SyncT23Entities(_t23Entities, t23Count);
+            NativeBridge.SyncT3ArmsPlayers(v3ArmsLate ? _t3ArmsPlayerPtrs : null, v3ArmsLate ? t3ArmsCount : 0);
             if (nativeVisualProp)
             {
                 NativeBridge.SyncVisualPropSkips(_visualPropSkips, visualPropSkipCount);
@@ -862,6 +945,30 @@ internal static class BodyLodController
             {
                 NativeBridge.SyncVisualPropSkips(null, 0);
             }
+        }
+
+        if (v3Active)
+        {
+            var humanPtrs = MultiCoreBrainCoordinator.SharedHumanPtrBuffer;
+            int humanCount = 0;
+            if (RaidContext.MainPlayerPtr != IntPtr.Zero)
+            {
+                humanPtrs[humanCount++] = RaidContext.MainPlayerPtr;
+            }
+            Vector3 mainPos = RaidContext.MainPlayer != null ? RaidContext.MainPlayer.Position : Vector3.zero;
+            MultiCoreBrainCoordinator.TickFrame(
+                _frameCounter,
+                Time.time,
+                dt,
+                mcBotCount,
+                mcInputs,
+                humanCount,
+                humanPtrs,
+                mainPos,
+                brainNear,
+                brainFar,
+                brainBoss,
+                brainSain);
         }
 
         if (needPhysicsSyncForOpticWake)
@@ -987,8 +1094,10 @@ internal static class BodyLodController
                     _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
                     {
                         AnimatorPtr = st.NativeBodyAnimatorPtr,
+                        PlayerPtr = new IntPtr(st.PtrKey),
                         SpeedScale = speedScale,
-                        ShouldRun = runNow ? (byte)1 : (byte)0
+                        ShouldRun = runNow ? (byte)1 : (byte)0,
+                        IsBody = 1
                     };
                 }
             }
@@ -1015,8 +1124,10 @@ internal static class BodyLodController
                     _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
                     {
                         AnimatorPtr = st.NativeArmsAnimatorPtr,
+                        PlayerPtr = new IntPtr(st.PtrKey),
                         SpeedScale = armsScale,
-                        ShouldRun = runArmsNow ? (byte)1 : (byte)0
+                        ShouldRun = runArmsNow ? (byte)1 : (byte)0,
+                        IsBody = 0
                     };
                     armsAnimThrottled++;
                 }
@@ -1276,6 +1387,9 @@ internal static class BodyLodController
                 st.LastForcedCullingMode = BasePlayerCulling.EMode.Auto;
                 st.PendingAnimDt = 0f;
                 st.PendingArmsAnimDt = 0f;
+                st.BrainRoleChecked = false;
+                st.IsBossOrGuard = false;
+                st.IsSainBot = false;
                 _ptrToSlot[ptrKey] = i;
                 return st;
             }
@@ -1312,6 +1426,9 @@ internal static class BodyLodController
         st.HasCapturedOriginals = false;
         st.PendingAnimDt = 0f;
         st.PendingArmsAnimDt = 0f;
+        st.BrainRoleChecked = false;
+        st.IsBossOrGuard = false;
+        st.IsSainBot = false;
     }
 
     private static void CaptureOriginals(AiBodyState st)

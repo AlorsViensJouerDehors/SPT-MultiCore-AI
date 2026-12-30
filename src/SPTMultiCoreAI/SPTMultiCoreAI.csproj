@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>SPTMultiCoreAI</AssemblyName>
     <RootNamespace>SPTMultiCoreAI</RootNamespace>
-    <Version>2.6.3</Version>
+    <Version>3.0.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

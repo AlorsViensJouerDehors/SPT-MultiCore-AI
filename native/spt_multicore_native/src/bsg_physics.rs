@@ -1,12 +1,13 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bsg_common::{
-    GROUND_CACHE_MAX_AGE_MS, MAIN_PLAYER_CC_PTR, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME,
+    GROUND_CACHE_MAX_AGE_MS, IN_RAID, MAIN_PLAYER_CC_PTR, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME,
     MC_OFF_IS_PRONE, MC_OFF_PLAYER, MC_OFF_POSE_LEVEL, MC_OFF_PREV_GROUND_RES, MC_OFF_PREV_POS,
     PLAYER_OFF_MC, Ray, RaycastHit, Vec3, is_ai_mc, is_ai_player, is_cc_t23, is_human_cc,
     is_player_non_t0, is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
 };
 use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder};
+use crate::mc_engine::is_player_t3_arms_eligible;
 use crate::unity_hooks::{clear_forced_implicit_sync, force_next_implicit_sync, mark_explicit_sync_completed};
 
 // ==================== Verified GameAssembly.dll Physics RVAs (ALL ICF=1!) ====================
@@ -65,6 +66,7 @@ pub static ENABLE_P102_CC_GROUNDED: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P105_PHYSICS_RUST: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_P201_CANSTAND_FOLIAGE: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V21_FAR_DEPENETRATION: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V30_ARMS_LATE_THROTTLE: AtomicBool = AtomicBool::new(false);
 pub static BALLISTICS_TICK_HOOKED: AtomicBool = AtomicBool::new(false);
 
 // ==================== Telemetry ====================
@@ -80,6 +82,7 @@ pub static STAT_P105_WPN_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P201_CANSTAND_HITS: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P201_FOLIAGE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V21_DEPENETRATION_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V30_ARMS_LATE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hooks ====================
 static mut HOOK_GROUND_RAYCAST: InlineHook = InlineHook::empty();
@@ -255,6 +258,21 @@ impl FoliageCacheEntry {
 }
 static mut FOLIAGE_CACHE: [FoliageCacheEntry; FOLIAGE_SLOTS] = [FoliageCacheEntry::empty(); FOLIAGE_SLOTS];
 
+const ARMS_LATE_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct ArmsLateAccumEntry {
+    ptr: usize,
+    last_flush_qpc: i64,
+    accum_dt: f32,
+}
+impl ArmsLateAccumEntry {
+    const fn empty() -> Self {
+        Self { ptr: 0, last_flush_qpc: 0, accum_dt: 0.0 }
+    }
+}
+static mut ARMS_LATE_ACCUM: [ArmsLateAccumEntry; ARMS_LATE_SLOTS] =
+    [ArmsLateAccumEntry::empty(); ARMS_LATE_SLOTS];
+
 // ==================== Install / Uninstall / Reset ====================
 
 pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
@@ -382,6 +400,8 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
         )
     } {
         unsafe { HOOK_ARMS_LATE_UPDATE = h };
+        // Bit 40: V3-ARMS T3 offscreen non-combat AI ArmsLateUpdate 10Hz delta-accumulated throttle
+        mask |= 1u64 << 40;
     }
 
     // Bit 26 (part 1): P1-06 Debug.DrawRay 5B NOP in ResolveUnityDepenetrationBug
@@ -423,6 +443,7 @@ pub unsafe fn uninstall_all() {
     ENABLE_P105_PHYSICS_RUST.store(false, Ordering::SeqCst);
     ENABLE_P201_CANSTAND_FOLIAGE.store(false, Ordering::SeqCst);
     ENABLE_V21_FAR_DEPENETRATION.store(false, Ordering::SeqCst);
+    ENABLE_V30_ARMS_LATE_THROTTLE.store(false, Ordering::SeqCst);
     BALLISTICS_TICK_HOOKED.store(false, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_DEPENETRATION_DRAWRAY.set_active(false);
@@ -448,6 +469,7 @@ pub unsafe fn reset_caches() {
         CC_CACHE = [CcNeighbourCacheEntry::empty(); CC_SLOTS];
         STAND_CACHE = [CanStandEntry::empty(); STAND_SLOTS];
         FOLIAGE_CACHE = [FoliageCacheEntry::empty(); FOLIAGE_SLOTS];
+        ARMS_LATE_ACCUM = [ArmsLateAccumEntry::empty(); ARMS_LATE_SLOTS];
     }
 }
 
@@ -510,9 +532,42 @@ unsafe extern "C" fn detour_ballistics_tick(gw: *mut u8, dt: f32, method: *const
 }
 
 unsafe extern "C" fn detour_arms_late_update(player: *mut u8, dt: f32, method: *const u8) {
-    let main_ptr = MAIN_PLAYER_PTR.load(Ordering::Relaxed);
-    let is_main = main_ptr != 0 && (player as usize) == main_ptr;
     let orig: FloatMethodFn = unsafe { core::mem::transmute(HOOK_ARMS_LATE_UPDATE.trampoline) };
+    let ptr = player as usize;
+    let main_ptr = MAIN_PLAYER_PTR.load(Ordering::Relaxed);
+    let is_main = main_ptr != 0 && ptr == main_ptr;
+
+    // Bit 40 (V3-ARMS): Only throttle T3 offscreen non-combat AI at 10Hz (100ms) with exact dt accumulation.
+    // MainPlayer, remote humans, T0/T1/T2 visible AI, and combat/shooting AI ALWAYS execute at 100% vanilla rate!
+    if !is_main && ptr >= 0x10000 && ENABLE_V30_ARMS_LATE_THROTTLE.load(Ordering::Relaxed) && IN_RAID.load(Ordering::Relaxed) {
+        unsafe {
+            let slot = ptr_slot(ptr, ARMS_LATE_SLOTS - 1);
+            let e = &mut ARMS_LATE_ACCUM[slot];
+            if is_player_t3_arms_eligible(ptr) {
+                let now = now_qpc();
+                let interval = 100 * qpc_ticks_per_ms(); // 10 Hz
+                if e.ptr == ptr && (now - e.last_flush_qpc) < interval {
+                    e.accum_dt = (e.accum_dt + dt).min(0.20);
+                    STAT_V30_ARMS_LATE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let flush_dt = if e.ptr == ptr { (e.accum_dt + dt).min(0.20) } else { dt };
+                e.ptr = ptr;
+                e.last_flush_qpc = now;
+                e.accum_dt = 0.0;
+                orig(player, flush_dt, method);
+                return;
+            } else if e.ptr == ptr && e.accum_dt > 0.0 {
+                // 0-frame wakeup flush when bot leaves T3 or enters combat
+                let flush_dt = (e.accum_dt + dt).min(0.20);
+                e.accum_dt = 0.0;
+                e.ptr = 0;
+                orig(player, flush_dt, method);
+                return;
+            }
+        }
+    }
+
     unsafe { orig(player, dt, method) };
     // v2.1: MainPlayer.ArmsLateUpdate calls explicit `Simulation.SyncTransforms` (`UP!0xCF3650`),
     // so mark the frame sync completed to eliminate redundant trailing implicit syncs!

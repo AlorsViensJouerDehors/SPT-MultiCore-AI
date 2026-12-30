@@ -6,6 +6,7 @@ mod bsg_lod_visual;
 mod bsg_physics;
 mod bsg_render;
 mod hook;
+mod mc_engine;
 mod unity_hooks;
 mod win32;
 
@@ -13,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use bsg_common::{HumanEntityInput, T23EntityInput, VisualPropSkipInput};
 use hook::RelaySlab;
+use mc_engine::{BotCoverTopK, BotIntentSlot, HearingEvent, McBotInput, StaticCoverPoint};
 use unity_hooks::AnimThrottleInput;
 use win32::get_module_base;
 
@@ -63,6 +65,9 @@ static mut INSTALLED_MASK: u64 = 0;
 ///   bit 36: V2.5-OLD Camera::Cull TLS Guard + Private-Snapshot PiP OpticCamera 20Hz LOD Cache (UP!0x144CAA0 + UP!0x12E9490)
 ///   bit 37: V2.5-VP  Zero-Bridge Rust Player.VisualPass + Player.PropUpdate Skip (GA!0x25B6BF0 + GA!0x25B9490)
 ///   bit 38: V2.6-STL UnityPlayer JobQueue::Steal 0x0A->0x7F Spin Limit Patch (UP!0x14DCAB2)
+///   bit 39: V3.0-KIN Decoupled Kinematic Locomotion Proxy (GA!0x0880320 AnimatorStatesLateUpdate)
+///   bit 40: V3.0-ARM T3 Offscreen Non-Combat AI ArmsLateUpdate 10Hz Delta-Accumulated (GA!0x25F13E0)
+///   bit 41: V3.0-MCB Persistent Rust Multi-Core Brain/Spatial/Cover/Hearing Worker Pool
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NativeStatsSnapshot {
@@ -136,6 +141,16 @@ pub struct NativeStatsSnapshot {
     pub v25_prop_skipped: u64,
     // v2.6 counters
     pub v26_spin_total_us: u64,
+    // v3.0 multi-core counters
+    pub v30_kin_steps: u64,
+    pub v30_kin_skipped_idle: u64,
+    pub v30_arms_late_skipped: u64,
+    pub v30_mc_dispatches: u64,
+    pub v30_mc_pack_us: u64,
+    pub v30_mc_work_us: u64,
+    pub v30_mc_cover_scored: u64,
+    pub v30_mc_intents_valid: u64,
+    pub v30_mc_intents_expired: u64,
 }
 
 static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -174,6 +189,7 @@ pub extern "C" fn m4_init() -> u64 {
             mask |= unsafe { bsg_render::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_ai_audio::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_lod_visual::install_all(ga_base, &slab) };
+            mask |= unsafe { mc_engine::install_all(ga_base, &slab) };
             unsafe { GA_SLAB = Some(slab) };
         }
     }
@@ -274,6 +290,15 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
         bsg_common::clear_visual_prop_skips();
     }
 
+    // v3.0 multi-core features
+    mc_engine::ENABLE_V30_KINEMATIC_PROXY.store(bit(39), Ordering::SeqCst);
+    let arms_late = bit(40);
+    bsg_physics::ENABLE_V30_ARMS_LATE_THROTTLE.store(arms_late, Ordering::SeqCst);
+    if !arms_late {
+        mc_engine::clear_t3_arms_players();
+    }
+    mc_engine::ENABLE_V30_MC_BRAIN_POOL.store(bit(41), Ordering::SeqCst);
+
     let mut rc = 0i32;
     unsafe {
         if unity_hooks::set_u2_jobqueue_tso(u2) {
@@ -317,8 +342,92 @@ pub extern "C" fn m4_set_raid_state(in_raid: u8, main_player_ptr: usize, main_pl
         bsg_common::clear_non_t0_players();
         bsg_common::clear_t23_entities();
         bsg_common::clear_visual_prop_skips();
+        mc_engine::reset_raid_state();
     }
     unsafe { unity_hooks::sync_v22_jobqueue_spin_patches() };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_frame_time(game_time: f32, dt: f32) {
+    mc_engine::set_frame_time(game_time, dt);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_sync_t3_arms_players(ptrs: *const usize, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { mc_engine::sync_t3_arms_players(ptrs, count as usize) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_configure(workers: u32, interval_ms: u32) {
+    mc_engine::V30_BRAIN_WORKER_TARGET.store(workers.clamp(1, 6), Ordering::Relaxed);
+    mc_engine::V30_BRAIN_STEP_INTERVAL_MS.store(interval_ms.clamp(0, 250), Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_upload_covers(covers: *const StaticCoverPoint, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { mc_engine::upload_static_covers(covers, count as usize) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_dispatch_frame(
+    bots: *const McBotInput,
+    bot_count: u32,
+    humans: *const usize,
+    human_count: u32,
+    game_time: f32,
+    dt: f32,
+) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        mc_engine::dispatch_frame(
+            bots,
+            bot_count as usize,
+            humans,
+            human_count as usize,
+            game_time,
+            dt,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_push_hearing(ev: HearingEvent) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    mc_engine::push_hearing_event(ev);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_read_intents(
+    out: *mut BotIntentSlot,
+    max_count: u32,
+    max_age_frames: u64,
+) -> u32 {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    unsafe { mc_engine::read_latest_intents(out, max_count as usize, max_age_frames) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_mc_read_cover_topk(
+    out: *mut BotCoverTopK,
+    max_count: u32,
+    max_age_frames: u64,
+) -> u32 {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    unsafe { mc_engine::read_latest_cover_topk(out, max_count as usize, max_age_frames) as u32 }
 }
 
 /// Syncs live human player/SimpleCC pointers (up to 16) for multi-human Fika-Headless & Fika Coop exemption.
@@ -460,6 +569,7 @@ pub extern "C" fn m4_reset_raid_caches() {
         bsg_physics::reset_caches();
         bsg_render::reset_caches();
         bsg_ai_audio::reset_caches();
+        mc_engine::reset_raid_state();
     }
 }
 
@@ -524,6 +634,15 @@ pub extern "C" fn m4_reset_stats() {
     bsg_ai_audio::STAT_V25_METAXR_SKIPPED.store(0, Ordering::Relaxed);
     bsg_lod_visual::STAT_V25_VISUAL_SKIPPED.store(0, Ordering::Relaxed);
     bsg_lod_visual::STAT_V25_PROP_SKIPPED.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_KIN_STEPS.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_KIN_SKIPPED_IDLE.store(0, Ordering::Relaxed);
+    bsg_physics::STAT_V30_ARMS_LATE_SKIPPED.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_DISPATCHES.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_PACK_US.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_WORK_US.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_COVER_SCORED.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_INTENTS_VALID.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_MC_INTENTS_EXPIRED.store(0, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -596,6 +715,15 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             v25_visual_skipped: bsg_lod_visual::STAT_V25_VISUAL_SKIPPED.load(Ordering::Relaxed),
             v25_prop_skipped: bsg_lod_visual::STAT_V25_PROP_SKIPPED.load(Ordering::Relaxed),
             v26_spin_total_us: unity_hooks::STAT_V26_SPIN_TOTAL_US.load(Ordering::Relaxed),
+            v30_kin_steps: mc_engine::STAT_V30_KIN_STEPS.load(Ordering::Relaxed),
+            v30_kin_skipped_idle: mc_engine::STAT_V30_KIN_SKIPPED_IDLE.load(Ordering::Relaxed),
+            v30_arms_late_skipped: bsg_physics::STAT_V30_ARMS_LATE_SKIPPED.load(Ordering::Relaxed),
+            v30_mc_dispatches: mc_engine::STAT_V30_MC_DISPATCHES.load(Ordering::Relaxed),
+            v30_mc_pack_us: mc_engine::STAT_V30_MC_PACK_US.load(Ordering::Relaxed),
+            v30_mc_work_us: mc_engine::STAT_V30_MC_WORK_US.load(Ordering::Relaxed),
+            v30_mc_cover_scored: mc_engine::STAT_V30_MC_COVER_SCORED.load(Ordering::Relaxed),
+            v30_mc_intents_valid: mc_engine::STAT_V30_MC_INTENTS_VALID.load(Ordering::Relaxed),
+            v30_mc_intents_expired: mc_engine::STAT_V30_MC_INTENTS_EXPIRED.load(Ordering::Relaxed),
         };
     }
 }
@@ -612,6 +740,7 @@ pub extern "C" fn m4_shutdown() {
         bsg_render::uninstall_all();
         bsg_ai_audio::uninstall_all();
         bsg_lod_visual::uninstall_all();
+        mc_engine::uninstall_all();
         // Keep slabs mapped until process exit so any in-flight worker returning through a trampoline never faults.
     }
 }

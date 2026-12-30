@@ -3,6 +3,7 @@ using System.Diagnostics;
 using EFT;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
+using SPTMultiCoreAI.MultiCore;
 using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Rendering;
 using UnityEngine;
@@ -33,6 +34,7 @@ public class RuntimeBehaviour : MonoBehaviour
         RaidContext.OnRaidEnter -= HandleRaidEnter;
         RaidContext.OnRaidExit -= HandleRaidExit;
         BodyLodController.ResetAll("RuntimeBehaviour.OnDestroy", restoreLivePlayers: false);
+        MultiCoreBrainCoordinator.ResetForRaid("RuntimeBehaviour.OnDestroy");
         if (!Plugin.IsHeadlessModeActive)
         {
             OpticCameraOptimizer.Shutdown();
@@ -54,6 +56,8 @@ public class RuntimeBehaviour : MonoBehaviour
         _nextHeadlessStatsLogTime = _raidEnterRealtime + Math.Max(10, ModConfig.HeadlessStatsLogIntervalSec.Value);
 
         BodyLodController.ResetAll("OnRaidEnter", restoreLivePlayers: false);
+        MultiCoreBrainCoordinator.ResetForRaid("OnRaidEnter");
+        MultiCoreBrainCoordinator.EnsureRaidResources();
         bool headless = Plugin.IsHeadlessModeActive;
         if (!headless)
         {
@@ -105,12 +109,21 @@ public class RuntimeBehaviour : MonoBehaviour
         {
             LogHeadlessTelemetrySummary("RaidExit");
         }
+        else if (!headless && ModConfig.IsV3Active && NativeBridge.IsLoaded)
+        {
+            var s = NativeBridge.GetStats();
+            Plugin.LogSource.LogInfo(
+                $"[V3.0 MultiCore] RaidExit | SAIN={Plugin.SainDetected} | KinSteps={s.V30KinSteps} (IdleSkip={s.V30KinSkippedIdle}) | " +
+                $"ArmsLateSkip={s.V30ArmsLateSkipped} | McPool(Dispatches={s.V30McDispatches}, Pack={s.V30McPackUs}us, Work={s.V30McWorkUs}us, Covers={MultiCoreBrainCoordinator.UploadedCoverCount}, Scored={s.V30McCoverScored}) | " +
+                $"BatchRays8C={AsyncBatchRaycastPool.TotalRaysScheduled} ({AsyncBatchRaycastPool.TotalBatchesDispatched} batches)");
+        }
 
         _lightO1ProbedThisRaid = false;
         _lastAliveTotal = -1;
         _lastHumanAnchorCount = -1;
 
         BodyLodController.ResetAll("OnRaidExit", restoreLivePlayers: false);
+        MultiCoreBrainCoordinator.ResetForRaid("OnRaidExit");
         if (!headless)
         {
             OpticCameraOptimizer.OnRaidReset();
@@ -158,8 +171,9 @@ public class RuntimeBehaviour : MonoBehaviour
             return;
         }
 
-        // Advance frame counter for Rust V2 P1-01 frame-boundary SyncTransforms coalescing
+        // Advance frame counter & game time for Rust V2 P1-01 + V3.0 Kinematic/MultiCore engine
         NativeBridge.SetFrameIndex(++_frameIndex);
+        NativeBridge.SetFrameTime(Time.time, Time.deltaTime);
 
         if (headlessMode)
         {

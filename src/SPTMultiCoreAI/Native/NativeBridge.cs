@@ -12,11 +12,53 @@ namespace SPTMultiCoreAI.Native;
 internal struct NativeAnimThrottleInput
 {
     public IntPtr AnimatorPtr;
+    public IntPtr PlayerPtr;
     public float SpeedScale;
     public byte ShouldRun;
+    public byte IsBody;
     private byte _pad0;
     private byte _pad1;
-    private byte _pad2;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeMcBotInput
+{
+    public IntPtr PlayerPtr;
+    public IntPtr BotPtr;
+    public byte BodyTier;
+    public byte BrainTier;
+    public byte IsAlive;
+    public byte IsCombat;
+    private uint _pad;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStaticCoverPoint
+{
+    public int CoverId;
+    public float PosX;
+    public float PosY;
+    public float PosZ;
+    public float WallDirX;
+    public float WallDirZ;
+    public int CoverLevel;
+    public int PlaceId;
+    public int ConnGroup;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeBotCoverTopK
+{
+    public IntPtr PlayerPtr;
+    public ulong FrameId;
+    public int CoverId0;
+    public int CoverId1;
+    public int CoverId2;
+    public int CoverId3;
+    public float Score0;
+    public float Score1;
+    public float Score2;
+    public float Score3;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -118,6 +160,16 @@ internal struct NativeStatsSnapshot
     public ulong V25PropSkipped;
     // v2.6 counters
     public ulong V26SpinTotalUs;
+    // v3.0 multi-core counters
+    public ulong V30KinSteps;
+    public ulong V30KinSkippedIdle;
+    public ulong V30ArmsLateSkipped;
+    public ulong V30McDispatches;
+    public ulong V30McPackUs;
+    public ulong V30McWorkUs;
+    public ulong V30McCoverScored;
+    public ulong V30McIntentsValid;
+    public ulong V30McIntentsExpired;
 }
 
 /// <summary>
@@ -168,8 +220,11 @@ internal static class NativeBridge
     internal const ulong BitV25OpticLodCache = 1UL << 36;
     internal const ulong BitV25NativeVisualProp = 1UL << 37;
     internal const ulong BitV26JobQueueStealSpin = 1UL << 38;
+    internal const ulong BitV30KinematicProxy = 1UL << 39;
+    internal const ulong BitV30ArmsLateThrottle = 1UL << 40;
+    internal const ulong BitV30McBrainPool = 1UL << 41;
 
-    private const int TotalExpectedHookBits = 39;
+    private const int TotalExpectedHookBits = 42;
     private static readonly string[] HookBitLabels =
     {
         "bit 0: M4-U1 Animator::UpdateAvatars+PrepareFrameJob",
@@ -210,7 +265,10 @@ internal static class NativeBridge
         "bit 35: V2.5-LTC LightManager::CullLights",
         "bit 36: V2.5-OLD LODGroupManager PiP Optic Cache",
         "bit 37: V2.5-VP Player.VisualPass+PropUpdate",
-        "bit 38: V2.6-STL JobQueue::Steal Spin Limit"
+        "bit 38: V2.6-STL JobQueue::Steal Spin Limit",
+        "bit 39: V3.0-KIN MovementContext.AnimatorStatesLateUpdate Kinematic Proxy",
+        "bit 40: V3.0-ARM Player.ArmsLateUpdate T3 10Hz Delta-Accumulated",
+        "bit 41: V3.0-MCB Persistent Rust Multi-Core Brain Worker Pool"
     };
 
     internal const byte SkipFlagVisual = 1 << 0;
@@ -246,6 +304,14 @@ internal static class NativeBridge
     private delegate void GetInitDiagDelegate(out IntPtr upBase, out IntPtr gaBase, out IntPtr upSlab, out IntPtr gaSlab);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint GetU32Delegate();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SetFrameTimeDelegate(float gameTime, float dt);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void McConfigureDelegate(uint workers, uint intervalMs);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void McDispatchDelegate(IntPtr bots, uint botCount, IntPtr humans, uint humanCount, float gameTime, float dt);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint McReadWithAgeDelegate(IntPtr outBuf, uint maxCount, ulong maxAgeFrames);
 
     private static IntPtr _libHandle;
     private static InitDelegate _fnInit;
@@ -273,6 +339,12 @@ internal static class NativeBridge
     private static GetStatsDelegate _fnGetStats;
     private static GetInitDiagDelegate _fnGetInitDiag;
     private static VoidDelegate _fnShutdown;
+    private static SetFrameTimeDelegate _fnSetFrameTime;
+    private static SyncPtrTableDelegate _fnSyncT3ArmsPlayers;
+    private static McConfigureDelegate _fnMcConfigure;
+    private static SyncPtrTableDelegate _fnMcUploadCovers;
+    private static McDispatchDelegate _fnMcDispatchFrame;
+    private static McReadWithAgeDelegate _fnMcReadCoverTopK;
 
     // Strong managed root for P2-07a persistent NavMeshPath (never collected by IL2CPP GC)
     private static NavMeshPath _sharedNavMeshPath;
@@ -291,6 +363,9 @@ internal static class NativeBridge
     internal static bool HasU3LightSig => HasBit(BitU3LightO1);
     internal static bool IsU1AnimParallelActiveNow => HasU1AnimHooks && (ActiveFlags & BitU1AnimParallel) != 0;
     internal static bool IsNativeVisualPropActiveNow => HasBit(BitV25NativeVisualProp) && (ActiveFlags & BitV25NativeVisualProp) != 0;
+    internal static bool IsV3KinematicActiveNow => HasBit(BitV30KinematicProxy) && (ActiveFlags & BitV30KinematicProxy) != 0;
+    internal static bool IsV3ArmsLateActiveNow => HasBit(BitV30ArmsLateThrottle) && (ActiveFlags & BitV30ArmsLateThrottle) != 0;
+    internal static bool IsV3McBrainActiveNow => HasBit(BitV30McBrainPool) && (ActiveFlags & BitV30McBrainPool) != 0;
 
     internal static bool Initialize()
     {
@@ -339,6 +414,12 @@ internal static class NativeBridge
             _fnGetStats = Bind<GetStatsDelegate>("m4_get_stats");
             _fnGetInitDiag = Bind<GetInitDiagDelegate>("m4_get_init_diag");
             _fnShutdown = Bind<VoidDelegate>("m4_shutdown");
+            _fnSetFrameTime = TryBind<SetFrameTimeDelegate>("m4_set_frame_time");
+            _fnSyncT3ArmsPlayers = TryBind<SyncPtrTableDelegate>("m4_sync_t3_arms_players");
+            _fnMcConfigure = TryBind<McConfigureDelegate>("m4_mc_configure");
+            _fnMcUploadCovers = TryBind<SyncPtrTableDelegate>("m4_mc_upload_covers");
+            _fnMcDispatchFrame = TryBind<McDispatchDelegate>("m4_mc_dispatch_frame");
+            _fnMcReadCoverTopK = TryBind<McReadWithAgeDelegate>("m4_mc_read_cover_topk");
 
             InstalledMask = _fnInit();
             IsLoaded = true;
@@ -480,9 +561,19 @@ internal static class NativeBridge
             if (!headless && ModConfig.V25OpticLodCache.Value && HasBit(BitV25OpticLodCache)) flags |= BitV25OpticLodCache;
         }
 
+        if (ModConfig.IsV3Active)
+        {
+            if (!headless && ModConfig.V3KinematicLocomotion.Value && HasBit(BitV30KinematicProxy)) flags |= BitV30KinematicProxy;
+            if (!headless && ModConfig.V3FarArmsLateThrottle.Value && HasBit(BitV30ArmsLateThrottle)) flags |= BitV30ArmsLateThrottle;
+            if (ModConfig.V3MultiCoreBrainPool.Value && HasBit(BitV30McBrainPool)) flags |= BitV30McBrainPool;
+        }
+
         uint spinUs = (uint)Math.Clamp(ModConfig.V25JobQueueSpinUs.Value, 0, 100);
+        uint mcWorkers = (uint)Math.Clamp(ModConfig.V3BrainWorkerCount.Value, 1, 6);
+        uint mcIntervalMs = (uint)Math.Clamp(ModConfig.V3BrainIntervalMs.Value, 0, 250);
         _fnSetBsgParams(hostilityMs, groundAgeMs);
         _fnSetSpinUs?.Invoke(spinUs);
+        _fnMcConfigure?.Invoke(mcWorkers, mcIntervalMs);
         _fnSetFlags(flags);
         ActiveFlags = flags;
 
@@ -585,6 +676,65 @@ internal static class NativeBridge
     internal static void SetFrameIndex(ulong frame)
     {
         if (IsLoaded) _fnSetFrameIndex?.Invoke(frame);
+    }
+
+    internal static void SetFrameTime(float gameTime, float dt)
+    {
+        if (IsLoaded) _fnSetFrameTime?.Invoke(gameTime, dt);
+    }
+
+    internal static unsafe void SyncT3ArmsPlayers(IntPtr[] buffer, int count)
+    {
+        if (!IsLoaded || _fnSyncT3ArmsPlayers == null) return;
+        if (count <= 0 || buffer == null)
+        {
+            _fnSyncT3ArmsPlayers(IntPtr.Zero, 0);
+            return;
+        }
+        fixed (IntPtr* ptr = buffer)
+        {
+            _fnSyncT3ArmsPlayers((IntPtr)ptr, (uint)count);
+        }
+    }
+
+    internal static unsafe void McUploadCovers(NativeStaticCoverPoint[] covers, int count)
+    {
+        if (!IsLoaded || _fnMcUploadCovers == null) return;
+        if (count <= 0 || covers == null)
+        {
+            _fnMcUploadCovers(IntPtr.Zero, 0);
+            return;
+        }
+        fixed (NativeStaticCoverPoint* ptr = covers)
+        {
+            _fnMcUploadCovers((IntPtr)ptr, (uint)count);
+        }
+    }
+
+    internal static unsafe void McDispatchFrame(
+        NativeMcBotInput[] bots,
+        int botCount,
+        IntPtr[] humans,
+        int humanCount,
+        float gameTime,
+        float dt)
+    {
+        if (!IsLoaded || _fnMcDispatchFrame == null) return;
+        if (botCount <= 0 || bots == null) return;
+        fixed (NativeMcBotInput* bPtr = bots)
+        fixed (IntPtr* hPtr = humans)
+        {
+            _fnMcDispatchFrame((IntPtr)bPtr, (uint)botCount, humanCount > 0 ? (IntPtr)hPtr : IntPtr.Zero, (uint)Math.Max(0, humanCount), gameTime, dt);
+        }
+    }
+
+    internal static unsafe int McReadCoverTopK(NativeBotCoverTopK[] outBuf, int maxCount, ulong maxAgeFrames)
+    {
+        if (!IsLoaded || _fnMcReadCoverTopK == null || outBuf == null || maxCount <= 0) return 0;
+        fixed (NativeBotCoverTopK* ptr = outBuf)
+        {
+            return (int)_fnMcReadCoverTopK((IntPtr)ptr, (uint)maxCount, maxAgeFrames);
+        }
     }
 
     internal static void SetOpticActive(bool active)
@@ -753,5 +903,12 @@ internal static class NativeBridge
         double spinHit = spinTot > 0 ? s.V22SpinWakes * 100.0 / spinTot : 0.0;
         string stl = (ActiveFlags & BitV26JobQueueStealSpin) != 0 ? "0x7F" : "0x0A";
         return $"V2: Sync={syncPct:F0}% CC={s.P102CcRaySkipped} Phy={s.P105ExtHits + s.P105CcHits} | Spin={ModConfig.V25JobQueueSpinUs.Value}us/{stl}({spinHit:F0}%,{s.V26SpinTotalUs / 1000.0:F0}ms) | MXR={s.V25MetaXrSkipped} IK={s.V25SceneIkDirect} LtC={s.V25LightCacheHits}/{s.V25LightFastPasses} OLod={s.V25OpticLodSkipped}";
+    }
+
+    internal static string BuildV3HudStatusLine()
+    {
+        if (!IsLoaded || !ModConfig.IsV3Active) return string.Empty;
+        var s = GetStats();
+        return $"V3-MC: Kin={s.V30KinSteps}(Idle:{s.V30KinSkippedIdle}) ArmsSkip={s.V30ArmsLateSkipped} | Pool(W={ModConfig.V3BrainWorkerCount.Value} Pack={s.V30McPackUs}us Work={s.V30McWorkUs}us Cov={s.V30McCoverScored}) | Brain(N:{MultiCore.MultiCoreBrainCoordinator.CountBrainNear}/F:{MultiCore.MultiCoreBrainCoordinator.CountBrainFar}/B:{MultiCore.MultiCoreBrainCoordinator.CountBrainBoss}/S:{MultiCore.MultiCoreBrainCoordinator.CountBrainSain}) | Ray8C={MultiCore.AsyncBatchRaycastPool.TotalRaysScheduled}({MultiCore.AsyncBatchRaycastPool.LastBatchRayCount}/f)";
     }
 }

@@ -150,26 +150,32 @@ pub const MAX_ANIM_ENTRIES: usize = 256;
 #[derive(Clone, Copy)]
 pub struct AnimThrottleInput {
     pub animator_ptr: usize,
+    pub player_ptr: usize,
     pub speed_scale: f32,
     pub should_run: u8,
-    pub _pad: [u8; 3],
+    pub is_body: u8,
+    pub _pad: [u8; 2],
 }
 
 #[derive(Clone, Copy)]
 struct AnimThrottleEntry {
     animator_ptr: usize,
+    player_ptr: usize,
     graph_ptr: usize,
     speed_scale: f32,
     should_run: u8,
+    is_body: u8,
 }
 
 impl AnimThrottleEntry {
     const fn empty() -> Self {
         Self {
             animator_ptr: 0,
+            player_ptr: 0,
             graph_ptr: 0,
             speed_scale: 1.0,
             should_run: 1,
+            is_body: 0,
         }
     }
 }
@@ -252,9 +258,11 @@ pub unsafe fn sync_anim_table(inputs: *const AnimThrottleInput, count: usize) {
                 };
                 buf.entries[out_n] = AnimThrottleEntry {
                     animator_ptr: inp.animator_ptr,
+                    player_ptr: inp.player_ptr,
                     graph_ptr,
                     speed_scale: scale,
                     should_run: inp.should_run,
+                    is_body: inp.is_body,
                 };
                 out_n += 1;
             }
@@ -736,6 +744,9 @@ unsafe extern "C" fn detour_update_avatars(
             if let Some(e) = matched {
                 if e.should_run == 0 {
                     skipped_local += 1;
+                    if e.is_body != 0 && e.player_ptr >= 0x10000 {
+                        crate::mc_engine::mark_body_anim_skipped(e.player_ptr);
+                    }
                     continue;
                 }
                 stepped_local += 1;

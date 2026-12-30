@@ -208,6 +208,16 @@ internal static class ModConfig
     internal static ConfigEntry<bool> HeadlessFeedFarAiTables;
     internal static ConfigEntry<int> HeadlessStatsLogIntervalSec;
 
+    // 14. V3.0: True Multi-Core AI Refactor (Fuse: V3Enable=false -> 100% v2.6.3 behavior)
+    internal static ConfigEntry<bool> V3Enable;
+    internal static ConfigEntry<bool> V3KinematicLocomotion;
+    internal static ConfigEntry<int> V3T3BodyAnimStride;
+    internal static ConfigEntry<bool> V3FarArmsLateThrottle;
+    internal static ConfigEntry<bool> V3MultiCoreBrainPool;
+    internal static ConfigEntry<int> V3BrainWorkerCount;
+    internal static ConfigEntry<int> V3BrainIntervalMs;
+    internal static ConfigEntry<bool> V3AsyncBatchRaycast;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1aEnable.Value;
@@ -227,6 +237,9 @@ internal static class ModConfig
     internal static bool IsV2Active =>
         IsM4Active && M1Stage.Value >= M1StagePreset.V2_Full && V2Enable.Value;
 
+    internal static bool IsV3Active =>
+        IsV2Active && V3Enable.Value;
+
     internal static string ActiveM1SummaryTag()
     {
         if (!RuntimeActive.Value || M1Stage.Value == M1StagePreset.Off)
@@ -237,7 +250,7 @@ internal static class ModConfig
         string tag = M1Stage.Value.ToString();
         if (IsV2Active)
         {
-            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_RustV2";
+            tag += $"_W{BodyLod.AffinityTuner.CurrentJobWorkerCount}_{(IsV3Active ? "V3MC" : "RustV2")}";
             if (V2P101SyncCoalesce.Value) tag += "_P101Sync";
             if (V2P102CcGrounded.Value) tag += "_P102CC";
             if (V2P105PhysicsRust.Value) tag += "_P105Phy";
@@ -321,7 +334,14 @@ internal static class ModConfig
             "|gshd=", (int)V25GlobalShadowMode.Value,
             "|casc=", (int)V25ShadowCascadeMode.Value,
             "|lshd=", (int)V25LootShadowMode.Value,
-            "|hl=", Plugin.IsHeadlessModeActive ? "1" : "0");
+            "|hl=", Plugin.IsHeadlessModeActive ? "1" : "0",
+            "|v3=", V3Enable.Value ? "1" : "0",
+            "|kin=", V3KinematicLocomotion.Value ? "1" : "0",
+            "|t3s=", V3T3BodyAnimStride.Value,
+            "|arm=", V3FarArmsLateThrottle.Value ? "1" : "0",
+            "|mcb=", V3MultiCoreBrainPool.Value ? "1" : "0",
+            "|mcw=", V3BrainWorkerCount.Value,
+            "|ray=", V3AsyncBatchRaycast.Value ? "1" : "0");
 
         uint h = 2166136261u;
         for (int i = 0; i < sig.Length; i++)
@@ -1021,5 +1041,60 @@ internal static class ModConfig
             new ConfigDescription(
                 "无头端局内每隔 N 秒向 BepInEx/LogOutput.log 输出一行 Rust 遥测汇总（0=仅退局输出）",
                 new AcceptableValueRange<int>(0, 600)));
+
+        // === 14. V3.0: True Multi-Core AI Refactor ===
+        V3Enable = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3Enable",
+            true,
+            "v3.0-test 真多核重构总熔断开关（关闭即 100% 精确回退至 v2.6.3 行为）");
+
+        V3KinematicLocomotion = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3KinematicLocomotion",
+            true,
+            "v3.0 [bit 39 V3-KIN]: 解耦位移与骨骼动画！当 M4-U1 跳过 AI 的 BodyAnimator 帧时，由原生运动学代理直接驱动 MovementContext.ApplyMotion，彻底根治 Boss/PMC/Scav/SAIN 站桩与降速问题，且无需放行 15 名 PMC");
+
+        V3T3BodyAnimStride = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3T3BodyAnimStride",
+            16,
+            new ConfigDescription(
+                "v3.0 开启 V3KinematicLocomotion 后，T3 屏外不可见 AI 的 BodyAnimator 真休眠心跳步长（默认 16 ≈ 4~5Hz，远优于 v2.6 的 4；关闭 V3-KIN 时自动回退 M1b T3AnimatorStrideFrames）",
+                new AcceptableValueRange<int>(4, 60)));
+
+        V3FarArmsLateThrottle = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3FarArmsLateThrottle",
+            true,
+            "v3.0 [bit 40 V3-ARM]: 对 T3 屏外非交战 AI 的 Player.ArmsLateUpdate 启用 10Hz 精确累时步进（主角/联机真人/T0-T2 可见与交战 AI 100% 原版直通，直击 6.03% 主线程热点）");
+
+        V3MultiCoreBrainPool = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3MultiCoreBrainPool",
+            true,
+            "v3.0 [bit 41 V3-MCB]: 启用 Rust 常驻多核决策/空间工作线程池（原生偏移直读 3~16us 打包世界快照 + 静态掩体 SoA 两段式 Top-4 预评分 + 距离/避障/听觉事件环，大脑/身体 T 档彻底拆表，SAIN/Boss 零冲突）");
+
+        V3BrainWorkerCount = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3BrainWorkerCount",
+            2,
+            new ConfigDescription(
+                "v3.0 Rust 常驻大脑工作线程数（默认 2，与 8 个 Unity JobWorker 错开零超额订阅；大厅自动休眠 0% CPU）",
+                new AcceptableValueRange<int>(1, 6)));
+
+        V3BrainIntervalMs = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3BrainIntervalMs",
+            50,
+            new ConfigDescription(
+                "v3.0 远距大脑多核池攒批节拍 (ms)（默认 50ms = 20Hz，摊薄跨线程唤醒开销）",
+                new AcceptableValueRange<int>(0, 250)));
+
+        V3AsyncBatchRaycast = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3AsyncBatchRaycast",
+            true,
+            "v3.0 启用 8 核 Unity Job System 异步批量射线池（RaycastCommand.ScheduleBatch，持久化双缓冲零 invoke 指针，与 Rust 掩体 Top-4 协同做两段式 PhysX 验证）");
     }
 }

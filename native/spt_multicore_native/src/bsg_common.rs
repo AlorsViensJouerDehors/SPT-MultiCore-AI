@@ -16,7 +16,7 @@ pub const PLAYER_OFF_IS_YOUR_PLAYER: usize = 0x0CA1; // bool <IsYourPlayer> (1 o
 
 // ==================== Common Value Types ====================
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,
@@ -161,6 +161,11 @@ pub fn init_timing() {
 #[inline(always)]
 pub fn qpc_ticks_per_ms() -> i64 {
     QPC_TICKS_PER_MS.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub fn qpc_ticks_per_us() -> i64 {
+    QPC_TICKS_PER_US.load(Ordering::Relaxed)
 }
 
 #[inline(always)]

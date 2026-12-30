@@ -116,6 +116,15 @@ internal static class ProfilerHud
                 sb.AppendLine(NativeBridge.BuildV2HudStatusLine());
                 lines++;
             }
+            if (ModConfig.IsV3Active)
+            {
+                string v3Line = NativeBridge.BuildV3HudStatusLine();
+                if (!string.IsNullOrEmpty(v3Line))
+                {
+                    sb.AppendLine(v3Line);
+                    lines++;
+                }
+            }
             if (snap.HookTier != ProfilerHookTier.Off && snap.AttachedHooks > 0)
             {
                 string baseStr = snap.HasSceneBaseline ? $"Base {snap.BaselineNoAiMs:F1}ms, Res={snap.ResidualUnhookedMs:F2}ms" : "NoSceneBase";

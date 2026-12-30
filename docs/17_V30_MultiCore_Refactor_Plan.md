@@ -54,4 +54,14 @@
 ### Phase 3：核预算统筹、可观测性与熔断验收
 - 核预算协调（Unity JobWorkers 与 Rust Brain Workers 合理配额，零自旋偷核）；
 - 新增 `14. V3.0 (True Multi-Core AI)` 独立熔断配置组（`V3Enable = false` 即 100% 回退 v2.6.3）；
-- F6 HUD、F8 报告 v3、退局日志完整展示 `KinSteps`、`ArmsSkip`、`McPackUs`、`McWorkUs`、`CoverTopK`、`BatchRays`，全量 `cargo test` + `dotnet build -c Release` 自动部署验收。
+- F6 HUD、F8 报告 v3、退局日志完整展示 `KinSteps`、`KinDeferred`、`ArmsSkip`、`McPackUs`、`McWorkUs`、`CoverTopK`、`BatchRays`，全量 `cargo test` + `dotnet build -c Release` 自动部署验收。
+
+---
+
+## 4. `v3.1` 后续路线图（明日再战）
+
+基于 `v3.0.0-test` 街区 35 AI WPR（`wpr_20261230_114100_streets_v3.0.0-test_baseline_report.md`）与社区实测反馈，下一轮重点攻克：
+1. **主相机 `LODGroupManager::CalculateLODs` 微移阈值缓存**：街区 10 万+ `LODGroup` 目前仍占主线程 `2.42%` + `WaitForJobGroup 3.08%` + Job Workers `11.40%`（Worker #1 热点），探索对主相机静止/微移帧做安全私有快照节流。
+2. **决策与掩体/射线深度消费接入**：将 `V3-MCB` 已产出的 Top-4 掩体评分与 `AsyncBatchRaycastPool` 8 核射线结果进一步接入 `CoverPointMaster` / `LookSensor`（结合社区 SAIN 5.0 实机日志与反馈打磨边界）。
+3. **Unity 6 原生 `NavWorld` / `NavQueryBuffer` 多核异步寻路 PoC**：验证运行期 icall 稳定性，将 `BotPathFinderCorePoints.FindPath` / `SamplePosition` 真正迁移至异步多线程寻路队列。
+4. **社区 `v3.0.0-test` 缺陷收敛**：收集森林/海关/街区 + SAIN/Fika 联机实测反馈，验证 `V3-KIN` 在斜坡/楼梯/开门/SAIN 下的全部边界并准备 `v3.0.0` 正式版。

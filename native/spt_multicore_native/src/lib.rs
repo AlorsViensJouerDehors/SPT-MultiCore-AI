@@ -143,6 +143,7 @@ pub struct NativeStatsSnapshot {
     pub v26_spin_total_us: u64,
     // v3.0 multi-core counters
     pub v30_kin_steps: u64,
+    pub v30_kin_deferred: u64,
     pub v30_kin_skipped_idle: u64,
     pub v30_arms_late_skipped: u64,
     pub v30_mc_dispatches: u64,
@@ -361,9 +362,10 @@ pub extern "C" fn m4_sync_t3_arms_players(ptrs: *const usize, count: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn m4_mc_configure(workers: u32, interval_ms: u32) {
+pub extern "C" fn m4_mc_configure(workers: u32, interval_ms: u32, t3_kin_stride: u32) {
     mc_engine::V30_BRAIN_WORKER_TARGET.store(workers.clamp(1, 6), Ordering::Relaxed);
     mc_engine::V30_BRAIN_STEP_INTERVAL_MS.store(interval_ms.clamp(0, 250), Ordering::Relaxed);
+    mc_engine::V30_T3_KIN_STRIDE.store(t3_kin_stride.clamp(1, 6), Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -635,6 +637,7 @@ pub extern "C" fn m4_reset_stats() {
     bsg_lod_visual::STAT_V25_VISUAL_SKIPPED.store(0, Ordering::Relaxed);
     bsg_lod_visual::STAT_V25_PROP_SKIPPED.store(0, Ordering::Relaxed);
     mc_engine::STAT_V30_KIN_STEPS.store(0, Ordering::Relaxed);
+    mc_engine::STAT_V30_KIN_DEFERRED.store(0, Ordering::Relaxed);
     mc_engine::STAT_V30_KIN_SKIPPED_IDLE.store(0, Ordering::Relaxed);
     bsg_physics::STAT_V30_ARMS_LATE_SKIPPED.store(0, Ordering::Relaxed);
     mc_engine::STAT_V30_MC_DISPATCHES.store(0, Ordering::Relaxed);
@@ -716,6 +719,7 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             v25_prop_skipped: bsg_lod_visual::STAT_V25_PROP_SKIPPED.load(Ordering::Relaxed),
             v26_spin_total_us: unity_hooks::STAT_V26_SPIN_TOTAL_US.load(Ordering::Relaxed),
             v30_kin_steps: mc_engine::STAT_V30_KIN_STEPS.load(Ordering::Relaxed),
+            v30_kin_deferred: mc_engine::STAT_V30_KIN_DEFERRED.load(Ordering::Relaxed),
             v30_kin_skipped_idle: mc_engine::STAT_V30_KIN_SKIPPED_IDLE.load(Ordering::Relaxed),
             v30_arms_late_skipped: bsg_physics::STAT_V30_ARMS_LATE_SKIPPED.load(Ordering::Relaxed),
             v30_mc_dispatches: mc_engine::STAT_V30_MC_DISPATCHES.load(Ordering::Relaxed),

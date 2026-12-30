@@ -56,6 +56,7 @@ pub static ENABLE_V30_KINEMATIC_PROXY: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V30_MC_BRAIN_POOL: AtomicBool = AtomicBool::new(false);
 pub static V30_BRAIN_WORKER_TARGET: AtomicU32 = AtomicU32::new(2);
 pub static V30_BRAIN_STEP_INTERVAL_MS: AtomicU32 = AtomicU32::new(50); // 20 Hz default for far bots
+pub static V30_T3_KIN_STRIDE: AtomicU32 = AtomicU32::new(3); // Staggered 3-frame dt-accumulated V3-KIN for T3 offscreen AI
 
 static CURRENT_GAME_TIME_BITS: AtomicU32 = AtomicU32::new(0);
 static CURRENT_FRAME_DT_BITS: AtomicU32 = AtomicU32::new(0);
@@ -63,6 +64,7 @@ static CURRENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 // ==================== Telemetry ====================
 pub static STAT_V30_KIN_STEPS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V30_KIN_DEFERRED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_KIN_SKIPPED_IDLE: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_MC_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_MC_PACK_US: AtomicU64 = AtomicU64::new(0);
@@ -335,6 +337,26 @@ static mut T3_ARMS_BUFS: [[usize; MAX_T3_ARMS_PLAYERS]; 2] = [[0; MAX_T3_ARMS_PL
 static mut T3_ARMS_COUNTS: [usize; 2] = [0, 0];
 static ACTIVE_T3_ARMS_BUF: AtomicUsize = AtomicUsize::new(0);
 
+// ==================== T3 Offscreen Staggered V3-KIN Accumulator Table ====================
+// Defers 2 out of 3 frames on completely invisible T3 bots with exact accumulated dt (clamped <= 0.065s),
+// preserving 100% real walking speed while cutting T3 SimpleCC.Move + PhysX SyncTransforms collider dirtying by ~66%!
+const KIN_ACCUM_SLOTS: usize = 256;
+#[derive(Clone, Copy)]
+struct KinAccumEntry {
+    player_ptr: usize,
+    accum_dt: f32,
+    last_frame: u64,
+}
+impl KinAccumEntry {
+    const EMPTY: Self = Self {
+        player_ptr: 0,
+        accum_dt: 0.0,
+        last_frame: 0,
+    };
+}
+static mut KIN_ACCUM_TABLE: [KinAccumEntry; KIN_ACCUM_SLOTS] =
+    [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
+
 pub unsafe fn sync_t3_arms_players(ptrs: *const usize, count: usize) {
     let next = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire) ^ 1;
     let clamped = count.min(MAX_T3_ARMS_PLAYERS);
@@ -572,23 +594,24 @@ fn wait_pool_idle() {
 // ==================== Pure-Math Multi-Core Worker Kernel ====================
 
 #[inline(always)]
-fn compute_kinematic_motion(b: &BotSnap, game_time: f32, fallback_dt: f32) -> (Vec3, f32, bool) {
+fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (Vec3, f32, bool) {
     if b.is_alive == 0 || b.in_mounted != 0 || b.freefall_time > 0.08 {
         return (Vec3::ZERO, 0.0, false);
     }
 
-    let dt = if b.last_dt.is_finite() && b.last_dt >= 0.0005 && b.last_dt <= 0.10 {
+    let dt = if override_dt.is_finite() && override_dt >= 0.0005 && override_dt <= 0.10 {
+        override_dt
+    } else if b.last_dt.is_finite() && b.last_dt >= 0.0005 && b.last_dt <= 0.10 {
         b.last_dt
-    } else if fallback_dt.is_finite() && fallback_dt >= 0.0005 && fallback_dt <= 0.10 {
-        fallback_dt
     } else {
         0.016
     };
 
     // Active move intent from Player._lastMovement (universal across Vanilla BotMover & SAIN!)
+    // Deadzone |dir| >= 0.10 (in_sq >= 0.01) filters stationary micro-jitter so idle bots don't dirty PhysX colliders.
     let recent_move = b.last_move_time > 0.001 && (game_time - b.last_move_time) <= 0.22;
     let in_sq = b.input_x * b.input_x + b.input_y * b.input_y;
-    if !recent_move || in_sq < 0.0004 {
+    if !recent_move || in_sq < 0.01 {
         return (Vec3::ZERO, dt, false);
     }
 
@@ -1116,13 +1139,14 @@ pub unsafe fn read_latest_cover_topk(out: *mut BotCoverTopK, max_count: usize, m
 
 // ==================== Bit 39: V3-KIN Decoupled Kinematic Locomotion Proxy ====================
 // Called directly from `unity_hooks::detour_update_avatars` on Main Thread at the exact moment
-// a bot's BodyAnimator is skipped (`should_run == 0 && is_body != 0`).
-// Writes exact slope-projected `(motion, dt)` into `MovementContext` `[+0x360..+0x370]` so the
-// immediately following `EFT.Player.LateUpdate` (which inlines `AnimatorStatesLateUpdate`) consumes
-// it via vanilla `DirectApplyMotion -> SimpleCC.Move -> BifacialTransform.set_position()`!
+// a bot's BodyAnimator is skipped (`should_run == 0 && is_body != 0`):
+//   - `body_kind == 1` (T2 visible): executes every skipped frame (stride=1) for smooth visible motion;
+//   - `body_kind == 2` (T3 offscreen): staggered every `V30_T3_KIN_STRIDE` frames (default 3) with exact
+//     accumulated `dt` (clamped <= 0.065s), preserving 100% real speed while cutting T3 SimpleCC.Move +
+//     PhysX SyncTransforms collider dirtying by ~66%!
 
 #[inline]
-pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize) {
+pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u8) {
     if !ENABLE_V30_KINEMATIC_PROXY.load(Ordering::Relaxed)
         || !IN_RAID.load(Ordering::Relaxed)
         || player_ptr < 0x10000
@@ -1147,18 +1171,77 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize) {
 
         let game_time = f32::from_bits(CURRENT_GAME_TIME_BITS.load(Ordering::Relaxed));
         let fallback_dt = f32::from_bits(CURRENT_FRAME_DT_BITS.load(Ordering::Relaxed));
+        let raw_last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
+        let frame_dt = if raw_last_dt.is_finite() && raw_last_dt >= 0.0005 && raw_last_dt <= 0.05 {
+            raw_last_dt
+        } else if fallback_dt.is_finite() && fallback_dt >= 0.0005 && fallback_dt <= 0.05 {
+            fallback_dt
+        } else {
+            0.016
+        };
+
+        let mut input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
+        let mut input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
+        let last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
+        if input_x * input_x + input_y * input_y < 0.0001 {
+            input_x = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
+            input_y = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
+        }
+
+        let recent_move = last_move_time > 0.001 && (game_time - last_move_time) <= 0.22;
+        let in_sq = input_x * input_x + input_y * input_y;
+        let slot = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
+        let acc = &mut KIN_ACCUM_TABLE[slot];
+        let frame = FRAME_INDEX.load(Ordering::Relaxed);
+
+        if !recent_move || in_sq < 0.01 {
+            if acc.player_ptr == player_ptr {
+                acc.accum_dt = 0.0;
+                acc.last_frame = frame;
+            }
+            STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        // T3 offscreen staggered dt-accumulation (default stride = 3 -> ~66% fewer DirectApplyMotion & SyncTransforms!)
+        let mut step_dt = frame_dt;
+        if body_kind == 2 {
+            let stride = (V30_T3_KIN_STRIDE.load(Ordering::Relaxed) as u64).clamp(1, 6);
+            if stride > 1 {
+                let phase = frame.wrapping_add((player_ptr >> 6) as u64) % stride;
+                if phase != 0 {
+                    let prev_accum = if acc.player_ptr == player_ptr && frame <= acc.last_frame.saturating_add(3) {
+                        acc.accum_dt
+                    } else {
+                        0.0
+                    };
+                    acc.player_ptr = player_ptr;
+                    acc.accum_dt = (prev_accum + frame_dt).min(0.065);
+                    acc.last_frame = frame;
+                    STAT_V30_KIN_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if acc.player_ptr == player_ptr && frame <= acc.last_frame.saturating_add(stride + 1) {
+                    step_dt = (acc.accum_dt + frame_dt).min(0.065);
+                }
+                acc.player_ptr = player_ptr;
+                acc.accum_dt = 0.0;
+                acc.last_frame = frame;
+            }
+        } else if acc.player_ptr == player_ptr && acc.accum_dt > 0.0 {
+            // Bot promoted from T3 -> T2: flush any pending accumulated dt immediately!
+            step_dt = (acc.accum_dt + frame_dt).min(0.065);
+            acc.accum_dt = 0.0;
+            acc.last_frame = frame;
+        }
 
         let mut b = BotSnap::EMPTY;
         b.player_ptr = player_ptr;
         b.mc_ptr = mc_ptr;
         b.is_alive = 1;
-        b.input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
-        b.input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
-        b.last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
-        if b.input_x * b.input_x + b.input_y * b.input_y < 0.0001 {
-            b.input_x = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
-            b.input_y = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
-        }
+        b.input_x = input_x;
+        b.input_y = input_y;
+        b.last_move_time = last_move_time;
         b.forward = *(mc.add(MC_OFF_REAL_FORWARD) as *const Vec3);
         b.surface_normal = *(mc.add(MC_OFF_SURFACE_NORMAL) as *const Vec3);
         b.char_speed = *(mc.add(MC_OFF_CHAR_SPEED) as *const f32);
@@ -1166,14 +1249,14 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize) {
         b.sprint_speed = *(mc.add(MC_OFF_SPRINT_SPEED) as *const f32);
         b.state_speed_limit = *(mc.add(MC_OFF_STATE_SPEED_LIM) as *const f32);
         b.pose_level = *(mc.add(MC_OFF_POSE_LEVEL) as *const f32);
-        b.last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
+        b.last_dt = step_dt;
         b.freefall_time = *(mc.add(MC_OFF_FREEFALL_TIME) as *const f32);
         b.is_sprint = *mc.add(MC_OFF_IS_SPRINT_BTN);
         b.is_prone = *mc.add(MC_OFF_IS_PRONE);
         b.is_grounded = *mc.add(MC_OFF_IS_GROUNDED);
         b.in_mounted = *mc.add(MC_OFF_IN_MOUNTED);
 
-        let (motion, dt, ok) = compute_kinematic_motion(&b, game_time, fallback_dt);
+        let (motion, dt, ok) = compute_kinematic_motion(&b, game_time, step_dt);
         if ok {
             *(mc.add(MC_OFF_SCHED_MOTION) as *mut Vec3) = motion;
             *(mc.add(MC_OFF_SCHED_DT) as *mut f32) = dt;
@@ -1204,6 +1287,7 @@ pub fn reset_raid_state() {
     LAST_DISPATCH_QPC.store(0, Ordering::Relaxed);
     clear_t3_arms_players();
     unsafe {
+        KIN_ACCUM_TABLE = [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
         INTENT_BUFS[0].count = 0;
         INTENT_BUFS[1].count = 0;
         SNAP_BUFS[0].bot_count = 0;
@@ -1261,6 +1345,20 @@ mod tests {
         assert!(ok_r);
         assert!((mr.x - 0.08).abs() < 1e-4);
         assert!(mr.z.abs() < 1e-4);
+
+        // Deadzone (< 0.10) -> ignored
+        b.input_x = 0.05;
+        b.input_y = 0.0;
+        let (_, _, ok_dead) = compute_kinematic_motion(&b, 10.05, 0.02);
+        assert!(!ok_dead);
+
+        // Accumulated 3-frame dt (0.06s) -> exact 3x distance (0.24m)
+        b.input_x = 0.0;
+        b.input_y = 1.0;
+        let (m3, dt3, ok3) = compute_kinematic_motion(&b, 10.05, 0.06);
+        assert!(ok3);
+        assert!((dt3 - 0.06).abs() < 1e-6);
+        assert!((m3.z - 0.24).abs() < 1e-4);
     }
 
     #[test]

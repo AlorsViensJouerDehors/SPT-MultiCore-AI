@@ -745,7 +745,7 @@ unsafe extern "C" fn detour_update_avatars(
                 if e.should_run == 0 {
                     skipped_local += 1;
                     if e.is_body != 0 && e.player_ptr >= 0x10000 {
-                        crate::mc_engine::apply_kinematic_for_skipped_player(e.player_ptr);
+                        crate::mc_engine::apply_kinematic_for_skipped_player(e.player_ptr, e.is_body);
                     }
                     continue;
                 }

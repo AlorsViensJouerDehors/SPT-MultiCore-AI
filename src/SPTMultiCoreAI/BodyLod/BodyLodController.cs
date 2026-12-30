@@ -1097,7 +1097,7 @@ internal static class BodyLodController
                         PlayerPtr = new IntPtr(st.PtrKey),
                         SpeedScale = speedScale,
                         ShouldRun = runNow ? (byte)1 : (byte)0,
-                        IsBody = 1
+                        IsBody = tier == BodyLodTier.T3_OffscreenOrOccluded ? (byte)2 : (byte)1
                     };
                 }
             }

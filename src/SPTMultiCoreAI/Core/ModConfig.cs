@@ -211,6 +211,7 @@ internal static class ModConfig
     // 14. V3.0: True Multi-Core AI Refactor (Fuse: V3Enable=false -> 100% v2.6.3 behavior)
     internal static ConfigEntry<bool> V3Enable;
     internal static ConfigEntry<bool> V3KinematicLocomotion;
+    internal static ConfigEntry<int> V3T3KinematicStride;
     internal static ConfigEntry<int> V3T3BodyAnimStride;
     internal static ConfigEntry<bool> V3FarArmsLateThrottle;
     internal static ConfigEntry<bool> V3MultiCoreBrainPool;
@@ -337,6 +338,7 @@ internal static class ModConfig
             "|hl=", Plugin.IsHeadlessModeActive ? "1" : "0",
             "|v3=", V3Enable.Value ? "1" : "0",
             "|kin=", V3KinematicLocomotion.Value ? "1" : "0",
+            "|ks=", V3T3KinematicStride.Value,
             "|t3s=", V3T3BodyAnimStride.Value,
             "|arm=", V3FarArmsLateThrottle.Value ? "1" : "0",
             "|mcb=", V3MultiCoreBrainPool.Value ? "1" : "0",
@@ -1054,6 +1056,14 @@ internal static class ModConfig
             "V3KinematicLocomotion",
             true,
             "v3.0 [bit 39 V3-KIN]: 解耦位移与骨骼动画！当 M4-U1 跳过 AI 的 BodyAnimator 帧时，由原生运动学代理直接驱动 MovementContext.ApplyMotion，彻底根治 Boss/PMC/Scav/SAIN 站桩与降速问题，且无需放行 15 名 PMC");
+
+        V3T3KinematicStride = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V3T3KinematicStride",
+            3,
+            new ConfigDescription(
+                "v3.0 T3 屏外不可见 AI 的 V3-KIN 错峰累时步长（默认 3 = 每 3 帧精确累时提交 1 次位移，钳制 <=0.065s 零穿墙、100% 真实移速，削减 66% SimpleCC.Move 与 PhysX SyncTransforms 标脏开销；T2 可见 AI 恒为 1 逐帧丝滑）",
+                new AcceptableValueRange<int>(1, 6)));
 
         V3T3BodyAnimStride = config.Bind(
             "14. V3.0 (True Multi-Core AI)",

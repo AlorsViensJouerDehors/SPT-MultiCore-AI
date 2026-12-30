@@ -162,6 +162,7 @@ internal struct NativeStatsSnapshot
     public ulong V26SpinTotalUs;
     // v3.0 multi-core counters
     public ulong V30KinSteps;
+    public ulong V30KinDeferred;
     public ulong V30KinSkippedIdle;
     public ulong V30ArmsLateSkipped;
     public ulong V30McDispatches;
@@ -307,7 +308,7 @@ internal static class NativeBridge
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void SetFrameTimeDelegate(float gameTime, float dt);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void McConfigureDelegate(uint workers, uint intervalMs);
+    private delegate void McConfigureDelegate(uint workers, uint intervalMs, uint t3KinStride);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void McDispatchDelegate(IntPtr bots, uint botCount, IntPtr humans, uint humanCount, float gameTime, float dt);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -571,9 +572,10 @@ internal static class NativeBridge
         uint spinUs = (uint)Math.Clamp(ModConfig.V25JobQueueSpinUs.Value, 0, 100);
         uint mcWorkers = (uint)Math.Clamp(ModConfig.V3BrainWorkerCount.Value, 1, 6);
         uint mcIntervalMs = (uint)Math.Clamp(ModConfig.V3BrainIntervalMs.Value, 0, 250);
+        uint t3KinStride = (uint)Math.Clamp(ModConfig.V3T3KinematicStride.Value, 1, 6);
         _fnSetBsgParams(hostilityMs, groundAgeMs);
         _fnSetSpinUs?.Invoke(spinUs);
-        _fnMcConfigure?.Invoke(mcWorkers, mcIntervalMs);
+        _fnMcConfigure?.Invoke(mcWorkers, mcIntervalMs, t3KinStride);
         _fnSetFlags(flags);
         ActiveFlags = flags;
 
@@ -909,6 +911,6 @@ internal static class NativeBridge
     {
         if (!IsLoaded || !ModConfig.IsV3Active) return string.Empty;
         var s = GetStats();
-        return $"V3-MC: Kin={s.V30KinSteps}(Idle:{s.V30KinSkippedIdle}) ArmsSkip={s.V30ArmsLateSkipped} | Pool(W={ModConfig.V3BrainWorkerCount.Value} Pack={s.V30McPackUs}us Work={s.V30McWorkUs}us Cov={s.V30McCoverScored}) | Brain(N:{MultiCore.MultiCoreBrainCoordinator.CountBrainNear}/F:{MultiCore.MultiCoreBrainCoordinator.CountBrainFar}/B:{MultiCore.MultiCoreBrainCoordinator.CountBrainBoss}/S:{MultiCore.MultiCoreBrainCoordinator.CountBrainSain}) | Ray8C={MultiCore.AsyncBatchRaycastPool.TotalRaysScheduled}({MultiCore.AsyncBatchRaycastPool.LastBatchRayCount}/f)";
+        return $"V3-MC: Kin={s.V30KinSteps}(Def:{s.V30KinDeferred}/Idle:{s.V30KinSkippedIdle}) ArmsSkip={s.V30ArmsLateSkipped} | Pool(W={ModConfig.V3BrainWorkerCount.Value} Pack={s.V30McPackUs}us Work={s.V30McWorkUs}us Cov={s.V30McCoverScored}) | Brain(N:{MultiCore.MultiCoreBrainCoordinator.CountBrainNear}/F:{MultiCore.MultiCoreBrainCoordinator.CountBrainFar}/B:{MultiCore.MultiCoreBrainCoordinator.CountBrainBoss}/S:{MultiCore.MultiCoreBrainCoordinator.CountBrainSain}) | Ray8C={MultiCore.AsyncBatchRaycastPool.TotalRaysScheduled}({MultiCore.AsyncBatchRaycastPool.LastBatchRayCount}/f)";
     }
 }

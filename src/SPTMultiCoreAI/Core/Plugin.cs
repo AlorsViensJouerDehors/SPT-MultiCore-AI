@@ -200,6 +200,7 @@ public class Plugin : BasePlugin
         ModConfig.V25OpticLodCache.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3Enable.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.V3KinematicLocomotion.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V3T3KinematicStride.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3T3BodyAnimStride.SettingChanged += OnStageOrRuntimeChanged;
         ModConfig.V3FarArmsLateThrottle.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3MultiCoreBrainPool.SettingChanged += OnNativeConfigChanged;

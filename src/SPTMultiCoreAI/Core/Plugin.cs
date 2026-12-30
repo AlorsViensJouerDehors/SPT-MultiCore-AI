@@ -25,7 +25,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "3.1.0";
+    public const string PluginVersion = "3.1.1";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -58,6 +58,7 @@ public class Plugin : BasePlugin
 
         // Initialize Rust native hooks (after SAIN/Fika due to SoftDependency, so any already-hooked prologue is cleanly yielded)
         NativeBridge.Initialize();
+        LogLegacyConfigHintsIfNeeded();
 
         // Minimal functional C# Harmony hooks (affinity guard + BodyLod/wakeup hooks; headless skips all rendering/camera/shadow/profiler hooks)
         AffinityTuner.Initialize(HarmonyInstance);
@@ -127,6 +128,10 @@ public class Plugin : BasePlugin
         {
             BodyLodController.RestoreAllTrackedToVanilla("NativeConfigChanged");
             NativeBridge.ApplyCurrentPolicy("NativeConfigChanged");
+            if (!IsHeadlessModeActive)
+            {
+                OpticCameraOptimizer.InvalidateCachedCameraPtrs();
+            }
             NativeBridge.ResetStats();
             HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
             ProfilerHud.ForceRefresh();
@@ -252,6 +257,20 @@ public class Plugin : BasePlugin
         ModConfig.V25ShadowIndoorScale.SettingChanged += OnShadowSettingChanged;
         ModConfig.V25LootShadowMode.SettingChanged += OnLootShadowSettingChanged;
         ModConfig.V25LootShadowMaxExtent.SettingChanged += OnLootShadowSettingChanged;
+    }
+
+    private static void LogLegacyConfigHintsIfNeeded()
+    {
+        if (ModConfig.RuntimeActive.Value && ModConfig.M1Stage.Value == M1StagePreset.V2_Full && ModConfig.V3Enable.Value)
+        {
+            LogSource.LogInfo(
+                "[Config Upgrade Hint] M1Stage is currently 'V2_Full' (from an older config). Switch M1Stage -> 'V3_Full' in F12 (or press Insert) to activate v3.1 V3-KIN, V3-ARM & MainCamera LOD Cache.");
+        }
+        if (ModConfig.V3MultiCoreBrainPool.Value || ModConfig.V3AsyncBatchRaycast.Value)
+        {
+            LogSource.LogInfo(
+                "[Config Upgrade Hint] V3MultiCoreBrainPool/V3AsyncBatchRaycast are enabled (from an older v3.0-test config); both default to false in v3.1 until v3.2 consumers are wired.");
+        }
     }
 
     private static void DetectRuntimeEnvironment()

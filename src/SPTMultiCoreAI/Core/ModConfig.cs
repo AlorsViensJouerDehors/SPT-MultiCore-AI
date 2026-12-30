@@ -220,7 +220,7 @@ internal static class ModConfig
     internal static ConfigEntry<int> V3BrainIntervalMs;
     internal static ConfigEntry<bool> V3AsyncBatchRaycast;
 
-    // 15. V3.1: Engine Wait-Reduction & Spatial Acceleration (independent fuses, default OFF until verified)
+    // 15. V3.1: Engine Wait-Reduction & Spatial Acceleration (active in V3_Full)
     internal static ConfigEntry<bool> V31MainLodCache;
     internal static ConfigEntry<float> V31MainLodMoveMeters;
     internal static ConfigEntry<int> V31MainLodMaxAgeMs;
@@ -1071,7 +1071,7 @@ internal static class ModConfig
             "V3T3KinematicStride",
             3,
             new ConfigDescription(
-                "v3.0 T3 屏外不可见 AI 的 V3-KIN 错峰累时步长（默认 3 = 每 3 帧精确累时提交 1 次位移，钳制 <=0.065s 零穿墙、100% 真实移速，削减 66% SimpleCC.Move 与 PhysX SyncTransforms 标脏开销；T2 可见 AI 恒为 1 逐帧丝滑）",
+                "v3.0 T3 屏外不可见 AI 的 V3-KIN 错峰累时步长（默认 3 = 每 3 帧精确累时提交 1 次位移，按步长自适应钳制 <=0.25s 经 SimpleCC 0.10m 子步扫掠零穿墙、100% 真实移速，削减 66% SimpleCC.Move 与 PhysX SyncTransforms 标脏开销；T2 可见 AI 恒为 1 逐帧丝滑）",
                 new AcceptableValueRange<int>(1, 6)));
 
         V3T3BodyAnimStride = config.Bind(

@@ -131,7 +131,7 @@ struct AudioPosEntry {
     native_tr: usize,
     pos: Vec3,
     last_qpc: i64,
-    is_static: bool,
+    still_streak: u8,
 }
 impl AudioPosEntry {
     const fn empty() -> Self {
@@ -141,7 +141,7 @@ impl AudioPosEntry {
             native_tr: 0,
             pos: Vec3::ZERO,
             last_qpc: 0,
-            is_static: false,
+            still_streak: 0,
         }
     }
 }
@@ -285,10 +285,12 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
     } {
         unsafe {
             HOOK_AUDIO_CULL_POS = h;
-            // Dynamically resolve Component.get_transform from verified `call rel32` at GA!0x22328D0 + 0x1B
-            let call_site = (ga_base + RVA_AUDIO_CULL_GET_POS + 0x1B) as *const u8;
-            if *call_site == 0xE8 {
-                let rel = core::ptr::read_unaligned(call_site.add(1) as *const i32) as isize;
+            // Dynamically resolve Component.get_transform after verifying full 6B pattern at GA!0x22328D0 + 0x16:
+            // `33 D2 49 8B C8 E8` (`xor edx, edx; mov rcx, r8; call rel32`)
+            const SIG_CALL_GET_TR: [u8; 6] = [0x33, 0xD2, 0x49, 0x8B, 0xC8, 0xE8];
+            let pat = core::slice::from_raw_parts((ga_base + RVA_AUDIO_CULL_GET_POS + 0x16) as *const u8, 6);
+            if pat == SIG_CALL_GET_TR {
+                let rel = core::ptr::read_unaligned((ga_base + RVA_AUDIO_CULL_GET_POS + 0x1C) as *const i32) as isize;
                 let next_ip = (ga_base + RVA_AUDIO_CULL_GET_POS + 0x20) as isize;
                 FN_COMP_GET_TRANSFORM = next_ip.wrapping_add(rel) as usize;
             }
@@ -597,7 +599,9 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
         let same_obj = entry.src_ptr == src as usize && entry.native_ptr == native_ptr;
         if same_obj {
             let age = now.saturating_sub(entry.last_qpc);
-            let ttl_ms: i64 = if entry.is_static { 1000 } else { 250 };
+            // Require >= 3 consecutive stationary refreshes (>=750ms) before extending TTL to 1000ms
+            // so momentarily paused bots don't get frozen for 1.0-1.5s when resuming sprint!
+            let ttl_ms: i64 = if entry.still_streak >= 3 { 1000 } else { 250 };
             if age < ttl_ms * ticks_ms {
                 *ret_out = entry.pos;
                 STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
@@ -613,12 +617,18 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
         }
 
         let prev_pos = entry.pos;
-        let mut native_tr = if same_obj { entry.native_tr } else { 0 };
+        let prev_streak = if same_obj { entry.still_streak } else { 0 };
         let out = orig(ret_out, this, src, method);
         let new_pos = *out;
-        let is_static = same_obj && new_pos.dist_sq(prev_pos) < 0.0004;
+        let still_streak = if same_obj && new_pos.dist_sq(prev_pos) < 0.0004 {
+            prev_streak.saturating_add(1).min(3)
+        } else {
+            0
+        };
 
-        if native_tr == 0 && FN_COMP_GET_TRANSFORM >= 0x10000 {
+        // Re-resolve native Transform* on every miss refresh to stay immune even to double-ABA pointer reuse.
+        let mut native_tr = 0usize;
+        if FN_COMP_GET_TRANSFORM >= 0x10000 {
             let get_tr: CompGetTransformFn = core::mem::transmute(FN_COMP_GET_TRANSFORM);
             let managed_tr = get_tr(src, core::ptr::null());
             if (managed_tr as usize) >= 0x10000 {
@@ -635,7 +645,7 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
             native_tr,
             pos: new_pos,
             last_qpc: now,
-            is_static,
+            still_streak,
         };
         out
     }

@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v3.1.0`)
+# SPT-MultiCore-AI (`v3.1.1`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,15 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ---
 
-## What's New in `v3.1.0` (since `v2.6.3`)
+## What's New in `v3.1.1` (Hotfix over `v3.1.0`)
+
+- **Fixed P1-01 toggle silently disabling `bit 36` (`OpticLOD`) & `bit 42` (`MainLOD`)**: split `reset_p101_sync_state()` from camera pointer teardown so disabling `V2P101SyncCoalesce` never wipes `OPTIC_NATIVE_CAM_PTR` / `MAIN_NATIVE_CAM_PTR`, and invalidate cached C# camera pointers on `OnNativeConfigChanged`.
+- **Hardened `P1-03` (`AudioSourceCullingHandler.GetPosition`)**: requires 3 consecutive stationary samples (`>= 750 ms`) before extending static TTL to `1000 ms`, re-resolves `native_tr` on every miss refresh, and verifies the full 6-byte `call Component.get_transform` signature (`33 D2 49 8B C8 E8`).
+- **Hardened LOD snapshot key, animation buffer & CSR safety**: includes `lod_mgr` pointer in `CameraLodSnapshot`, switches `clear_player_anim_entry` to race-free back-buffer copy + `Release` flip, clamps CSR start index `s.min(covers.len())`, and logs upgrade hints for legacy `v2.x`/`v3.0-test` `.cfg` files.
+
+---
+
+## Highlights from `v3.1.0` (since `v2.6.3`)
 
 - **New Default Stage `V3_Full` (`Off → M1c_FullM1 → M4_v1 → V2_Full → V3_Full`)**:
   - `V3_Full` is now the default optimization stage; pressing `Insert` hot-switches cleanly down to `V2_Full` (exact `v2.6.3` behavior) or `Off` (vanilla) at any time in-raid.
@@ -86,7 +94,7 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ## Installation (Release Package)
 
-1. Download `SPT-MultiCore-AI-v3.1.0-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
+1. Download `SPT-MultiCore-AI-v3.1.1-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
 2. Extract the `BepInEx` folder directly into your **EFT root directory** (next to `EscapeFromTarkov.exe`);
 3. Verify the files are in place:
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

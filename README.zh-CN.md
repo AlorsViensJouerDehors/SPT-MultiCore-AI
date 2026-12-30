@@ -1,4 +1,4 @@
-# SPT-MultiCore-AI (`v3.1.0`)
+# SPT-MultiCore-AI (`v3.1.1`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,7 +11,15 @@
 
 ---
 
-## `v3.1.0` 更新亮点（对比 `v2.6.3`）
+## `v3.1.1` 热修更新（基于 `v3.1.0`）
+
+- **修复关闭 `V2P101SyncCoalesce` 时误清 `bit 36` / `bit 42` 相机指针**：将 `reset_p101_sync_state()` 与相机指针清理拆离，并在 `OnNativeConfigChanged` 同步失效 C# 相机指针缓存，杜绝 A/B 关 P1-01 后 `OpticLOD` 与 `MainLOD` 静默失效。
+- **加固 `P1-03` 音频缓存与 JobFence 避让**：要求连续 3 次静止（`≥ 750 ms`）才升级 `1000 ms` 静态 TTL（防止短暂停步的 Bot 起步后音频滞后），每次 miss 刷新同步重取 `native_tr` 防双 ABA，且启动动态解析 `Component.get_transform` 校验完整 6 字节指令签名（`33 D2 49 8B C8 E8`）。
+- **LOD 快照、双缓冲与老配置体验加固**：`CameraLodSnapshot` 键补入 `lod_mgr` 指针；`clear_player_anim_entry` 改为拷贝写入双缓冲备用页再 `Release` 翻转（彻底消除形式读写竞态）；CSR 网格切片增加下界钳制；启动时自动检测老版 `.cfg` 遗留的 `M1Stage = V2_Full` 或双池开启状态并输出明确升级提示。
+
+---
+
+## `v3.1.0` 核心特性回顾（对比 `v2.6.3`）
 
 - **全新默认档位 `V3_Full`（`Off → M1c_FullM1 → M4_v1 → V2_Full → V3_Full`）**：
   - 默认启用 `V3_Full`（全量 v3.0 + v3.1 优化）；局内按 `Insert` 可随时无损切回 `V2_Full`（100% 等价 `v2.6.3`）或 `Off`（原版）做一键 A/B 对照。
@@ -86,7 +94,7 @@
 
 ## 安装方式（社区发布包）
 
-1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v3.1.0-SPT5.0.0-EFT1.3.5.1.48982.zip`；
+1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v3.1.1-SPT5.0.0-EFT1.3.5.1.48982.zip`；
 2. 将压缩包内的 `BepInEx` 文件夹直接解压覆盖到 **EscapeFromTarkov.exe 所在的游戏根目录**；
 3. 确认以下文件就位：
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`

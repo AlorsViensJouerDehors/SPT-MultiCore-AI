@@ -446,8 +446,8 @@ fn score_top4_covers_spatial(
                     break;
                 }
                 if bkt.key == k {
-                    let s = bkt.start as usize;
-                    let e = (s + bkt.len as usize).min(covers.len());
+                    let s = (bkt.start as usize).min(covers.len());
+                    let e = s.saturating_add(bkt.len as usize).min(covers.len());
                     for c in &covers[s..e] {
                         let dx = c.pos.x - bot_pos.x;
                         let dy = c.pos.y - bot_pos.y;

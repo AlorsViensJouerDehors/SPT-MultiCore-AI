@@ -255,7 +255,8 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
     let p101 = bit(13);
     unity_hooks::ENABLE_P101_SYNC_COALESCE.store(p101, Ordering::SeqCst);
     if !p101 {
-        unity_hooks::reset_sync_state();
+        // Only reset P1-01 sync bookkeeping; NEVER wipe Optic/MainCamera LOD pointers!
+        unity_hooks::reset_p101_sync_state();
     }
 
     bsg_render::ENABLE_P401_FBBIK_FAR_SKIP.store(bit(14), Ordering::SeqCst);

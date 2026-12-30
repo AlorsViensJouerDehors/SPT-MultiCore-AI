@@ -284,25 +284,37 @@ pub unsafe fn clear_anim_table() {
     unsafe { sync_anim_table(core::ptr::null(), 0) };
 }
 
-/// 0-frame death/hit wakeup cleanup: neutralizes all M4-U1 entries for `player_ptr` in-place on Main Thread.
+/// 0-frame death/hit wakeup cleanup: publishes a filtered back-buffer copy excluding `player_ptr`
+/// (never mutates the live read buffer in-place, staying formally race-free with JobWorkers).
 pub fn clear_player_anim_entry(player_ptr: usize) {
     if player_ptr < 0x10000 {
         return;
     }
-    let idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
+    let cur_idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
     unsafe {
-        let buf = &mut ANIM_BUFS[idx];
-        for i in 0..buf.count {
-            let e = &mut buf.entries[i];
-            if e.player_ptr == player_ptr {
-                e.animator_ptr = 0;
-                e.player_ptr = 0;
-                e.graph_ptr = 0;
-                e.speed_scale = 1.0;
-                e.should_run = 1;
-                e.is_body = 0;
+        let src = &ANIM_BUFS[cur_idx];
+        let mut found = false;
+        for i in 0..src.count {
+            if src.entries[i].player_ptr == player_ptr {
+                found = true;
+                break;
             }
         }
+        if !found {
+            return;
+        }
+        let next_idx = cur_idx ^ 1;
+        let dst = &mut ANIM_BUFS[next_idx];
+        let mut out_n = 0usize;
+        for i in 0..src.count {
+            let e = src.entries[i];
+            if e.player_ptr != player_ptr {
+                dst.entries[out_n] = e;
+                out_n += 1;
+            }
+        }
+        dst.count = out_n;
+        ACTIVE_ANIM_BUF.store(next_idx, Ordering::Release);
     }
 }
 
@@ -334,11 +346,15 @@ pub fn invalidate_main_lod_cache() {
     MAIN_LOD_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-pub fn reset_sync_state() {
+pub fn reset_p101_sync_state() {
     FORCE_NEXT_IMPLICIT_SYNC.store(true, Ordering::Release);
     LAST_SYNC_FRAME.store(u64::MAX, Ordering::Relaxed);
     LAST_EXPLICIT_SYNC_FRAME.store(u64::MAX, Ordering::Relaxed);
     LAST_SYNC_QPC.store(0, Ordering::Relaxed);
+}
+
+pub fn reset_sync_state() {
+    reset_p101_sync_state();
     OPTIC_ACTIVE_NOW.store(false, Ordering::Relaxed);
     OPTIC_NATIVE_CAM_PTR.store(0, Ordering::Release);
     MAIN_NATIVE_CAM_PTR.store(0, Ordering::Release);
@@ -1595,6 +1611,7 @@ struct CameraLodSnapshot {
     valid: bool,
     epoch: u64,
     cam_ptr: usize,
+    lod_mgr_ptr: usize,
     lod_count: usize,
     lod_bias_bits: u32,
     max_lod: u32,
@@ -1613,6 +1630,7 @@ impl CameraLodSnapshot {
             valid: false,
             epoch: 0,
             cam_ptr: 0,
+            lod_mgr_ptr: 0,
             lod_count: 0,
             lod_bias_bits: 0,
             max_lod: 0,
@@ -1629,6 +1647,7 @@ impl CameraLodSnapshot {
     fn invalidate(&mut self) {
         self.valid = false;
         self.cam_ptr = 0;
+        self.lod_mgr_ptr = 0;
         self.lod_count = 0;
     }
 }
@@ -1727,6 +1746,7 @@ unsafe fn try_restore_lod_snapshot(
         if !snap.valid
             || snap.epoch != epoch
             || snap.cam_ptr != cam_ptr
+            || snap.lod_mgr_ptr != (lod_mgr as usize)
             || snap.lod_count != lod_count
             || snap.lod_bias_bits != lod_bias_bits
             || snap.max_lod != max_lod
@@ -1802,6 +1822,7 @@ unsafe fn capture_lod_snapshot(
         snap.valid = true;
         snap.epoch = epoch;
         snap.cam_ptr = cam_ptr;
+        snap.lod_mgr_ptr = lod_mgr as usize;
         snap.lod_count = lod_count;
         snap.lod_bias_bits = lod_bias_bits;
         snap.max_lod = max_lod;
@@ -2267,6 +2288,15 @@ mod tests {
             // NaN position: MUST miss safely!
             let main_nan = LodParameters { pos_x: f32::NAN, ..main_p };
             assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_nan, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+
+            // Different lod_mgr pointer with identical lod_count: MUST miss safely!
+            let other_mgr = fake_mgr;
+            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, other_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+
+            // Turning off P1-01 calls reset_p101_sync_state(): MUST NOT wipe Main/Optic camera pointers!
+            reset_p101_sync_state();
+            assert_eq!(MAIN_NATIVE_CAM_PTR.load(Ordering::Acquire), main_ptr);
+            assert_eq!(OPTIC_NATIVE_CAM_PTR.load(Ordering::Acquire), optic_ptr);
 
             set_main_camera_ptr(0);
             set_optic_camera_ptr(0);

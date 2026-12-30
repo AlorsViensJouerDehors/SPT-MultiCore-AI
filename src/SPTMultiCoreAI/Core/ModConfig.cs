@@ -24,7 +24,8 @@ public enum M1StagePreset
     Off = 0,
     M1c_FullM1 = 1,
     M4_v1 = 2,
-    V2_Full = 3
+    V2_Full = 3,
+    V3_Full = 4
 }
 
 public enum T3AnimatorThrottleMode
@@ -219,6 +220,11 @@ internal static class ModConfig
     internal static ConfigEntry<int> V3BrainIntervalMs;
     internal static ConfigEntry<bool> V3AsyncBatchRaycast;
 
+    // 15. V3.1: Engine Wait-Reduction & Spatial Acceleration (independent fuses, default OFF until verified)
+    internal static ConfigEntry<bool> V31MainLodCache;
+    internal static ConfigEntry<float> V31MainLodMoveMeters;
+    internal static ConfigEntry<int> V31MainLodMaxAgeMs;
+
     // Active stage helpers
     internal static bool IsM1aActive =>
         RuntimeActive.Value && M1Stage.Value >= M1StagePreset.M1c_FullM1 && M1aEnable.Value;
@@ -239,7 +245,7 @@ internal static class ModConfig
         IsM4Active && M1Stage.Value >= M1StagePreset.V2_Full && V2Enable.Value;
 
     internal static bool IsV3Active =>
-        IsV2Active && V3Enable.Value;
+        IsV2Active && M1Stage.Value >= M1StagePreset.V3_Full && V3Enable.Value;
 
     internal static string ActiveM1SummaryTag()
     {
@@ -343,7 +349,10 @@ internal static class ModConfig
             "|arm=", V3FarArmsLateThrottle.Value ? "1" : "0",
             "|mcb=", V3MultiCoreBrainPool.Value ? "1" : "0",
             "|mcw=", V3BrainWorkerCount.Value,
-            "|ray=", V3AsyncBatchRaycast.Value ? "1" : "0");
+            "|ray=", V3AsyncBatchRaycast.Value ? "1" : "0",
+            "|mlod=", V31MainLodCache.Value ? "1" : "0",
+            "|mlm=", V31MainLodMoveMeters.Value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
+            "|mla=", V31MainLodMaxAgeMs.Value);
 
         uint h = 2166136261u;
         for (int i = 0; i < sig.Length; i++)
@@ -368,8 +377,8 @@ internal static class ModConfig
         M1Stage = config.Bind(
             "1. General",
             "M1Stage",
-            M1StagePreset.V2_Full,
-            "优化阶段档位（默认 V2_Full：Rust v2.0 全量零副作用原版屎山接管 + M4 引擎底层优化 + 100% 满血 AI；局内按 Insert 在 Off -> M1c_FullM1 -> M4_v1 -> V2_Full 之间无损热切换）");
+            M1StagePreset.V3_Full,
+            "优化阶段档位（默认 V3_Full：全量 v3.1 多核/解耦运动学/主相机 LOD 快照 + v2.6 全部零副作用原生接管；局内按 Insert 在 Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> V3_Full 之间无损热切换，切至 V2_Full 即可 100% 精确对照 v2.6.3 行为）");
 
         ReportOutputDir = config.Bind(
             "1. General",
@@ -456,7 +465,7 @@ internal static class ModConfig
             "4. Hotkeys",
             "CycleM1StageKey",
             KeyCode.Insert,
-            "局内无损循环切换优化档位（Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> Off）");
+            "局内无损循环切换优化档位（Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> V3_Full -> Off）");
 
         ModifierKey = config.Bind(
             "4. Hotkeys",
@@ -1082,8 +1091,8 @@ internal static class ModConfig
         V3MultiCoreBrainPool = config.Bind(
             "14. V3.0 (True Multi-Core AI)",
             "V3MultiCoreBrainPool",
-            true,
-            "v3.0 [bit 41 V3-MCB]: 启用 Rust 常驻多核决策/空间工作线程池（原生偏移直读 3~16us 打包世界快照 + 静态掩体 SoA 两段式 Top-4 预评分 + 距离/避障/听觉事件环，大脑/身体 T 档彻底拆表，SAIN/Boss 零冲突）");
+            false,
+            "v3.0 [bit 41 V3-MCB・默认关闭待 v3.1 消费端接入]: 启用 Rust 常驻多核决策/空间工作线程池（原生偏移直读打包世界快照 + 静态掩体 SoA Top-4 预评分；v3.0 阶段尚未接入游戏消费端，默认关闭避免无收益空转）");
 
         V3BrainWorkerCount = config.Bind(
             "14. V3.0 (True Multi-Core AI)",
@@ -1104,7 +1113,30 @@ internal static class ModConfig
         V3AsyncBatchRaycast = config.Bind(
             "14. V3.0 (True Multi-Core AI)",
             "V3AsyncBatchRaycast",
+            false,
+            "v3.0 [默认关闭待 v3.1 消费端接入]: 启用 8 核 Unity Job System 异步批量射线池（RaycastCommand.ScheduleBatch 子切片派发；v3.0 阶段尚未接入游戏消费端，默认关闭避免无收益空转）");
+
+        // === 15. V3.1: Engine Wait-Reduction & Spatial Acceleration ===
+        V31MainLodCache = config.Bind(
+            "15. V3.1 (Engine & Spatial)",
+            "V31MainLodCache",
             true,
-            "v3.0 启用 8 核 Unity Job System 异步批量射线池（RaycastCommand.ScheduleBatch，持久化双缓冲零 invoke 指针，与 Rust 掩体 Top-4 协同做两段式 PhysX 验证）");
+            "v3.1 [bit 42 V3.1-MLD・V3_Full 默认开启]: 主相机 LODGroupManager::CalculateLODs 私有快照微移缓存（直击街区 5.50% 主线程 + 11.40% Worker 热点；严格比对 MainCamera 原生指针，绝不影响检视/倍镜/反射探针，FOV 变化与交叉淡入 0 帧刷新，局内 F12 可随时热切换）");
+
+        V31MainLodMoveMeters = config.Bind(
+            "15. V3.1 (Engine & Spatial)",
+            "V31MainLodMoveMeters",
+            0.50f,
+            new ConfigDescription(
+                "v3.1 主相机 LOD 缓存失效位移阈值 (m)（默认 0.50m：静态/架枪跳过 ~80%，奔跑稳定跳过 ~70% 且无可见跳变）",
+                new AcceptableValueRange<float>(0.05f, 1.50f)));
+
+        V31MainLodMaxAgeMs = config.Bind(
+            "15. V3.1 (Engine & Spatial)",
+            "V31MainLodMaxAgeMs",
+            66,
+            new ConfigDescription(
+                "v3.1 主相机 LOD 缓存最大复用时间 (ms)（默认 66ms ≈ 15Hz 保底刷新）",
+                new AcceptableValueRange<int>(16, 150)));
     }
 }

@@ -73,6 +73,25 @@ internal static class MultiCoreBrainCoordinator
         }
     }
 
+    internal static void OnConfigOrStageChanged()
+    {
+        // Rust reset_raid_state() clears STATIC_COVERS; always allow re-upload when enabled mid-raid.
+        _coversUploadedThisRaid = false;
+        _coverUploadRetryFrame = 0;
+        _coverPosLookup.Clear();
+        UploadedCoverCount = 0;
+        LastCoverTopKConsumed = 0;
+
+        if (RaidContext.IsInRaid && ModConfig.IsV3Active && ModConfig.V3AsyncBatchRaycast.Value && !Plugin.IsHeadlessModeActive)
+        {
+            AsyncBatchRaycastPool.InitializeForRaid();
+        }
+        else if (AsyncBatchRaycastPool.IsReady)
+        {
+            AsyncBatchRaycastPool.ShutdownAndDispose();
+        }
+    }
+
     /// <summary>
     /// Exact true Map Boss &amp; dedicated Boss Guard WildSpawnType whitelist.
     /// Strictly excludes `pmcBEAR(51)`, `pmcUSEC(52)`, `assault(1)`, `assaultGroup(19)`, `pmcBot(9)`, `exUsec(24)`
@@ -170,7 +189,7 @@ internal static class MultiCoreBrainCoordinator
 
     internal static void TryUploadStaticCoversOnce(BotOwner anyBot, int frameCounter)
     {
-        if (_coversUploadedThisRaid || anyBot == null || !NativeBridge.IsLoaded) return;
+        if (_coversUploadedThisRaid || Plugin.SainDetected || anyBot == null || !NativeBridge.IsLoaded) return;
         if (frameCounter < _coverUploadRetryFrame) return;
         _coverUploadRetryFrame = frameCounter + 60;
 
@@ -183,6 +202,7 @@ internal static class MultiCoreBrainCoordinator
             int count = Math.Min(points.Count, MaxStaticCovers);
             var arr = new NativeStaticCoverPoint[count];
             _coverPosLookup.Clear();
+            int validCount = 0;
 
             for (int i = 0; i < count; i++)
             {
@@ -191,7 +211,7 @@ internal static class MultiCoreBrainCoordinator
                 Vector3 pos = gp.Position;
                 Vector3 wall = gp.WallDirection;
                 int id = gp.Id;
-                arr[i] = new NativeStaticCoverPoint
+                arr[validCount++] = new NativeStaticCoverPoint
                 {
                     CoverId = id,
                     PosX = pos.x,
@@ -206,10 +226,12 @@ internal static class MultiCoreBrainCoordinator
                 _coverPosLookup[id] = pos;
             }
 
-            NativeBridge.McUploadCovers(arr, count);
-            UploadedCoverCount = count;
+            if (validCount <= 0) return;
+
+            if (!NativeBridge.McUploadCovers(arr, validCount)) return;
+            UploadedCoverCount = validCount;
             _coversUploadedThisRaid = true;
-            Plugin.LogSource.LogInfo($"[V3 McBrain] Uploaded {count} static AICoversData points to Rust multi-core SoA cover graph.");
+            Plugin.LogSource.LogInfo($"[V3 McBrain] Uploaded {validCount} static AICoversData points to Rust multi-core SoA cover graph.");
         }
         catch (Exception ex)
         {
@@ -251,8 +273,8 @@ internal static class MultiCoreBrainCoordinator
             AsyncBatchRaycastPool.CompletePreviousAndBeginFrame(frameCounter);
         }
 
-        // Dispatch persistent Rust worker pool (native offset packing in 3-16us!)
-        if (ModConfig.V3MultiCoreBrainPool.Value && botInputCount > 0)
+        // Dispatch persistent Rust worker pool (skip entirely under SAIN or when no FarMultiCore bots exist!)
+        if (ModConfig.V3MultiCoreBrainPool.Value && !Plugin.SainDetected && farCount > 0 && botInputCount > 0)
         {
             int clamped = Math.Min(botInputCount, MaxBots);
             NativeBridge.McDispatchFrame(inputs, clamped, humanPtrs, humanCount, gameTime, dt);

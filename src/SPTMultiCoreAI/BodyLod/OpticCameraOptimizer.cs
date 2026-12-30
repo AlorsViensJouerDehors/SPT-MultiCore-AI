@@ -26,6 +26,7 @@ internal static class OpticCameraOptimizer
     private static bool _callbacksAttached;
     private static bool _lastSentOpticActive;
     private static IntPtr _lastSentOpticNativePtr;
+    private static IntPtr _lastSentMainNativePtr;
     private static IntPtr _opticCamPtr;
     private static Camera.CameraCallback _preCullCallback;
     private static Camera.CameraCallback _postRenderCallback;
@@ -56,6 +57,7 @@ internal static class OpticCameraOptimizer
     {
         EnsureShadowRestored();
         SyncOpticCameraPtr(IntPtr.Zero);
+        SyncMainCameraPtr(IntPtr.Zero);
         if (_lastSentOpticActive)
         {
             _lastSentOpticActive = false;
@@ -79,6 +81,7 @@ internal static class OpticCameraOptimizer
     {
         EnsureShadowRestored();
         SyncOpticCameraPtr(IntPtr.Zero);
+        SyncMainCameraPtr(IntPtr.Zero);
         _opticCamPtr = IntPtr.Zero;
         ShadowReliefPasses = 0;
         if (_lastSentOpticActive)
@@ -88,12 +91,38 @@ internal static class OpticCameraOptimizer
         }
     }
 
+    internal static void InvalidateCachedCameraPtrs()
+    {
+        _lastSentOpticNativePtr = IntPtr.Zero;
+        _lastSentMainNativePtr = IntPtr.Zero;
+        _lastSentOpticActive = false;
+    }
+
     /// <summary>
     /// Called once per frame in RuntimeBehaviour.Update after DualFrustumExtractor updates.
     /// Zero allocations; only invokes Rust P/Invoke when optic active state or native Camera* actually changes.
     /// </summary>
     internal static void SyncFrameState(bool opticActiveNow)
     {
+        IntPtr nativeMainPtr = IntPtr.Zero;
+        try
+        {
+            var mainCam = CameraManager.Instance?.Camera;
+            if (mainCam != null && mainCam.Pointer != IntPtr.Zero && mainCam.enabled)
+            {
+                IntPtr cachedMain = Marshal.ReadIntPtr(mainCam.Pointer, 0x10);
+                if (cachedMain.ToInt64() >= 0x10000)
+                {
+                    nativeMainPtr = cachedMain;
+                }
+            }
+        }
+        catch
+        {
+            nativeMainPtr = IntPtr.Zero;
+        }
+        SyncMainCameraPtr(nativeMainPtr);
+
         IntPtr nativeOpticPtr = IntPtr.Zero;
         if (opticActiveNow)
         {
@@ -143,6 +172,15 @@ internal static class OpticCameraOptimizer
         {
             _lastSentOpticNativePtr = nativePtr;
             NativeBridge.SetOpticCameraPtr(nativePtr);
+        }
+    }
+
+    private static void SyncMainCameraPtr(IntPtr nativePtr)
+    {
+        if (nativePtr != _lastSentMainNativePtr)
+        {
+            _lastSentMainNativePtr = nativePtr;
+            NativeBridge.SetMainCameraPtr(nativePtr);
         }
     }
 

@@ -265,20 +265,16 @@ internal static unsafe class AsyncBatchRaycastPool
 
         try
         {
-            int minPerJob = cur.Count >= 32 ? 8 : Math.Max(1, cur.Count / 4);
-            // Zero mask & distance with valid unit direction on trailing unused slots so PhysX never warns
-            for (int i = cur.Count; i < MaxRaysPerBatch; i++)
-            {
-                cur.CmdPtr[i].Direction = new Vector3(0f, -1f, 0f);
-                cur.CmdPtr[i].Distance = 0f;
-                cur.CmdPtr[i].QueryParameters.LayerMask = 0;
-            }
-            cur.Handle = RaycastCommand.ScheduleBatch(cur.Commands, cur.Hits, minPerJob, default);
+            int count = cur.Count;
+            int minPerJob = count >= 32 ? 8 : Math.Max(1, (count + 3) / 4);
+            var cmdSlice = cur.Commands.GetSubArray(0, count);
+            var hitSlice = cur.Hits.GetSubArray(0, count);
+            cur.Handle = RaycastCommand.ScheduleBatch(cmdSlice, hitSlice, minPerJob, default);
             JobHandle.ScheduleBatchedJobs();
             cur.InFlight = true;
 
             TotalBatchesDispatched++;
-            TotalRaysScheduled += cur.Count;
+            TotalRaysScheduled += count;
             _writeSlot ^= 1;
         }
         catch (Exception ex)

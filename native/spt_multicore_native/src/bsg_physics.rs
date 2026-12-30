@@ -259,6 +259,7 @@ impl FoliageCacheEntry {
 static mut FOLIAGE_CACHE: [FoliageCacheEntry; FOLIAGE_SLOTS] = [FoliageCacheEntry::empty(); FOLIAGE_SLOTS];
 
 const ARMS_LATE_SLOTS: usize = 256;
+const ARMS_LATE_TOMBSTONE: usize = 1;
 #[derive(Clone, Copy)]
 struct ArmsLateAccumEntry {
     ptr: usize,
@@ -272,6 +273,75 @@ impl ArmsLateAccumEntry {
 }
 static mut ARMS_LATE_ACCUM: [ArmsLateAccumEntry; ARMS_LATE_SLOTS] =
     [ArmsLateAccumEntry::empty(); ARMS_LATE_SLOTS];
+
+#[inline]
+unsafe fn find_arms_slot_existing(ptr: usize) -> Option<usize> {
+    let start = ptr_slot(ptr, ARMS_LATE_SLOTS - 1);
+    unsafe {
+        for step in 0..ARMS_LATE_SLOTS {
+            let idx = (start + step) & (ARMS_LATE_SLOTS - 1);
+            let p = ARMS_LATE_ACCUM[idx].ptr;
+            if p == ptr {
+                return Some(idx);
+            }
+            if p == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+unsafe fn find_or_alloc_arms_slot(ptr: usize, now: i64, stale_ticks: i64) -> usize {
+    let start = ptr_slot(ptr, ARMS_LATE_SLOTS - 1);
+    let mut first_reusable: Option<usize> = None;
+    unsafe {
+        for step in 0..ARMS_LATE_SLOTS {
+            let idx = (start + step) & (ARMS_LATE_SLOTS - 1);
+            let e = &ARMS_LATE_ACCUM[idx];
+            if e.ptr == ptr {
+                return idx;
+            }
+            if e.ptr == 0 {
+                let target = first_reusable.unwrap_or(idx);
+                ARMS_LATE_ACCUM[target] = ArmsLateAccumEntry {
+                    ptr,
+                    last_flush_qpc: 0,
+                    accum_dt: 0.0,
+                };
+                return target;
+            }
+            if first_reusable.is_none()
+                && (e.ptr == ARMS_LATE_TOMBSTONE || now.saturating_sub(e.last_flush_qpc) > stale_ticks)
+            {
+                first_reusable = Some(idx);
+            }
+        }
+        let target = first_reusable.unwrap_or(start);
+        ARMS_LATE_ACCUM[target] = ArmsLateAccumEntry {
+            ptr,
+            last_flush_qpc: 0,
+            accum_dt: 0.0,
+        };
+        target
+    }
+}
+
+pub fn clear_player_arms_accum(ptr: usize) {
+    if ptr < 0x10000 {
+        return;
+    }
+    unsafe {
+        if let Some(slot) = find_arms_slot_existing(ptr) {
+            ARMS_LATE_ACCUM[slot] = ArmsLateAccumEntry {
+                ptr: ARMS_LATE_TOMBSTONE,
+                last_flush_qpc: 0,
+                accum_dt: 0.0,
+            };
+        }
+    }
+}
 
 // ==================== Install / Uninstall / Reset ====================
 
@@ -541,29 +611,34 @@ unsafe extern "C" fn detour_arms_late_update(player: *mut u8, dt: f32, method: *
     // MainPlayer, remote humans, T0/T1/T2 visible AI, and combat/shooting AI ALWAYS execute at 100% vanilla rate!
     if !is_main && ptr >= 0x10000 && ENABLE_V30_ARMS_LATE_THROTTLE.load(Ordering::Relaxed) && IN_RAID.load(Ordering::Relaxed) {
         unsafe {
-            let slot = ptr_slot(ptr, ARMS_LATE_SLOTS - 1);
-            let e = &mut ARMS_LATE_ACCUM[slot];
             if is_player_t3_arms_eligible(ptr) {
                 let now = now_qpc();
-                let interval = 100 * qpc_ticks_per_ms(); // 10 Hz
-                if e.ptr == ptr && (now - e.last_flush_qpc) < interval {
+                let ticks_ms = qpc_ticks_per_ms();
+                let interval = 100 * ticks_ms; // 10 Hz
+                let slot = find_or_alloc_arms_slot(ptr, now, 2000 * ticks_ms);
+                let e = &mut ARMS_LATE_ACCUM[slot];
+                if e.last_flush_qpc != 0 && now.saturating_sub(e.last_flush_qpc) < interval {
                     e.accum_dt = (e.accum_dt + dt).min(0.20);
                     STAT_V30_ARMS_LATE_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                let flush_dt = if e.ptr == ptr { (e.accum_dt + dt).min(0.20) } else { dt };
-                e.ptr = ptr;
+                let flush_dt = if e.last_flush_qpc != 0 { (e.accum_dt + dt).min(0.20) } else { dt };
                 e.last_flush_qpc = now;
                 e.accum_dt = 0.0;
                 orig(player, flush_dt, method);
                 return;
-            } else if e.ptr == ptr && e.accum_dt > 0.0 {
-                // 0-frame wakeup flush when bot leaves T3 or enters combat
-                let flush_dt = (e.accum_dt + dt).min(0.20);
+            } else if let Some(slot) = find_arms_slot_existing(ptr) {
+                let e = &mut ARMS_LATE_ACCUM[slot];
+                let pending = e.accum_dt;
+                e.ptr = ARMS_LATE_TOMBSTONE;
                 e.accum_dt = 0.0;
-                e.ptr = 0;
-                orig(player, flush_dt, method);
-                return;
+                e.last_flush_qpc = 0;
+                if pending > 0.0 {
+                    // 0-frame wakeup flush when bot leaves T3 or enters combat
+                    let flush_dt = (pending + dt).min(0.20);
+                    orig(player, flush_dt, method);
+                    return;
+                }
             }
         }
     }
@@ -1286,5 +1361,33 @@ mod tests {
         let (m_ext, r_ext) = compute_cooldown_recovery(14, cap, t0 + 500 * ticks_ms, r3, ticks_ms);
         assert_eq!(m_ext, 0.0);
         assert_eq!(r_ext, t0 + 1000 * ticks_ms);
+    }
+
+    #[test]
+    fn test_arms_late_open_addressing_collision_and_tombstone() {
+        unsafe {
+            reset_caches();
+            let p1: usize = 0x2000_0040;
+            let p2: usize = p1 + 0x10_0000; // Identical initial hash bucket
+            assert_eq!(ptr_slot(p1, ARMS_LATE_SLOTS - 1), ptr_slot(p2, ARMS_LATE_SLOTS - 1));
+
+            let s1 = find_or_alloc_arms_slot(p1, 1000, 20_000);
+            ARMS_LATE_ACCUM[s1].last_flush_qpc = 1000;
+            ARMS_LATE_ACCUM[s1].accum_dt = 0.05;
+
+            let s2 = find_or_alloc_arms_slot(p2, 1000, 20_000);
+            ARMS_LATE_ACCUM[s2].last_flush_qpc = 1000;
+            ARMS_LATE_ACCUM[s2].accum_dt = 0.08;
+
+            assert_ne!(s1, s2);
+            assert!((ARMS_LATE_ACCUM[s1].accum_dt - 0.05).abs() < 1e-6);
+            assert!((ARMS_LATE_ACCUM[s2].accum_dt - 0.08).abs() < 1e-6);
+
+            // Clearing p1 writes a tombstone, never breaking p2's probe chain!
+            clear_player_arms_accum(p1);
+            assert_eq!(find_arms_slot_existing(p1), None);
+            assert_eq!(find_arms_slot_existing(p2), Some(s2));
+            reset_caches();
+        }
     }
 }

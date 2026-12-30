@@ -1,17 +1,40 @@
-# SPT-MultiCore-AI (`v2.6.3`)
+# SPT-MultiCore-AI (`v3.1.0`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 A pure-runtime multi-core and single-thread frame-time optimization plugin for **Escape from Tarkov `1.3.5.1.48982` (Unity `6000.5.7f1` / IL2CPP) + SPT `5.0.0`**, built on BepInEx 6 IL2CPP (`.NET 10`) with a **zero-dependency Rust native companion DLL (`SPTMultiCoreAI_Native.dll`)**.
 
-- **Zero game-file modification**: all **39** native inline hooks / mid-stubs / atomic byte patches are guarded by startup byte-signature checks, support lossless in-raid hot-switching back to vanilla, and are fully restored on exit.
-- **100% immune to Windows ASLR / `.NET 10` virtual memory crowding (`v2.6.1`)**: features a split relay/trampoline fallback (`allocate_near_or_pe_cave`). Even when `.NET 10 CoreCLR` + `IL2CPP` reserve >100 GB around a relocated `GameAssembly.dll` leaving **`largest free block = 0 KB`**, it verifies and uses the all-zero page-alignment slack at the end of `GameAssembly.dll`'s executable section for 16B `FF 25` relays and places all trampolines/mid-stubs in regular 64-bit memory — guaranteeing **`39/39 hooks verified`**.
+- **Zero game-file modification**: all **43** native inline hooks / mid-stubs / atomic byte patches are guarded by startup byte-signature checks, support lossless in-raid hot-switching back to vanilla (`Off`) or pure `v2.6.3` (`V2_Full`), and are fully restored on exit.
+- **100% immune to Windows ASLR / `.NET 10` virtual memory crowding (`v2.6.1`)**: features a split relay/trampoline fallback (`allocate_near_or_pe_cave`). Even when `.NET 10 CoreCLR` + `IL2CPP` reserve >100 GB around a relocated `GameAssembly.dll` leaving **`largest free block = 0 KB`**, it verifies and uses the all-zero page-alignment slack at the end of `GameAssembly.dll`'s executable section for 16B `FF 25` relays and places all trampolines/mid-stubs in regular 64-bit memory — guaranteeing **`43/43 hooks verified`**.
 - **Full-strength, high-agility AI brains**: zero brain throttling, zero vision-raycast delay, zero friendly-fire/behavior castration, fully SAIN-compatible.
 - **Zero per-frame Harmony bridge tax**: in daily production mode (`HookTier=Off` + `HudMode=Hidden`), `VisualPass` / `PropUpdate` and all physics/AI/render/engine hot paths run in zero-bridge Rust native code, leaving only **2 rare-event Harmony hooks** (`ApplyShot`, `OnDead`) plus affinity & loot-spawn guards.
 
 ---
 
-## What's New in `v2.6.3` (since `v2.6.2`)
+## What's New in `v3.1.0` (since `v2.6.3`)
+
+- **New Default Stage `V3_Full` (`Off → M1c_FullM1 → M4_v1 → V2_Full → V3_Full`)**:
+  - `V3_Full` is now the default optimization stage; pressing `Insert` hot-switches cleanly down to `V2_Full` (exact `v2.6.3` behavior) or `Off` (vanilla) at any time in-raid.
+- **Decoupled Kinematic Locomotion Proxy (`bit 39: V3.0-KIN`) + T3 Staggered Stride-3 Accumulator**:
+  - Decouples AI movement from throttled `BodyAnimator` frames by injecting slope-projected analytic `(motion, dt)` directly into `MovementContext` inside `detour_update_avatars`, allowing T3 offscreen `BodyAnimator` heartbeat stride to scale to **`16`** while keeping Bosses/PMCs/Scavs moving smoothly at 1.0x speed.
+  - Uses tombstone open-addressing (0% hash collisions up to 256 bots), per-frame deduplication (eliminating Unity's 2x/frame `UpdateAvatars` double-counting), stride-scaled low-FPS `dt` caps, `is_finite()` NaN guards, `MC._player` back-pointer validation, and 0-frame hit/death table clearing (`m4_clear_player_anim_and_arms`).
+  - Staggered stride-3 T3 motion slashes Streets `Physics_Raycast_Sync` by **~50%** (`15.94% → 10.10%`), `SimpleCC.Move` by **62%**, and `SyncTransforms` wait inside `ArmsLateUpdate` by **76%**.
+- **T3 Offscreen Non-Combat `ArmsLateUpdate` 10 Hz Fast-Path (`bit 40: V3.0-ARM`)**:
+  - Delta-accumulated 10 Hz stepping strictly for T3 offscreen non-combat AI with open-addressed collision-free accumulator and 0-frame wakeup flush; MainPlayer, remote humans, visible T0–T2, and combat AI stay 100% vanilla. T2/T3 `ArmsAnimator` stride is separated from `V3T3BodyAnimStride` so visible weapon/reload animations remain at full speed.
+- **MainCamera `LODGroupManager::CalculateLODs` Private-Snapshot Micro-Move Cache (`bit 42: V3.1-MLD`, default ON in `V3_Full`)**:
+  - Reuses the verified `Camera::Cull` (`UP!0x144CAA0`) TLS guard and `CalculateLODs` (`UP!0x12E9490`) hook with an independent `MAIN_LOD_SNAP` buffer (`0.50 m` move threshold, `66 ms` max age, 0-frame refresh on FOV/zoom changes or active cross-fades; zero impact on `OpticCamera`, `WeaponPreview`, or reflection probes), cutting Streets 60k+ LODGroup job batches by **55%–80%**.
+- **`P1-03` `Transform::SyncJobFence` Avoidance (`bsg_ai_audio.rs`)**:
+  - Dynamically resolves `Component.get_transform` and checks Unity's native `TransformHierarchy + 0x68` `JobFence` before refreshing expired `AudioSourceCullingHandler.GetPosition` cache entries (deferring up to 1.5 s while busy) plus adaptive 1.0 s TTL for static environmental audio sources (eliminating the residual `1.09%` main-thread `SyncJobFence` stall on Streets).
+- **40m 2D CSR Spatial Grid + Clean Defaults for Brain/Raycast Pools (`bit 41`)**:
+  - Static cover scoring upgraded from O(N) full scan to a 40 m 2D CSR 3×3 neighborhood grid (**>10× faster**: `330 µs → 27 µs`), with `V3MultiCoreBrainPool` and `V3AsyncBatchRaycast` defaulting to `false` until gameplay consumers are wired in v3.2 (and `AsyncBatchRaycastPool` fixed to schedule exact `GetSubArray(0, count)` slices).
+
+### Measured `v3.1.0` Benchmarks (i7-11800H 8C/16T + RTX 3060 Laptop, `HookTier=Off`)
+- **Streets of Tarkov (`City_Scripts`, `39` active AI, `6,316` Lights)**: **`82.6 FPS` / `1% Low 68.1`** (`12.11 ms`, P99 `14.48 ms` — up from `64.1 / 47.0` with 35 AI in early `v3.0.0-test`, **`+18.5 FPS` / `+44.9% 1% Low`**).
+- **Customs (`custom_Scripts`, `24–25` active AI)**: **`88.4–92.9 FPS` / `1% Low 61.8`** (`10.77–11.31 ms`).
+
+---
+
+## Highlights from `v2.6.3` (still included in `V2_Full` & `V3_Full`)
 
 - **Fixed black 3D preview models when inspecting armor plates, magazines, or multiple armor windows in-raid (`bit 35` rewrite)**:
   - Root cause verified in `UnityPlayer.dll`: the old same-frame `ACTIVE_LIGHT_SLOTS` cross-camera cache only invalidated on `(frame, end_r12, dense_cnt)`, missing same-frame `Light.intensity` (`0 -> >0`) ramps and ABA light toggles from `WeaponPreview` / `CullingLightObject`.
@@ -63,15 +86,15 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 ## Installation (Release Package)
 
-1. Download `SPT-MultiCore-AI-v2.6.3-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
+1. Download `SPT-MultiCore-AI-v3.1.0-SPT5.0.0-EFT1.3.5.1.48982.zip` from Releases;
 2. Extract the `BepInEx` folder directly into your **EFT root directory** (next to `EscapeFromTarkov.exe`);
 3. Verify the files are in place:
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI_Native.dll`
    - (Optional PDB symbols for WPR profiling: `SPTMultiCoreAI.pdb`, `SPTMultiCoreAI_Native.pdb`)
-4. Launch the game — `V2_Full` zero-visual-loss optimization is active by default.
+4. Launch the game — `V3_Full` zero-visual-loss optimization is active by default (`43/43 hooks verified`).
 
-> **Upgrading from `v2.5.x`**: open `F12` (ConfigurationManager) or edit `BepInEx\config\com.spt.multicoreai.cfg` to ensure `V25JobQueueSpinUs = 0`, `V26JobQueueStealSpinPatch = false`, and `M4G1cHostilityIntervalMs = 1000` so old saved values don't override the new `v2.6.1` defaults.
+> **Upgrading from `v2.x` or `v3.0.0-test`**: open `F12` (ConfigurationManager) or edit `BepInEx\config\com.spt.multicoreai.cfg` to set `M1Stage = V3_Full`, `V3MultiCoreBrainPool = false`, `V3AsyncBatchRaycast = false`, `V31MainLodCache = true`, `V31MainLodMoveMeters = 0.5`, and `V31MainLodMaxAgeMs = 66` (or delete the old `.cfg` to regenerate fresh `v3.1.0` defaults).
 
 ---
 
@@ -86,7 +109,7 @@ A pure-runtime multi-core and single-thread frame-time optimization plugin for *
 
 | Hotkey | Action |
 | :--- | :--- |
-| `Insert` | Lossless cycle: `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `Off` |
+| `Insert` | Lossless cycle: `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `V3_Full` → `Off` |
 | `F6` | Cycle HUD mode (`Hidden` default / `Compact` / `Detailed`) |
 | `F7` | Pause / resume plugin |
 | `F8` | Export Profiler Report v3 (Markdown + `profiler_history_v3.csv`) to `SPT-MultiCore-AI\logs\` |

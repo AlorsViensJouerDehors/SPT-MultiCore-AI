@@ -91,7 +91,7 @@ public class RuntimeBehaviour : MonoBehaviour
 
         if (!headless)
         {
-            ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M4/V2, F6:HUD", 6.0f);
+            ProfilerHud.NotifyToast($"Raid started | Stage={ModConfig.M1Stage.Value} ({AffinityTuner.StatusShort}) | Ins:Off/M1c/M4/V2/V3, F6:HUD", 6.0f);
         }
         else
         {
@@ -338,12 +338,13 @@ public class RuntimeBehaviour : MonoBehaviour
 
             if (Input.GetKeyDown(ModConfig.CycleM1StageKey.Value))
             {
-                // Clean lossless A/B cycle: Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> Off
+                // Clean lossless A/B cycle: Off -> M1c_FullM1 -> M4_v1 -> V2_Full -> V3_Full -> Off
                 M1StagePreset next = ModConfig.M1Stage.Value switch
                 {
                     M1StagePreset.Off => M1StagePreset.M1c_FullM1,
                     M1StagePreset.M1c_FullM1 => M1StagePreset.M4_v1,
                     M1StagePreset.M4_v1 => M1StagePreset.V2_Full,
+                    M1StagePreset.V2_Full => M1StagePreset.V3_Full,
                     _ => M1StagePreset.Off
                 };
 

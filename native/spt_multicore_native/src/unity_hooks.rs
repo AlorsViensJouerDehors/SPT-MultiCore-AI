@@ -88,12 +88,17 @@ pub static ENABLE_V26_JOBQUEUE_STEAL_SPIN: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V22_CULL_FLAGS_AVX2: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V25_LIGHT_CULL_OPT: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_V25_OPTIC_LOD_CACHE: AtomicBool = AtomicBool::new(false);
+pub static ENABLE_V31_MAIN_LOD_CACHE: AtomicBool = AtomicBool::new(false);
 pub static OPTIC_ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
-// Exact native UnityEngine::Camera* (`m_CachedPtr`) of PiP OpticCamera synced by OpticCameraOptimizer
-// (updated only on pointer/ADS transition; 0 P/Invoke calls/frame steady-state).
+// Exact native UnityEngine::Camera* (`m_CachedPtr`) of PiP OpticCamera & MainCamera synced by
+// OpticCameraOptimizer (updated only on pointer/ADS transition; 0 P/Invoke calls/frame steady-state).
 pub static OPTIC_NATIVE_CAM_PTR: AtomicUsize = AtomicUsize::new(0);
-// Monotonic invalidation epoch bumped whenever optic camera changes or raid resets.
+pub static MAIN_NATIVE_CAM_PTR: AtomicUsize = AtomicUsize::new(0);
+// Monotonic invalidation epochs bumped whenever camera pointer changes or raid resets.
 static OPTIC_LOD_EPOCH: AtomicU64 = AtomicU64::new(1);
+static MAIN_LOD_EPOCH: AtomicU64 = AtomicU64::new(1);
+pub static V31_MAIN_LOD_MOVE_SQ_BITS: AtomicU32 = AtomicU32::new(0.25f32.to_bits()); // default 0.50m (0.50^2)
+pub static V31_MAIN_LOD_MAX_AGE_MS: AtomicU32 = AtomicU32::new(66);                  // default 66ms (~15 Hz floor)
 pub static V25_SPIN_BUDGET_US: AtomicU32 = AtomicU32::new(0);
 
 // P1-01 boundary sync trigger (set by BallisticsTick, MainPlayer.ArmsLateUpdate, or new frame)
@@ -125,6 +130,9 @@ pub static STAT_V22_CULL_AVX2_SCANNED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_LIGHT_FAST_PASSES: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_LIGHT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_OPTIC_LOD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V31_MAIN_LOD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V31_MAIN_LOD_MISS_MOVE: AtomicU64 = AtomicU64::new(0);
+pub static STAT_V31_MAIN_LOD_MISS_FADE: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hook State ====================
 static mut UP_BASE: usize = 0;
@@ -276,11 +284,54 @@ pub unsafe fn clear_anim_table() {
     unsafe { sync_anim_table(core::ptr::null(), 0) };
 }
 
+/// 0-frame death/hit wakeup cleanup: neutralizes all M4-U1 entries for `player_ptr` in-place on Main Thread.
+pub fn clear_player_anim_entry(player_ptr: usize) {
+    if player_ptr < 0x10000 {
+        return;
+    }
+    let idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
+    unsafe {
+        let buf = &mut ANIM_BUFS[idx];
+        for i in 0..buf.count {
+            let e = &mut buf.entries[i];
+            if e.player_ptr == player_ptr {
+                e.animator_ptr = 0;
+                e.player_ptr = 0;
+                e.graph_ptr = 0;
+                e.speed_scale = 1.0;
+                e.should_run = 1;
+                e.is_body = 0;
+            }
+        }
+    }
+}
+
 pub fn set_optic_camera_ptr(cam_ptr: usize) {
     let prev = OPTIC_NATIVE_CAM_PTR.swap(cam_ptr, Ordering::AcqRel);
     if prev != cam_ptr {
         OPTIC_LOD_EPOCH.fetch_add(1, Ordering::Release);
     }
+}
+
+pub fn set_main_camera_ptr(cam_ptr: usize) {
+    let prev = MAIN_NATIVE_CAM_PTR.swap(cam_ptr, Ordering::AcqRel);
+    if prev != cam_ptr {
+        MAIN_LOD_EPOCH.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub fn set_main_lod_params(move_meters: f32, max_age_ms: u32) {
+    let m = if move_meters.is_finite() {
+        move_meters.clamp(0.05, 1.50)
+    } else {
+        0.50
+    };
+    V31_MAIN_LOD_MOVE_SQ_BITS.store((m * m).to_bits(), Ordering::Relaxed);
+    V31_MAIN_LOD_MAX_AGE_MS.store(max_age_ms.clamp(16, 150), Ordering::Relaxed);
+}
+
+pub fn invalidate_main_lod_cache() {
+    MAIN_LOD_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 pub fn reset_sync_state() {
@@ -290,9 +341,12 @@ pub fn reset_sync_state() {
     LAST_SYNC_QPC.store(0, Ordering::Relaxed);
     OPTIC_ACTIVE_NOW.store(false, Ordering::Relaxed);
     OPTIC_NATIVE_CAM_PTR.store(0, Ordering::Release);
+    MAIN_NATIVE_CAM_PTR.store(0, Ordering::Release);
     OPTIC_LOD_EPOCH.fetch_add(1, Ordering::Release);
+    MAIN_LOD_EPOCH.fetch_add(1, Ordering::Release);
     unsafe {
         reset_optic_lod_cache();
+        reset_main_lod_cache();
     }
 }
 
@@ -456,7 +510,8 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
         }
     }
     if lod_cam_ok && lod_entry_ok {
-        mask |= 1u64 << 36;
+        // Bit 36 (V2.5-OpticLOD) & Bit 42 (V3.1-MainLOD) share the exact same Camera::Cull + CalculateLODs hooks.
+        mask |= (1u64 << 36) | (1u64 << 42);
     }
 
     mask
@@ -587,9 +642,12 @@ pub unsafe fn uninstall_all() {
     ENABLE_V22_CULL_FLAGS_AVX2.store(false, Ordering::SeqCst);
     ENABLE_V25_LIGHT_CULL_OPT.store(false, Ordering::SeqCst);
     ENABLE_V25_OPTIC_LOD_CACHE.store(false, Ordering::SeqCst);
+    ENABLE_V31_MAIN_LOD_CACHE.store(false, Ordering::SeqCst);
     OPTIC_ACTIVE_NOW.store(false, Ordering::SeqCst);
     OPTIC_NATIVE_CAM_PTR.store(0, Ordering::SeqCst);
+    MAIN_NATIVE_CAM_PTR.store(0, Ordering::SeqCst);
     OPTIC_LOD_EPOCH.fetch_add(1, Ordering::SeqCst);
+    MAIN_LOD_EPOCH.fetch_add(1, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_JOBQUEUE_SPIN.set_active(false);
         let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(false);
@@ -604,6 +662,7 @@ pub unsafe fn uninstall_all() {
         HOOK_CULL_FLAGS_MID.uninstall();
         HOOK_LIGHT_CULL_MID.uninstall();
         reset_optic_lod_cache();
+        reset_main_lod_cache();
     }
 }
 
@@ -1528,11 +1587,14 @@ struct LodParameters {
 }
 
 const MAX_OPTIC_LOD_COUNT: usize = 262_144;
+const CAM_KIND_OTHER: u8 = 0;
+const CAM_KIND_OPTIC: u8 = 1;
+const CAM_KIND_MAIN: u8 = 2;
 
-struct OpticLodSnapshot {
+struct CameraLodSnapshot {
     valid: bool,
     epoch: u64,
-    optic_cam_ptr: usize,
+    cam_ptr: usize,
     lod_count: usize,
     lod_bias_bits: u32,
     max_lod: u32,
@@ -1545,12 +1607,12 @@ struct OpticLodSnapshot {
     fades: Vec<f32>,
 }
 
-impl OpticLodSnapshot {
+impl CameraLodSnapshot {
     const fn empty() -> Self {
         Self {
             valid: false,
             epoch: 0,
-            optic_cam_ptr: 0,
+            cam_ptr: 0,
             lod_count: 0,
             lod_bias_bits: 0,
             max_lod: 0,
@@ -1566,15 +1628,16 @@ impl OpticLodSnapshot {
 
     fn invalidate(&mut self) {
         self.valid = false;
-        self.optic_cam_ptr = 0;
+        self.cam_ptr = 0;
         self.lod_count = 0;
     }
 }
 
-static mut OPTIC_LOD_SNAP: OpticLodSnapshot = OpticLodSnapshot::empty();
+static mut OPTIC_LOD_SNAP: CameraLodSnapshot = CameraLodSnapshot::empty();
+static mut MAIN_LOD_SNAP: CameraLodSnapshot = CameraLodSnapshot::empty();
 
 thread_local! {
-    static TLS_CULLING_OPTIC_CAM: Cell<bool> = const { Cell::new(false) };
+    static TLS_CULLING_CAM_KIND: Cell<u8> = const { Cell::new(CAM_KIND_OTHER) };
 }
 
 unsafe fn reset_optic_lod_cache() {
@@ -1582,6 +1645,14 @@ unsafe fn reset_optic_lod_cache() {
         OPTIC_LOD_SNAP.invalidate();
         OPTIC_LOD_SNAP.masks.clear();
         OPTIC_LOD_SNAP.fades.clear();
+    }
+}
+
+unsafe fn reset_main_lod_cache() {
+    unsafe {
+        MAIN_LOD_SNAP.invalidate();
+        MAIN_LOD_SNAP.masks.clear();
+        MAIN_LOD_SNAP.fades.clear();
     }
 }
 
@@ -1594,32 +1665,54 @@ unsafe extern "C" fn detour_camera_cull(
     fire_pre_cull: u8,
 ) {
     let orig: CameraCullFn = unsafe { core::mem::transmute(HOOK_CAMERA_CULL.trampoline) };
-    let optic_ptr = OPTIC_NATIVE_CAM_PTR.load(Ordering::Relaxed);
-    let is_optic = optic_ptr != 0
-        && (cam as usize) == optic_ptr
-        && OPTIC_ACTIVE_NOW.load(Ordering::Relaxed)
-        && IN_RAID.load(Ordering::Relaxed);
+    let cam_ptr = cam as usize;
+    let kind = if IN_RAID.load(Ordering::Relaxed) && cam_ptr >= 0x10000 {
+        let optic_ptr = OPTIC_NATIVE_CAM_PTR.load(Ordering::Relaxed);
+        if optic_ptr != 0 && cam_ptr == optic_ptr && OPTIC_ACTIVE_NOW.load(Ordering::Relaxed) {
+            CAM_KIND_OPTIC
+        } else {
+            let main_ptr = MAIN_NATIVE_CAM_PTR.load(Ordering::Relaxed);
+            if main_ptr != 0 && cam_ptr == main_ptr {
+                CAM_KIND_MAIN
+            } else {
+                CAM_KIND_OTHER
+            }
+        }
+    } else {
+        CAM_KIND_OTHER
+    };
 
-    // Always push/restore on stack so nested Camera.Render() (e.g. WeaponPreview or sub-camera inside
-    // OpticCamera) temporarily clears TLS_CULLING_OPTIC_CAM and restores the outer state on return.
-    let prev = TLS_CULLING_OPTIC_CAM.replace(is_optic);
+    // Always push/restore on stack so nested Camera.Render() (e.g. WeaponPreview, shadow/sub-camera,
+    // or reflection probe inside MainCamera/OpticCamera) temporarily sets CAM_KIND_OTHER and restores outer state.
+    let prev = TLS_CULLING_CAM_KIND.replace(kind);
     unsafe { orig(cam, params, results, fire_pre_cull) };
-    TLS_CULLING_OPTIC_CAM.set(prev);
+    TLS_CULLING_CAM_KIND.set(prev);
 }
 
 type CalcLodsEntryFn = unsafe extern "C" fn(*mut u8, *const LodParameters, f32, *mut u8, *mut f32) -> u8;
 
 #[inline(always)]
-unsafe fn try_restore_optic_lod_snapshot(
+unsafe fn try_restore_lod_snapshot(
+    snap: &CameraLodSnapshot,
     lod_mgr: *const u8,
     p: &LodParameters,
     out_masks: *mut u8,
     out_fades: *mut f32,
-    optic_ptr: usize,
+    cam_ptr: usize,
     epoch: u64,
     now: i64,
+    max_dist_sq: f32,
+    max_age_ms: i64,
 ) -> bool {
-    if p.is_ortho != 0 || lod_mgr.is_null() || out_masks.is_null() || out_fades.is_null() {
+    if p.is_ortho != 0
+        || lod_mgr.is_null()
+        || out_masks.is_null()
+        || out_fades.is_null()
+        || !p.pos_x.is_finite()
+        || !p.pos_y.is_finite()
+        || !p.pos_z.is_finite()
+        || !p.fov.is_finite()
+    {
         return false;
     }
 
@@ -1631,10 +1724,9 @@ unsafe fn try_restore_optic_lod_snapshot(
         let lod_bias_bits = *(lod_mgr.add(0x28) as *const u32);
         let max_lod = *(lod_mgr.add(0x2C) as *const u32);
 
-        let snap = &OPTIC_LOD_SNAP;
         if !snap.valid
             || snap.epoch != epoch
-            || snap.optic_cam_ptr != optic_ptr
+            || snap.cam_ptr != cam_ptr
             || snap.lod_count != lod_count
             || snap.lod_bias_bits != lod_bias_bits
             || snap.max_lod != max_lod
@@ -1651,7 +1743,7 @@ unsafe fn try_restore_optic_lod_snapshot(
         let dfov = (p.fov - snap.fov).abs();
         let age = now.saturating_sub(snap.last_qpc);
 
-        if dfov >= 0.05 || dist_sq >= 0.25 || age >= 50 * qpc_ticks_per_ms() {
+        if !(dfov < 0.05) || !(dist_sq < max_dist_sq) || age >= max_age_ms * qpc_ticks_per_ms() {
             return false;
         }
 
@@ -1662,20 +1754,29 @@ unsafe fn try_restore_optic_lod_snapshot(
 }
 
 #[inline(always)]
-unsafe fn capture_optic_lod_snapshot(
+unsafe fn capture_lod_snapshot(
+    snap: &mut CameraLodSnapshot,
     lod_mgr: *const u8,
     p: &LodParameters,
     out_masks: *const u8,
     out_fades: *const f32,
-    optic_ptr: usize,
+    cam_ptr: usize,
     epoch: u64,
     now: i64,
     orig_ret: u8,
 ) {
     unsafe {
-        let snap = &mut OPTIC_LOD_SNAP;
         // If any LODGroup is actively cross-fading (orig_ret != 0), never freeze fades; invalidate snapshot.
-        if orig_ret != 0 || p.is_ortho != 0 || lod_mgr.is_null() || out_masks.is_null() || out_fades.is_null() {
+        if orig_ret != 0
+            || p.is_ortho != 0
+            || lod_mgr.is_null()
+            || out_masks.is_null()
+            || out_fades.is_null()
+            || !p.pos_x.is_finite()
+            || !p.pos_y.is_finite()
+            || !p.pos_z.is_finite()
+            || !p.fov.is_finite()
+        {
             snap.valid = false;
             return;
         }
@@ -1700,7 +1801,7 @@ unsafe fn capture_optic_lod_snapshot(
 
         snap.valid = true;
         snap.epoch = epoch;
-        snap.optic_cam_ptr = optic_ptr;
+        snap.cam_ptr = cam_ptr;
         snap.lod_count = lod_count;
         snap.lod_bias_bits = lod_bias_bits;
         snap.max_lod = max_lod;
@@ -1720,33 +1821,66 @@ unsafe extern "C" fn detour_calc_lods_entry(
     out_fades: *mut f32,
 ) -> u8 {
     let orig: CalcLodsEntryFn = unsafe { core::mem::transmute(HOOK_CALC_LODS_ENTRY.trampoline) };
-    if !ENABLE_V25_OPTIC_LOD_CACHE.load(Ordering::Relaxed)
-        || !IN_RAID.load(Ordering::Relaxed)
-        || !TLS_CULLING_OPTIC_CAM.get()
-        || !OPTIC_ACTIVE_NOW.load(Ordering::Relaxed)
-        || params.is_null()
-        || out_masks.is_null()
-        || out_fades.is_null()
-    {
+    if !IN_RAID.load(Ordering::Relaxed) || params.is_null() || out_masks.is_null() || out_fades.is_null() {
         return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
     }
 
-    let optic_ptr = OPTIC_NATIVE_CAM_PTR.load(Ordering::Acquire);
-    if optic_ptr == 0 {
-        return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
-    }
-
-    unsafe {
-        let p = *params;
-        let now = now_qpc();
-        let epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
-        if try_restore_optic_lod_snapshot(lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now) {
-            STAT_V25_OPTIC_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return 0;
+    match TLS_CULLING_CAM_KIND.get() {
+        CAM_KIND_OPTIC if ENABLE_V25_OPTIC_LOD_CACHE.load(Ordering::Relaxed) && OPTIC_ACTIVE_NOW.load(Ordering::Relaxed) => {
+            let optic_ptr = OPTIC_NATIVE_CAM_PTR.load(Ordering::Acquire);
+            if optic_ptr == 0 {
+                return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
+            }
+            unsafe {
+                let p = *params;
+                let now = now_qpc();
+                let epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
+                if try_restore_lod_snapshot(&OPTIC_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, 0.25, 50) {
+                    STAT_V25_OPTIC_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return 0;
+                }
+                let ret = orig(lod_mgr, params, fade_dt, out_masks, out_fades);
+                capture_lod_snapshot(&mut OPTIC_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, ret);
+                ret
+            }
         }
-        let ret = orig(lod_mgr, params, fade_dt, out_masks, out_fades);
-        capture_optic_lod_snapshot(lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, ret);
-        ret
+        CAM_KIND_MAIN if ENABLE_V31_MAIN_LOD_CACHE.load(Ordering::Relaxed) => {
+            let main_ptr = MAIN_NATIVE_CAM_PTR.load(Ordering::Acquire);
+            if main_ptr == 0 {
+                return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
+            }
+            unsafe {
+                let p = *params;
+                let now = now_qpc();
+                let epoch = MAIN_LOD_EPOCH.load(Ordering::Acquire);
+                let max_dist_sq = f32::from_bits(V31_MAIN_LOD_MOVE_SQ_BITS.load(Ordering::Relaxed));
+                let max_age_ms = V31_MAIN_LOD_MAX_AGE_MS.load(Ordering::Relaxed) as i64;
+                if try_restore_lod_snapshot(
+                    &MAIN_LOD_SNAP,
+                    lod_mgr,
+                    &p,
+                    out_masks,
+                    out_fades,
+                    main_ptr,
+                    epoch,
+                    now,
+                    max_dist_sq,
+                    max_age_ms,
+                ) {
+                    STAT_V31_MAIN_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return 0;
+                }
+                let ret = orig(lod_mgr, params, fade_dt, out_masks, out_fades);
+                if ret != 0 {
+                    STAT_V31_MAIN_LOD_MISS_FADE.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    STAT_V31_MAIN_LOD_MISS_MOVE.fetch_add(1, Ordering::Relaxed);
+                }
+                capture_lod_snapshot(&mut MAIN_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, main_ptr, epoch, now, ret);
+                ret
+            }
+        }
+        _ => unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) },
     }
 }
 
@@ -2018,15 +2152,15 @@ mod tests {
             let optic_p = LodParameters { is_ortho: 0, pos_x: 10.0, pos_y: 1.5, pos_z: 20.0, fov: 12.0, ortho_size: 0.0 };
 
             // Frame 1 (OpticCamera): cache miss -> orig writes OpticCamera's 12-deg LOD masks, snapshot captured.
-            assert!(!try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0
+            assert!(!try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0, 0.25, 50
             ));
             for i in 0..LOD_N {
                 shared_masks[i] = (i as u8) | 0x40;
                 shared_fades[i] = i as f32 * 0.25;
             }
-            capture_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0, 0
+            capture_lod_snapshot(
+                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0, 0
             );
 
             // Simulate MainCamera overwriting the EXACT SAME SceneHandle=0 shared buffer with 1x masks!
@@ -2034,8 +2168,8 @@ mod tests {
             shared_fades.fill(0.0);
 
             // Frame 2 (+16ms, OpticCamera): MUST hit snapshot AND restore OpticCamera's exact masks/fades!
-            assert!(try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 16 * tick_ms
+            assert!(try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 16 * tick_ms, 0.25, 50
             ));
             for i in 0..LOD_N {
                 assert_eq!(shared_masks[i], (i as u8) | 0x40);
@@ -2044,35 +2178,99 @@ mod tests {
 
             // Zoom change (FOV 12 -> 6): MUST miss in 0 frames!
             let zoomed_p = LodParameters { fov: 6.0, ..optic_p };
-            assert!(!try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &zoomed_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 20 * tick_ms
+            assert!(!try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &zoomed_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 20 * tick_ms, 0.25, 50
             ));
 
             // 55ms expiry: MUST miss!
-            assert!(!try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 55 * tick_ms
+            assert!(!try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 55 * tick_ms, 0.25, 50
             ));
 
             // Active cross-fade (orig_ret == 1): MUST invalidate snapshot so fades never freeze!
-            capture_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 60 * tick_ms, 1
+            capture_lod_snapshot(
+                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 60 * tick_ms, 1
             );
-            assert!(!try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 65 * tick_ms
+            assert!(!try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 65 * tick_ms, 0.25, 50
             ));
 
             // Optic camera pointer change bumps epoch & invalidates!
-            capture_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 70 * tick_ms, 0
+            capture_lod_snapshot(
+                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 70 * tick_ms, 0
             );
             set_optic_camera_ptr(0xDEAD_BFF0);
             let new_epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
             assert_ne!(new_epoch, epoch);
-            assert!(!try_restore_optic_lod_snapshot(
-                fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), 0xDEAD_BFF0, new_epoch, t0 + 75 * tick_ms
+            assert!(!try_restore_lod_snapshot(
+                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), 0xDEAD_BFF0, new_epoch, t0 + 75 * tick_ms, 0.25, 50
             ));
 
             set_optic_camera_ptr(0);
+            reset_optic_lod_cache();
+        }
+    }
+
+    #[test]
+    fn test_v31_main_lod_snapshot_isolation_and_thresholds() {
+        const LOD_N: usize = 32;
+        let mut fake_mgr = [0u8; 0x40];
+        let mut shared_masks = vec![0u8; LOD_N];
+        let mut shared_fades = vec![0.0f32; LOD_N];
+
+        unsafe {
+            *(fake_mgr.as_mut_ptr().add(0x18) as *mut usize) = LOD_N;
+            *(fake_mgr.as_mut_ptr().add(0x28) as *mut f32) = 2.0;
+            *(fake_mgr.as_mut_ptr().add(0x2C) as *mut u32) = 0;
+
+            reset_main_lod_cache();
+            reset_optic_lod_cache();
+            let main_ptr: usize = 0x1111_0000;
+            let optic_ptr: usize = 0x2222_0000;
+            set_main_camera_ptr(main_ptr);
+            set_optic_camera_ptr(optic_ptr);
+            set_main_lod_params(0.35, 50);
+
+            let m_epoch = MAIN_LOD_EPOCH.load(Ordering::Acquire);
+            let o_epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
+            let max_d2 = f32::from_bits(V31_MAIN_LOD_MOVE_SQ_BITS.load(Ordering::Relaxed));
+            let max_age = V31_MAIN_LOD_MAX_AGE_MS.load(Ordering::Relaxed) as i64;
+            let t0 = 5_000_000i64;
+            let tick_ms = qpc_ticks_per_ms();
+
+            let main_p = LodParameters { is_ortho: 0, pos_x: 100.0, pos_y: 2.0, pos_z: -50.0, fov: 65.0, ortho_size: 0.0 };
+            let optic_p = LodParameters { is_ortho: 0, pos_x: 100.0, pos_y: 2.0, pos_z: -50.0, fov: 12.0, ortho_size: 0.0 };
+
+            // Capture MainCamera snapshot
+            for i in 0..LOD_N {
+                shared_masks[i] = 0x01;
+                shared_fades[i] = 0.0;
+            }
+            capture_lod_snapshot(&mut MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_p, shared_masks.as_ptr(), shared_fades.as_ptr(), main_ptr, m_epoch, t0, 0);
+
+            // OpticCamera overwrites shared buffer AND captures its own snapshot
+            for i in 0..LOD_N {
+                shared_masks[i] = 0x04;
+                shared_fades[i] = 0.5;
+            }
+            capture_lod_snapshot(&mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, o_epoch, t0, 0);
+
+            // MainCamera micro-move 0.20m (< 0.35m) @ +16ms: MUST hit & restore MainCamera's 0x01 masks (never Optic's 0x04)!
+            let main_small_move = LodParameters { pos_x: 100.20, ..main_p };
+            assert!(try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+            assert!(shared_masks.iter().all(|&m| m == 0x01));
+
+            // MainCamera move 0.40m (>= 0.35m): MUST miss!
+            let main_big_move = LodParameters { pos_x: 100.40, ..main_p };
+            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_big_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+
+            // NaN position: MUST miss safely!
+            let main_nan = LodParameters { pos_x: f32::NAN, ..main_p };
+            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_nan, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+
+            set_main_camera_ptr(0);
+            set_optic_camera_ptr(0);
+            reset_main_lod_cache();
             reset_optic_lod_cache();
         }
     }

@@ -123,21 +123,52 @@ static mut HOSTILITY_CACHE: [HostilityCacheEntry; HOSTILITY_SLOTS] =
     [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
 static mut HOSTILITY_STAGGER: u32 = 0;
 
-const AUDIO_POS_SLOTS: usize = 1024;
+const AUDIO_POS_SLOTS: usize = 2048;
 #[derive(Clone, Copy)]
 struct AudioPosEntry {
     src_ptr: usize,
     native_ptr: usize,
+    native_tr: usize,
     pos: Vec3,
     last_qpc: i64,
+    is_static: bool,
 }
 impl AudioPosEntry {
     const fn empty() -> Self {
-        Self { src_ptr: 0, native_ptr: 0, pos: Vec3::ZERO, last_qpc: 0 }
+        Self {
+            src_ptr: 0,
+            native_ptr: 0,
+            native_tr: 0,
+            pos: Vec3::ZERO,
+            last_qpc: 0,
+            is_static: false,
+        }
     }
 }
 static mut AUDIO_POS_CACHE: [AudioPosEntry; AUDIO_POS_SLOTS] =
     [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
+static mut FN_COMP_GET_TRANSFORM: usize = 0;
+
+/// Verified directly from UnityPlayer.dll (`UP!0x1171BE0` -> `UP!0x1171C30 + 0x26`):
+/// `Transform::GetPosition` reads `access = *(Transform* + 0x50)`, `hierarchy = *(access)`,
+/// and checks `*(u64*)(hierarchy + 0x68) != 0` before calling `SyncJobFence` (`WaitForJobGroup`).
+#[inline(always)]
+unsafe fn is_transform_job_fence_busy(native_tr: usize) -> bool {
+    if native_tr < 0x10000 {
+        return false;
+    }
+    unsafe {
+        let access_ptr = *((native_tr + 0x50) as *const usize);
+        if access_ptr < 0x10000 {
+            return false;
+        }
+        let hierarchy = *(access_ptr as *const usize);
+        if hierarchy < 0x10000 {
+            return false;
+        }
+        *((hierarchy + 0x68) as *const u64) != 0
+    }
+}
 
 const BETTER_SRC_SLOTS: usize = 512;
 #[derive(Clone, Copy)]
@@ -252,7 +283,16 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
     if let Ok(h) = unsafe {
         InlineHook::install(slab, ga_base + RVA_AUDIO_CULL_GET_POS, detour_audio_cull_get_pos as *const () as usize, &SIG_AUDIO_CULL_GET_POS)
     } {
-        unsafe { HOOK_AUDIO_CULL_POS = h };
+        unsafe {
+            HOOK_AUDIO_CULL_POS = h;
+            // Dynamically resolve Component.get_transform from verified `call rel32` at GA!0x22328D0 + 0x1B
+            let call_site = (ga_base + RVA_AUDIO_CULL_GET_POS + 0x1B) as *const u8;
+            if *call_site == 0xE8 {
+                let rel = core::ptr::read_unaligned(call_site.add(1) as *const i32) as isize;
+                let next_ip = (ga_base + RVA_AUDIO_CULL_GET_POS + 0x20) as isize;
+                FN_COMP_GET_TRANSFORM = next_ip.wrapping_add(rel) as usize;
+            }
+        }
         mask |= 1u64 << 9;
     }
 
@@ -531,6 +571,7 @@ unsafe extern "C" fn detour_hostility_update(hostility: *mut u8, method_info: *c
 // Verified Win64 ABI: rcx = hidden *mut Vec3, rdx = this, r8 = AudioSource*, r9 = MethodInfo*; returns rcx.
 
 type AudioGetPosFn = unsafe extern "C" fn(*mut Vec3, *mut u8, *mut u8, *const u8) -> *mut Vec3;
+type CompGetTransformFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 
 unsafe extern "C" fn detour_audio_cull_get_pos(
     ret_out: *mut Vec3,
@@ -550,23 +591,51 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
         }
 
         let now = now_qpc();
+        let ticks_ms = qpc_ticks_per_ms();
         let slot = ptr_slot(src as usize, AUDIO_POS_SLOTS - 1);
         let entry = &mut AUDIO_POS_CACHE[slot];
-        if entry.src_ptr == src as usize
-            && entry.native_ptr == native_ptr
-            && (now - entry.last_qpc) < 250 * qpc_ticks_per_ms()
-        {
-            *ret_out = entry.pos;
-            STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
-            return ret_out;
+        let same_obj = entry.src_ptr == src as usize && entry.native_ptr == native_ptr;
+        if same_obj {
+            let age = now.saturating_sub(entry.last_qpc);
+            let ttl_ms: i64 = if entry.is_static { 1000 } else { 250 };
+            if age < ttl_ms * ticks_ms {
+                *ret_out = entry.pos;
+                STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
+                return ret_out;
+            }
+            // V3.1 Transform::SyncJobFence avoidance: if the TransformHierarchy JobFence (+0x68)
+            // is actively busy on a JobWorker, defer refresh up to 1500ms to avoid stalling Main Thread!
+            if age < 1500 * ticks_ms && is_transform_job_fence_busy(entry.native_tr) {
+                *ret_out = entry.pos;
+                STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
+                return ret_out;
+            }
         }
 
+        let prev_pos = entry.pos;
+        let mut native_tr = if same_obj { entry.native_tr } else { 0 };
         let out = orig(ret_out, this, src, method);
+        let new_pos = *out;
+        let is_static = same_obj && new_pos.dist_sq(prev_pos) < 0.0004;
+
+        if native_tr == 0 && FN_COMP_GET_TRANSFORM >= 0x10000 {
+            let get_tr: CompGetTransformFn = core::mem::transmute(FN_COMP_GET_TRANSFORM);
+            let managed_tr = get_tr(src, core::ptr::null());
+            if (managed_tr as usize) >= 0x10000 {
+                let tr_native = *(managed_tr.add(0x10) as *const usize);
+                if tr_native >= 0x10000 {
+                    native_tr = tr_native;
+                }
+            }
+        }
+
         *entry = AudioPosEntry {
             src_ptr: src as usize,
             native_ptr,
-            pos: *out,
+            native_tr,
+            pos: new_pos,
             last_qpc: now,
+            is_static,
         };
         out
     }
@@ -1158,5 +1227,37 @@ unsafe extern "C" fn detour_metaxr_acoustic_late(this: *mut u8, method: *const u
         entry.ptr = this as usize;
         entry.last_qpc = now;
         orig(this, method);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p103_transform_job_fence_probe() {
+        let mut fake_hierarchy = [0u8; 0x80];
+        let mut access_slot: usize = fake_hierarchy.as_mut_ptr() as usize;
+        let mut fake_transform = [0u8; 0x80];
+
+        unsafe {
+            // Null / low pointer safety
+            assert!(!is_transform_job_fence_busy(0));
+            assert!(!is_transform_job_fence_busy(0x1000));
+
+            // Transform* + 0x50 -> &access_slot -> fake_hierarchy; JobFence at +0x68
+            *(fake_transform.as_mut_ptr().add(0x50) as *mut usize) =
+                (&mut access_slot as *mut usize) as usize;
+            *(fake_hierarchy.as_mut_ptr().add(0x68) as *mut u64) = 0;
+            assert!(!is_transform_job_fence_busy(fake_transform.as_ptr() as usize));
+
+            // Active JobFence != 0 -> MUST detect busy!
+            *(fake_hierarchy.as_mut_ptr().add(0x68) as *mut u64) = 0x1234_5678;
+            assert!(is_transform_job_fence_busy(fake_transform.as_ptr() as usize));
+
+            // Null hierarchy slot -> fail-safe false
+            core::ptr::write_volatile(&mut access_slot, 0);
+            assert!(!is_transform_job_fence_busy(fake_transform.as_ptr() as usize));
+        }
     }
 }

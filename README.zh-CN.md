@@ -1,17 +1,40 @@
-# SPT-MultiCore-AI (`v2.6.3`)
+# SPT-MultiCore-AI (`v3.1.0`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 面向 **Escape from Tarkov `1.3.5.1.48982`（Unity `6000.5.7f1` / IL2CPP）+ SPT `5.0.0`** 的纯运行时 BepInEx 6 IL2CPP (`.NET 10`) + **零依赖 Rust 原生伴生 DLL (`SPTMultiCoreAI_Native.dll`)** 多核与单线程帧时间深度优化插件。
 
-- **零游戏核心文件修改**：全部 **39 项**原生 Inline Hook / Mid-Stub / 原子字节补丁均带启动字节签名校验，支持局内无损热切回原版，退出自动完整复原。
-- **100% 免疫 Windows ASLR / `.NET 10` 虚拟内存挤压（`v2.6.1`）**：新增双区分离中继回退（`allocate_near_or_pe_cave`）。即使在 `.NET 10 CoreCLR` + `IL2CPP` 预留超 100 GB、`GameAssembly.dll` 周围 **`largest free block = 0 KB`** 的极端环境下，也能自动校验并使用其可执行段尾部的全零页对齐余量存放 16B `FF 25` 中继，稳稳点亮 **`39/39 hooks verified`**。
+- **零游戏核心文件修改**：全部 **43 项**原生 Inline Hook / Mid-Stub / 原子字节补丁均带启动字节签名校验，支持局内无损热切回原版（`Off`）或纯净 `v2.6.3`（`V2_Full`），退出自动完整复原。
+- **100% 免疫 Windows ASLR / `.NET 10` 虚拟内存挤压（`v2.6.1`）**：新增双区分离中继回退（`allocate_near_or_pe_cave`）。即使在 `.NET 10 CoreCLR` + `IL2CPP` 预留超 100 GB、`GameAssembly.dll` 周围 **`largest free block = 0 KB`** 的极端环境下，也能自动校验并使用其可执行段尾部的全零页对齐余量存放 16B `FF 25` 中继，稳稳点亮 **`43/43 hooks verified`**。
 - **100% 满血高灵动 AI 大脑**：零大脑降频、零视觉射线延迟、零友伤/行为阉割，完整兼容 SAIN。
 - **零每帧 Harmony 过桥税**：日常生产态（`HookTier=Off` + `HudMode=Hidden`）下，`VisualPass` / `PropUpdate` 及全部物理/AI/渲染/引擎热路径均由零桥接 Rust 原生接管，全 Mod 仅保留 **2 个极罕见事件 Harmony 钩子**（`ApplyShot` 受击唤醒、`OnDead` 死亡还原）及亲和性/战利品生成守卫。
 
 ---
 
-## `v2.6.3` 更新亮点（对比 `v2.6.2`）
+## `v3.1.0` 更新亮点（对比 `v2.6.3`）
+
+- **全新默认档位 `V3_Full`（`Off → M1c_FullM1 → M4_v1 → V2_Full → V3_Full`）**：
+  - 默认启用 `V3_Full`（全量 v3.0 + v3.1 优化）；局内按 `Insert` 可随时无损切回 `V2_Full`（100% 等价 `v2.6.3`）或 `Off`（原版）做一键 A/B 对照。
+- **解耦运动学位移代理（`bit 39: V3.0-KIN`）+ T3 错峰 3 帧精确累时器**：
+  - 将 AI 位移与 `BodyAnimator` 彻底解耦：M4-U1 跳过躯干动画帧时，直接在 `detour_update_avatars` 同帧节点向 `MovementContext` 注入坡面投影运动学位移，使 T3 屏外 `BodyAnimator` 心跳步长可拉大至 **`16`**，同时保持 Boss/PMC/Scav 1.0x 真实移速。
+  - 全量加固：带墓碑的开放寻址无碰撞表、同帧双调用去重（根治 Unity 单帧两次 `UpdateAvatars` 导致的 dt 双计）、按步长缩放的低帧率 dt 钳制、`is_finite()` NaN 守卫、`MC._player` 反向指针校验、空表必清与受击/死亡 0 帧清表（`m4_clear_player_anim_and_arms`），且严格绑定 M4-U1 已安装/开启。
+  - 街区 WPR 实测将 `Physics_Raycast_Sync` 直接**腰斩**（`15.94% → 10.10%`，`-1.27 ms/帧`）、`SimpleCC.Move` 降耗 **62%**、`ArmsLateUpdate` 内部 `SyncTransforms` 等待降耗 **76%**。
+- **T3 屏外非交战 `ArmsLateUpdate` 10 Hz 精确累时（`bit 40: V3.0-ARM`）**：
+  - 仅对 T3 屏外非交战 AI 生效（主角、联机真人、T0–T2 可见与交战 AI 100% 原版直通），采用开放寻址无碰撞累时表与受击/进入视锥 0 帧冲刷；并将 T2/T3 `ArmsAnimator` 步长与 `V3T3BodyAnimStride` 彻底拆离，避免可见 AI 换弹/切枪慢放。
+- **主相机 `LODGroupManager::CalculateLODs` 私有快照微移缓存（`bit 42: V3.1-MLD`，`V3_Full` 默认开启）**：
+  - 零新增引擎 Hook，复用已验证的 `Camera::Cull`（`UP!0x144CAA0`）三态 TLS 守卫与 `CalculateLODs`（`UP!0x12E9490`），为主相机分配独立 `MAIN_LOD_SNAP` 私有快照（默认 `0.50 m` / `66 ms`，FOV 变化与交叉淡入 0 帧刷新，100% 隔离倍镜/检视相机/反射探针），将街区 6 万+ LODGroup 计算批次削减 **55%–80%**。
+- **`P1-03` 音频位置缓存防撞 `Transform::SyncJobFence` 升级**：
+  - 缓存扩至 2048 槽 + 静态环境音源 1000 ms 自适应 TTL + 过期前直读原生 `TransformHierarchy + 0x68` `JobFence`（遇 Worker 忙碌顺延至 1.5 s），消除街区 WPR 残余 `1.09%` 主线程栅栏等待。
+- **40 m 2D CSR 掩体空间网格 + 未消费池默认关闭（`bit 41`）**：
+  - 静态掩体 Top-4 评分升级为 40 m 2D CSR 3×3 邻格查询（实测 `330 µs → 27 µs`，**提速 >10 倍**）；`V3MultiCoreBrainPool` 与 `V3AsyncBatchRaycast` 默认关闭避免无消费空转（射线池同步修复为 `GetSubArray(0, count)` 子切片派发），待后续接入消费端后再开启。
+
+### `v3.1.0` 实测参考（i7-11800H 8C/16T + RTX 3060 Laptop，`HookTier=Off`）
+- **塔科夫街区（`City_Scripts`，`39` 全活跃 AI，`6,316` 盏灯）**：**`82.6 FPS` / `1% Low 68.1`**（`12.11 ms`，P99 `14.48 ms` —— 较早期 `v3.0.0-test` 35 AI `64.1 / 47.0` 提升 **`+18.5 FPS` / 1% Low `+44.9%`**）。
+- **海关（`custom_Scripts`，`24–25` 全活跃 AI）**：**`88.4–92.9 FPS` / `1% Low 61.8`**（`10.77–11.31 ms`）。
+
+---
+
+## `v2.6.3` 核心特性回顾（已完整保留在 `V2_Full` 与 `V3_Full`）
 
 - **根治局内检视防弹插板、弹匣及双开护甲窗口 3D 模型变黑（`bit 35` 重构）**：
   - `UnityPlayer.dll` 反汇编实锤：旧版同帧跨相机 `ACTIVE_LIGHT_SLOTS` 缓存仅凭 `(frame, end_r12, dense_cnt)` 判断失效，无法感知 `WeaponPreview` / `CullingLightObject` 在同帧修改灯光 `intensity`（`0 → >0`）或 ABA 开关灯（总数不变），导致预览光被漏掉、模型变纯黑。
@@ -63,15 +86,15 @@
 
 ## 安装方式（社区发布包）
 
-1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v2.6.3-SPT5.0.0-EFT1.3.5.1.48982.zip`；
+1. 下载最新 Release 压缩包 `SPT-MultiCore-AI-v3.1.0-SPT5.0.0-EFT1.3.5.1.48982.zip`；
 2. 将压缩包内的 `BepInEx` 文件夹直接解压覆盖到 **EscapeFromTarkov.exe 所在的游戏根目录**；
 3. 确认以下文件就位：
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI.dll`
    - `BepInEx\plugins\SPTMultiCoreAI\SPTMultiCoreAI_Native.dll`
    - （可选 WPR 符号文件：`SPTMultiCoreAI.pdb`、`SPTMultiCoreAI_Native.pdb`）
-4. 启动游戏即可生效，默认开启 `V2_Full` 全量零画质损失优化。
+4. 启动游戏即可生效，默认开启 `V3_Full` 全量零画质损失优化（日志显示 `43/43 hooks verified`）。
 
-> **旧版本升级提示**：若此前使用过 `v2.5.x`，建议在游戏内按 `F12`（或编辑 `BepInEx\config\com.spt.multicoreai.cfg`）确认 `V25JobQueueSpinUs = 0`、`V26JobQueueStealSpinPatch = false`、`M4G1cHostilityIntervalMs = 1000`，避免旧配置覆盖 `v2.6.1` 新默认值。
+> **旧版本升级提示**：若此前使用过 `v2.x` 或 `v3.0.0-test`，建议删除旧 `BepInEx\config\com.spt.multicoreai.cfg` 重建，或在 `F12` 中将 `M1Stage` 改为 `V3_Full`、关闭 `V3MultiCoreBrainPool`/`V3AsyncBatchRaycast`、并将 `V31MainLodCache = true`（`0.50 m` / `66 ms`）。
 
 ---
 
@@ -87,7 +110,7 @@
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `Insert` | 在 `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `Off` 之间无损实时热切 |
+| `Insert` | 在 `Off` → `M1c_FullM1` → `M4_v1` → `V2_Full` → `V3_Full` → `Off` 之间无损实时热切 |
 | `F6` | 循环切换 HUD 显示模式（默认 `Hidden` 零 IMGUI 开销；可切 `Compact` / `Detailed`） |
 | `F7` | 全局暂停 / 恢复插件 |
 | `F8` | 导出当前窗口性能报告 v3（Markdown + `profiler_history_v3.csv`）至 `SPT-MultiCore-AI\logs\` |

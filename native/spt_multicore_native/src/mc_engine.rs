@@ -4,8 +4,8 @@ use std::thread::{self, JoinHandle};
 
 use crate::bsg_common::{
     FRAME_INDEX, IN_RAID, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME, MC_OFF_IS_PRONE,
-    MC_OFF_POSE_LEVEL, MC_OFF_PREV_POS, PLAYER_OFF_MC, Vec3, is_ai_player, is_human_player,
-    now_qpc, qpc_ticks_per_us,
+    MC_OFF_PLAYER, MC_OFF_POSE_LEVEL, MC_OFF_PREV_POS, PLAYER_OFF_MC, Vec3, is_ai_player,
+    is_human_player, now_qpc, qpc_ticks_per_us,
 };
 use crate::hook::RelaySlab;
 
@@ -317,9 +317,183 @@ static ACTIVE_SNAP_BUF: AtomicUsize = AtomicUsize::new(0);
 static mut INTENT_BUFS: [IntentBuf; 2] = [IntentBuf::new(), IntentBuf::new()];
 static ACTIVE_INTENT_BUF: AtomicUsize = AtomicUsize::new(0);
 
-// Static cover graph (written ONCE on raid enter, read-only by all workers during raid!)
+// Static cover graph (written ONCE on raid enter, sorted into 40m 2D CSR spatial cells; read-only by workers!)
+const COVER_CELL_SIZE: f32 = 40.0;
+const COVER_INV_CELL_SIZE: f32 = 1.0 / COVER_CELL_SIZE;
+
+#[derive(Clone, Copy)]
+struct CoverCellBucket {
+    key: u64,
+    start: u32,
+    len: u32, // 0 == empty bucket sentinel (safe for all (cx, cz) including (-1, -1)!)
+}
+
+impl CoverCellBucket {
+    const EMPTY: Self = Self { key: 0, start: 0, len: 0 };
+}
+
 static mut STATIC_COVERS: Vec<StaticCoverPoint> = Vec::new();
+static mut COVER_GRID_BUCKETS: Vec<CoverCellBucket> = Vec::new();
 static STATIC_COVER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn cover_cell_coords(x: f32, z: f32) -> (i32, i32) {
+    ((x * COVER_INV_CELL_SIZE).floor() as i32, (z * COVER_INV_CELL_SIZE).floor() as i32)
+}
+
+#[inline(always)]
+fn cover_cell_key(cx: i32, cz: i32) -> u64 {
+    ((cx as u32 as u64) << 32) | (cz as u32 as u64)
+}
+
+#[inline(always)]
+fn cover_cell_hash(key: u64, mask: usize) -> usize {
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+unsafe fn rebuild_cover_spatial_grid() {
+    unsafe {
+        COVER_GRID_BUCKETS.clear();
+        let n = STATIC_COVERS.len();
+        if n == 0 {
+            return;
+        }
+        // Sort covers contiguously by 2D 40m cell key so each cell is a single cache-friendly slice.
+        STATIC_COVERS.sort_unstable_by_key(|c| {
+            let (cx, cz) = cover_cell_coords(c.pos.x, c.pos.z);
+            cover_cell_key(cx, cz)
+        });
+
+        // Count unique cells
+        let mut unique_cells = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let (cx, cz) = cover_cell_coords(STATIC_COVERS[i].pos.x, STATIC_COVERS[i].pos.z);
+            let k = cover_cell_key(cx, cz);
+            unique_cells += 1;
+            i += 1;
+            while i < n {
+                let (nx, nz) = cover_cell_coords(STATIC_COVERS[i].pos.x, STATIC_COVERS[i].pos.z);
+                if cover_cell_key(nx, nz) != k {
+                    break;
+                }
+                i += 1;
+            }
+        }
+
+        let table_len = (unique_cells * 2).max(64).next_power_of_two();
+        let mask = table_len - 1;
+        COVER_GRID_BUCKETS.resize(table_len, CoverCellBucket::EMPTY);
+
+        let mut start = 0usize;
+        while start < n {
+            let (cx, cz) = cover_cell_coords(STATIC_COVERS[start].pos.x, STATIC_COVERS[start].pos.z);
+            let k = cover_cell_key(cx, cz);
+            let mut end = start + 1;
+            while end < n {
+                let (nx, nz) = cover_cell_coords(STATIC_COVERS[end].pos.x, STATIC_COVERS[end].pos.z);
+                if cover_cell_key(nx, nz) != k {
+                    break;
+                }
+                end += 1;
+            }
+            let mut slot = cover_cell_hash(k, mask);
+            while COVER_GRID_BUCKETS[slot].len != 0 {
+                slot = (slot + 1) & mask;
+            }
+            COVER_GRID_BUCKETS[slot] = CoverCellBucket {
+                key: k,
+                start: start as u32,
+                len: (end - start) as u32,
+            };
+            start = end;
+        }
+    }
+}
+
+#[inline]
+fn score_top4_covers_spatial(
+    covers: &[StaticCoverPoint],
+    grid: &[CoverCellBucket],
+    bot_pos: Vec3,
+    threat_pos: Vec3,
+) -> ([i32; 4], [f32; 4]) {
+    let mut best_ids = [-1i32; 4];
+    let mut best_scores = [-1e9f32; 4];
+    if covers.is_empty()
+        || grid.is_empty()
+        || !bot_pos.x.is_finite()
+        || !bot_pos.y.is_finite()
+        || !bot_pos.z.is_finite()
+    {
+        return (best_ids, best_scores);
+    }
+
+    let mask = grid.len() - 1;
+    let (bcx, bcz) = cover_cell_coords(bot_pos.x, bot_pos.z);
+
+    // 40m radius is mathematically guaranteed to reside inside the 3x3 neighborhood of 40m cells!
+    for dz_cell in -1..=1 {
+        let cz = bcz.wrapping_add(dz_cell);
+        for dx_cell in -1..=1 {
+            let cx = bcx.wrapping_add(dx_cell);
+            let k = cover_cell_key(cx, cz);
+            let mut slot = cover_cell_hash(k, mask);
+            loop {
+                let bkt = grid[slot];
+                if bkt.len == 0 {
+                    break;
+                }
+                if bkt.key == k {
+                    let s = bkt.start as usize;
+                    let e = (s + bkt.len as usize).min(covers.len());
+                    for c in &covers[s..e] {
+                        let dx = c.pos.x - bot_pos.x;
+                        let dy = c.pos.y - bot_pos.y;
+                        let dz = c.pos.z - bot_pos.z;
+                        if dy.abs() > 8.0 {
+                            continue;
+                        }
+                        let d2 = dx * dx + dz * dz;
+                        if d2 > 1600.0 {
+                            continue;
+                        }
+
+                        let tx = threat_pos.x - c.pos.x;
+                        let tz = threat_pos.z - c.pos.z;
+                        let tlen = (tx * tx + tz * tz).sqrt().max(0.01);
+                        let shield_dot = (c.wall_dir_x * tx + c.wall_dir_z * tz) / tlen;
+
+                        let level_bonus = if c.cover_level >= 2 {
+                            12.0
+                        } else if c.cover_level == 1 {
+                            6.0
+                        } else {
+                            0.0
+                        };
+                        let score = level_bonus + shield_dot * 15.0 - d2.sqrt() * 0.45;
+
+                        if score > best_scores[3] {
+                            let mut pos_k = 3;
+                            while pos_k > 0 && score > best_scores[pos_k - 1] {
+                                best_scores[pos_k] = best_scores[pos_k - 1];
+                                best_ids[pos_k] = best_ids[pos_k - 1];
+                                pos_k -= 1;
+                            }
+                            best_scores[pos_k] = score;
+                            best_ids[pos_k] = c.cover_id;
+                        }
+                    }
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    (best_ids, best_scores)
+}
 
 // Hearing event ring (main thread pushes, workers read snapshot)
 static mut HEARING_RING: [HearingEvent; MAX_HEARING_EVENTS] = [HearingEvent {
@@ -338,9 +512,13 @@ static mut T3_ARMS_COUNTS: [usize; 2] = [0, 0];
 static ACTIVE_T3_ARMS_BUF: AtomicUsize = AtomicUsize::new(0);
 
 // ==================== T3 Offscreen Staggered V3-KIN Accumulator Table ====================
-// Defers 2 out of 3 frames on completely invisible T3 bots with exact accumulated dt (clamped <= 0.065s),
-// preserving 100% real walking speed while cutting T3 SimpleCC.Move + PhysX SyncTransforms collider dirtying by ~66%!
+// Defers (stride - 1) out of `stride` frames on completely invisible T3 bots with exact accumulated dt
+// (scaled with stride, <= 0.25s), using tombstone open-addressing (0% collision up to 256 bots) and
+// per-frame deduplication (guards against Unity calling Animator::UpdateAvatars twice per frame!).
 const KIN_ACCUM_SLOTS: usize = 256;
+const KIN_TOMBSTONE: usize = 1;
+const KIN_NO_FRAME: u64 = u64::MAX;
+
 #[derive(Clone, Copy)]
 struct KinAccumEntry {
     player_ptr: usize,
@@ -351,11 +529,93 @@ impl KinAccumEntry {
     const EMPTY: Self = Self {
         player_ptr: 0,
         accum_dt: 0.0,
-        last_frame: 0,
+        last_frame: KIN_NO_FRAME,
     };
 }
 static mut KIN_ACCUM_TABLE: [KinAccumEntry; KIN_ACCUM_SLOTS] =
     [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
+
+#[inline]
+unsafe fn find_kin_slot_existing(player_ptr: usize) -> Option<usize> {
+    let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
+    unsafe {
+        for step in 0..KIN_ACCUM_SLOTS {
+            let idx = (start + step) & (KIN_ACCUM_SLOTS - 1);
+            let p = KIN_ACCUM_TABLE[idx].player_ptr;
+            if p == player_ptr {
+                return Some(idx);
+            }
+            if p == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+unsafe fn find_or_alloc_kin_slot(player_ptr: usize, frame: u64) -> usize {
+    let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
+    let mut first_reusable: Option<usize> = None;
+    unsafe {
+        for step in 0..KIN_ACCUM_SLOTS {
+            let idx = (start + step) & (KIN_ACCUM_SLOTS - 1);
+            let e = &KIN_ACCUM_TABLE[idx];
+            if e.player_ptr == player_ptr {
+                return idx;
+            }
+            if e.player_ptr == 0 {
+                let target = first_reusable.unwrap_or(idx);
+                if target != idx || KIN_ACCUM_TABLE[target].player_ptr != player_ptr {
+                    KIN_ACCUM_TABLE[target] = KinAccumEntry {
+                        player_ptr,
+                        accum_dt: 0.0,
+                        last_frame: KIN_NO_FRAME,
+                    };
+                }
+                return target;
+            }
+            if first_reusable.is_none() {
+                let stale = e.player_ptr == KIN_TOMBSTONE
+                    || (e.last_frame != KIN_NO_FRAME && frame > e.last_frame.saturating_add(120));
+                if stale {
+                    first_reusable = Some(idx);
+                }
+            }
+        }
+        let target = first_reusable.unwrap_or(start);
+        KIN_ACCUM_TABLE[target] = KinAccumEntry {
+            player_ptr,
+            accum_dt: 0.0,
+            last_frame: KIN_NO_FRAME,
+        };
+        target
+    }
+}
+
+/// 0-frame death/hit wakeup cleanup: removes player from T3 Arms table and clears its KIN accumulator.
+pub fn clear_player_t3_arms_and_kin(player: usize) {
+    if player < 0x10000 {
+        return;
+    }
+    let idx = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire);
+    unsafe {
+        let count = T3_ARMS_COUNTS[idx];
+        let buf = &mut T3_ARMS_BUFS[idx];
+        for i in 0..count {
+            if buf[i] == player {
+                buf[i] = 0;
+            }
+        }
+        if let Some(slot) = find_kin_slot_existing(player) {
+            KIN_ACCUM_TABLE[slot] = KinAccumEntry {
+                player_ptr: KIN_TOMBSTONE,
+                accum_dt: 0.0,
+                last_frame: KIN_NO_FRAME,
+            };
+        }
+    }
+}
 
 pub unsafe fn sync_t3_arms_players(ptrs: *const usize, count: usize) {
     let next = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire) ^ 1;
@@ -406,6 +666,7 @@ struct PoolSignal {
     snap_buf_idx: usize,
     out_buf_idx: usize,
     bot_count: usize,
+    spawned_workers: usize,
     active_workers: usize,
     completed_workers: usize,
     shutdown: bool,
@@ -470,43 +731,50 @@ mod once_cell_lite {
 
 fn ensure_pool_started(desired_workers: usize) -> &'static PersistentPool {
     let n = desired_workers.clamp(1, 6);
-    let pool = POOL.get_or_init(|| {
-        let p = PersistentPool {
-            state: Mutex::new(PoolSignal {
-                dispatch_gen: 0,
-                snap_buf_idx: 0,
-                out_buf_idx: 0,
-                bot_count: 0,
-                active_workers: 0,
-                completed_workers: 0,
-                shutdown: false,
-            }),
-            wake_workers: Condvar::new(),
-            done_cv: Condvar::new(),
-            handles: Mutex::new(Vec::new()),
-        };
-        p
+    let pool = POOL.get_or_init(|| PersistentPool {
+        state: Mutex::new(PoolSignal {
+            dispatch_gen: 0,
+            snap_buf_idx: 0,
+            out_buf_idx: 0,
+            bot_count: 0,
+            spawned_workers: 0,
+            active_workers: 0,
+            completed_workers: 0,
+            shutdown: false,
+        }),
+        wake_workers: Condvar::new(),
+        done_cv: Condvar::new(),
+        handles: Mutex::new(Vec::new()),
     });
 
     if let Ok(mut handles) = pool.handles.lock() {
         if handles.is_empty() {
-            for wid in 0..n {
-                let h = thread::Builder::new()
-                    .name(format!("SPTMcBrain-{}", wid))
-                    .spawn(move || worker_loop(wid, n));
-                if let Ok(jh) = h {
-                    handles.push(jh);
+            if let Ok(mut st) = pool.state.lock() {
+                st.shutdown = false;
+                st.completed_workers = 0;
+                st.spawned_workers = 0;
+                let init_gen = st.dispatch_gen;
+                for _ in 0..n {
+                    let wid = handles.len();
+                    let h = thread::Builder::new()
+                        .name(format!("SPTMcBrain-{}", wid))
+                        .spawn(move || worker_loop(wid, init_gen));
+                    if let Ok(jh) = h {
+                        handles.push(jh);
+                    }
                 }
+                let actual = handles.len();
+                st.spawned_workers = actual;
+                WORKER_ACTIVE_COUNT.store(actual, Ordering::Release);
             }
-            WORKER_ACTIVE_COUNT.store(handles.len(), Ordering::Release);
         }
     }
     pool
 }
 
-fn worker_loop(worker_id: usize, total_workers: usize) {
+fn worker_loop(worker_id: usize, init_gen: u64) {
     let Some(pool) = POOL.get() else { return };
-    let mut last_gen: u64 = 0;
+    let mut last_gen: u64 = init_gen;
 
     loop {
         let (dispatch_gen, snap_idx, out_idx, bot_count, active_w) = {
@@ -520,12 +788,13 @@ fn worker_loop(worker_id: usize, total_workers: usize) {
             if st.shutdown {
                 return;
             }
+            let total_w = st.spawned_workers.max(1);
             (
                 st.dispatch_gen,
                 st.snap_buf_idx,
                 st.out_buf_idx,
                 st.bot_count,
-                st.active_workers.max(1).min(total_workers),
+                st.active_workers.max(1).min(total_w),
             )
         };
 
@@ -547,7 +816,8 @@ fn worker_loop(worker_id: usize, total_workers: usize) {
 
         if let Ok(mut st) = pool.state.lock() {
             st.completed_workers += 1;
-            if st.completed_workers >= total_workers {
+            let expected = st.spawned_workers.max(1);
+            if st.completed_workers >= expected {
                 // Publish completed intent buffer atomically!
                 ACTIVE_INTENT_BUF.store(out_idx, Ordering::Release);
                 POOL_IN_FLIGHT.store(false, Ordering::Release);
@@ -569,6 +839,10 @@ pub fn shutdown_pool() {
                 let _ = h.join();
             }
         }
+        if let Ok(mut st) = pool.state.lock() {
+            st.spawned_workers = 0;
+            st.completed_workers = 0;
+        }
         WORKER_ACTIVE_COUNT.store(0, Ordering::Release);
         POOL_IN_FLIGHT.store(false, Ordering::Release);
     }
@@ -580,14 +854,25 @@ fn wait_pool_idle() {
     }
     if let Some(pool) = POOL.get() {
         if let Ok(mut st) = pool.state.lock() {
-            let total = WORKER_ACTIVE_COUNT.load(Ordering::Acquire);
-            while !st.shutdown && total > 0 && st.completed_workers < total && POOL_IN_FLIGHT.load(Ordering::Acquire) {
+            while !st.shutdown
+                && st.spawned_workers > 0
+                && st.completed_workers < st.spawned_workers
+                && POOL_IN_FLIGHT.load(Ordering::Acquire)
+            {
                 st = match pool.done_cv.wait(st) {
                     Ok(g) => g,
-                    Err(_) => break,
+                    Err(_) => {
+                        POOL_IN_FLIGHT.store(false, Ordering::Release);
+                        return;
+                    }
                 };
             }
+            if st.shutdown || st.spawned_workers == 0 {
+                POOL_IN_FLIGHT.store(false, Ordering::Release);
+            }
         }
+    } else {
+        POOL_IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 
@@ -599,24 +884,38 @@ fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (V
         return (Vec3::ZERO, 0.0, false);
     }
 
-    let dt = if override_dt.is_finite() && override_dt >= 0.0005 && override_dt <= 0.10 {
+    let dt = if override_dt.is_finite() && override_dt >= 0.0005 && override_dt <= 0.25 {
         override_dt
-    } else if b.last_dt.is_finite() && b.last_dt >= 0.0005 && b.last_dt <= 0.10 {
+    } else if b.last_dt.is_finite() && b.last_dt >= 0.0005 && b.last_dt <= 0.25 {
         b.last_dt
     } else {
         0.016
     };
 
+    // Guard against NaN / Inf penetrating `<` comparisons and poisoning MovementContext position!
+    if !game_time.is_finite()
+        || !b.last_move_time.is_finite()
+        || !b.input_x.is_finite()
+        || !b.input_y.is_finite()
+        || !b.forward.x.is_finite()
+        || !b.forward.z.is_finite()
+    {
+        return (Vec3::ZERO, dt, false);
+    }
+
     // Active move intent from Player._lastMovement (universal across Vanilla BotMover & SAIN!)
     // Deadzone |dir| >= 0.10 (in_sq >= 0.01) filters stationary micro-jitter so idle bots don't dirty PhysX colliders.
     let recent_move = b.last_move_time > 0.001 && (game_time - b.last_move_time) <= 0.22;
     let in_sq = b.input_x * b.input_x + b.input_y * b.input_y;
-    if !recent_move || in_sq < 0.01 {
+    if !recent_move || !in_sq.is_finite() || !(in_sq >= 0.01) {
         return (Vec3::ZERO, dt, false);
     }
 
     // Normalize local input (x = right/strafe, y = forward)
     let in_len = in_sq.sqrt();
+    if !in_len.is_finite() || !(in_len >= 0.1) {
+        return (Vec3::ZERO, dt, false);
+    }
     let mag = in_len.min(1.0);
     let lx = b.input_x / in_len;
     let ly = b.input_y / in_len;
@@ -625,7 +924,7 @@ fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (V
     let fx = b.forward.x;
     let fz = b.forward.z;
     let flen = (fx * fx + fz * fz).sqrt();
-    if flen < 0.001 {
+    if !flen.is_finite() || !(flen >= 0.001) {
         return (Vec3::ZERO, dt, false);
     }
     let fnx = fx / flen;
@@ -637,7 +936,7 @@ fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (V
     let mut wx = rnx * lx + fnx * ly;
     let mut wz = rnz * lx + fnz * ly;
     let wlen = (wx * wx + wz * wz).sqrt();
-    if wlen < 0.001 {
+    if !wlen.is_finite() || !(wlen >= 0.001) {
         return (Vec3::ZERO, dt, false);
     }
     wx /= wlen;
@@ -702,6 +1001,9 @@ fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (V
         y: vy * dt,
         z: vz * dt,
     };
+    if !motion.x.is_finite() || !motion.y.is_finite() || !motion.z.is_finite() {
+        return (Vec3::ZERO, 0.0, false);
+    }
     (motion, dt, true)
 }
 
@@ -710,6 +1012,7 @@ fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) 
     let ent_count = snap.entity_count;
     let covers_n = STATIC_COVER_COUNT.load(Ordering::Acquire);
     let covers = unsafe { &STATIC_COVERS[..covers_n.min(STATIC_COVERS.len())] };
+    let cover_grid = unsafe { &COVER_GRID_BUCKETS[..] };
     let mut covers_scored_local = 0u64;
 
     // Copy recent hearing events (within last 2.0s) onto stack for fast inner loop
@@ -796,9 +1099,9 @@ fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) 
             }
         }
 
-        // 4. Two-stage Static Cover Top-4 Scoring (ONLY for FarMultiCore brain_tier == 1!)
+        // 4. Two-stage Static Cover Top-4 Scoring via 40m 2D CSR Spatial Grid (ONLY for FarMultiCore brain_tier == 1!)
         // Boss (brain_tier == 2), SAIN (brain_tier == 3), and NearMain (brain_tier == 0) never enter cover worker scoring.
-        if b.brain_tier == 1 && !covers.is_empty() {
+        if b.brain_tier == 1 && !covers.is_empty() && !cover_grid.is_empty() {
             let threat_pos = if b.has_goal_enemy != 0 {
                 b.goal_enemy_pos
             } else if ent_count > 0 && snap.entities[0].is_ai == 0 {
@@ -811,43 +1114,7 @@ fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) 
                 }
             };
 
-            let mut best_ids = [-1i32; 4];
-            let mut best_scores = [-1e9f32; 4];
-
-            // Bounded spatial scan over static cover graph (pure cache-friendly SoA math!)
-            for c in covers {
-                let dx = c.pos.x - b.pos.x;
-                let dy = c.pos.y - b.pos.y;
-                let dz = c.pos.z - b.pos.z;
-                if dy.abs() > 8.0 {
-                    continue;
-                }
-                let d2 = dx * dx + dz * dz;
-                if d2 > 1600.0 {
-                    // > 40m radius skipped
-                    continue;
-                }
-
-                // Cover alignment relative to threat direction
-                let tx = threat_pos.x - c.pos.x;
-                let tz = threat_pos.z - c.pos.z;
-                let tlen = (tx * tx + tz * tz).sqrt().max(0.01);
-                let shield_dot = (c.wall_dir_x * tx + c.wall_dir_z * tz) / tlen;
-
-                let level_bonus = if c.cover_level >= 2 { 12.0 } else if c.cover_level == 1 { 6.0 } else { 0.0 };
-                let score = level_bonus + shield_dot * 15.0 - d2.sqrt() * 0.45;
-
-                if score > best_scores[3] {
-                    let mut pos_k = 3;
-                    while pos_k > 0 && score > best_scores[pos_k - 1] {
-                        best_scores[pos_k] = best_scores[pos_k - 1];
-                        best_ids[pos_k] = best_ids[pos_k - 1];
-                        pos_k -= 1;
-                    }
-                    best_scores[pos_k] = score;
-                    best_ids[pos_k] = c.cover_id;
-                }
-            }
+            let (best_ids, best_scores) = score_top4_covers_spatial(covers, cover_grid, b.pos, threat_pos);
 
             if best_ids[0] >= 0 {
                 intent.best_cover_id = best_ids[0];
@@ -991,14 +1258,15 @@ pub unsafe fn dispatch_frame(
                     continue;
                 }
                 let mc_ptr = *((hp + PLAYER_OFF_MC) as *const usize);
+                if mc_ptr < 0x10000 {
+                    continue;
+                }
                 let mut es = EntitySnap::EMPTY;
                 es.player_ptr = hp;
                 es.is_ai = 0;
                 es.is_alive = 1;
-                if mc_ptr >= 0x10000 {
-                    es.pos = *((mc_ptr + MC_OFF_PREV_POS) as *const Vec3);
-                    es.forward = *((mc_ptr + MC_OFF_REAL_FORWARD) as *const Vec3);
-                }
+                es.pos = *((mc_ptr + MC_OFF_PREV_POS) as *const Vec3);
+                es.forward = *((mc_ptr + MC_OFF_REAL_FORWARD) as *const Vec3);
                 sb.entities[ec] = es;
                 ec += 1;
             }
@@ -1012,6 +1280,9 @@ pub unsafe fn dispatch_frame(
                     continue;
                 }
                 let bsnap = pack_single_bot_native(&inp);
+                if bsnap.mc_ptr < 0x10000 {
+                    continue;
+                }
                 if ec < MAX_MC_ENTITIES {
                     sb.entities[ec] = EntitySnap {
                         player_ptr: bsnap.player_ptr,
@@ -1040,7 +1311,8 @@ pub unsafe fn dispatch_frame(
     let pack_us = ((now_qpc() - t_pack0).max(0) / qpc_ticks_per_us().max(1)) as u64;
     STAT_V30_MC_PACK_US.store(pack_us, Ordering::Relaxed);
 
-    if clamped_bots == 0 {
+    let packed_bots = unsafe { SNAP_BUFS[next_snap].bot_count };
+    if packed_bots == 0 {
         return;
     }
 
@@ -1049,7 +1321,7 @@ pub unsafe fn dispatch_frame(
     let total_w = WORKER_ACTIVE_COUNT.load(Ordering::Acquire);
     if total_w == 0 {
         // Fallback inline if OS thread spawn failed
-        process_bot_slice(next_snap, next_out, 0, clamped_bots);
+        process_bot_slice(next_snap, next_out, 0, packed_bots);
         ACTIVE_INTENT_BUF.store(next_out, Ordering::Release);
         STAT_V30_MC_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         return;
@@ -1059,8 +1331,8 @@ pub unsafe fn dispatch_frame(
     if let Ok(mut st) = pool.state.lock() {
         st.snap_buf_idx = next_snap;
         st.out_buf_idx = next_out;
-        st.bot_count = clamped_bots;
-        st.active_workers = total_w.min(clamped_bots);
+        st.bot_count = packed_bots;
+        st.active_workers = total_w.min(packed_bots);
         st.completed_workers = 0;
         st.dispatch_gen = st.dispatch_gen.wrapping_add(1);
         pool.wake_workers.notify_all();
@@ -1073,11 +1345,16 @@ pub unsafe fn upload_static_covers(covers: *const StaticCoverPoint, count: usize
     let clamped = count.min(MAX_STATIC_COVERS);
     unsafe {
         STATIC_COVERS.clear();
+        COVER_GRID_BUCKETS.clear();
         if !covers.is_null() && clamped > 0 {
             STATIC_COVERS.reserve(clamped);
             for i in 0..clamped {
-                STATIC_COVERS.push(*covers.add(i));
+                let c = *covers.add(i);
+                if c.pos.x.is_finite() && c.pos.y.is_finite() && c.pos.z.is_finite() {
+                    STATIC_COVERS.push(c);
+                }
             }
+            rebuild_cover_spatial_grid();
         }
         STATIC_COVER_COUNT.store(STATIC_COVERS.len(), Ordering::Release);
     }
@@ -1164,73 +1441,93 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
             return;
         }
         let mc = mc_ptr as *mut u8;
+        // Defense-in-depth pointer validity check: MovementContext._player (+0x40) must point back to player_ptr!
+        if *(mc.add(MC_OFF_PLAYER) as *const usize) != player_ptr {
+            return;
+        }
         // If vanilla already scheduled motion (+0x360 != 0), never overwrite!
         if *mc.add(MC_OFF_SCHED_APPLY) != 0 {
+            return;
+        }
+
+        let frame = FRAME_INDEX.load(Ordering::Relaxed);
+        let slot = find_or_alloc_kin_slot(player_ptr, frame);
+        let acc = &mut KIN_ACCUM_TABLE[slot];
+        // Unity invokes Animator::UpdateAvatars twice per frame for the same animator:
+        // deduplicate per (player_ptr, frame) so deferred frames never double-count dt or idle stats!
+        if acc.last_frame == frame {
             return;
         }
 
         let game_time = f32::from_bits(CURRENT_GAME_TIME_BITS.load(Ordering::Relaxed));
         let fallback_dt = f32::from_bits(CURRENT_FRAME_DT_BITS.load(Ordering::Relaxed));
         let raw_last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
-        let frame_dt = if raw_last_dt.is_finite() && raw_last_dt >= 0.0005 && raw_last_dt <= 0.05 {
-            raw_last_dt
-        } else if fallback_dt.is_finite() && fallback_dt >= 0.0005 && fallback_dt <= 0.05 {
-            fallback_dt
+        let frame_dt = if raw_last_dt.is_finite() && raw_last_dt >= 0.0005 {
+            raw_last_dt.min(0.10)
+        } else if fallback_dt.is_finite() && fallback_dt >= 0.0005 {
+            fallback_dt.min(0.10)
         } else {
             0.016
         };
 
         let mut input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
         let mut input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
+        if !input_x.is_finite() || !input_y.is_finite() {
+            input_x = 0.0;
+            input_y = 0.0;
+        }
         let last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
         if input_x * input_x + input_y * input_y < 0.0001 {
-            input_x = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
-            input_y = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
+            let mx = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
+            let my = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
+            if mx.is_finite() && my.is_finite() {
+                input_x = mx;
+                input_y = my;
+            }
         }
 
-        let recent_move = last_move_time > 0.001 && (game_time - last_move_time) <= 0.22;
+        let recent_move =
+            game_time.is_finite() && last_move_time.is_finite() && last_move_time > 0.001 && (game_time - last_move_time) <= 0.22;
         let in_sq = input_x * input_x + input_y * input_y;
-        let slot = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
-        let acc = &mut KIN_ACCUM_TABLE[slot];
-        let frame = FRAME_INDEX.load(Ordering::Relaxed);
 
-        if !recent_move || in_sq < 0.01 {
-            if acc.player_ptr == player_ptr {
-                acc.accum_dt = 0.0;
-                acc.last_frame = frame;
-            }
+        if !recent_move || !in_sq.is_finite() || !(in_sq >= 0.01) {
+            acc.accum_dt = 0.0;
+            acc.last_frame = frame;
             STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
         // T3 offscreen staggered dt-accumulation (default stride = 3 -> ~66% fewer DirectApplyMotion & SyncTransforms!)
+        // Accumulator ceiling scales with stride (<= 0.25s) so low-FPS (<46fps) & higher strides retain 100% real speed.
+        let stride = (V30_T3_KIN_STRIDE.load(Ordering::Relaxed) as u64).clamp(1, 6);
+        let max_accum_dt = (0.05 * (stride as f32)).clamp(0.065, 0.25);
+        let fresh_prev =
+            acc.last_frame != KIN_NO_FRAME && frame <= acc.last_frame.saturating_add(stride + 1);
         let mut step_dt = frame_dt;
         if body_kind == 2 {
-            let stride = (V30_T3_KIN_STRIDE.load(Ordering::Relaxed) as u64).clamp(1, 6);
             if stride > 1 {
                 let phase = frame.wrapping_add((player_ptr >> 6) as u64) % stride;
                 if phase != 0 {
-                    let prev_accum = if acc.player_ptr == player_ptr && frame <= acc.last_frame.saturating_add(3) {
-                        acc.accum_dt
-                    } else {
-                        0.0
-                    };
-                    acc.player_ptr = player_ptr;
-                    acc.accum_dt = (prev_accum + frame_dt).min(0.065);
+                    let prev_accum = if fresh_prev { acc.accum_dt } else { 0.0 };
+                    acc.accum_dt = (prev_accum + frame_dt).min(max_accum_dt);
                     acc.last_frame = frame;
                     STAT_V30_KIN_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                if acc.player_ptr == player_ptr && frame <= acc.last_frame.saturating_add(stride + 1) {
-                    step_dt = (acc.accum_dt + frame_dt).min(0.065);
+                if fresh_prev {
+                    step_dt = (acc.accum_dt + frame_dt).min(max_accum_dt);
                 }
-                acc.player_ptr = player_ptr;
+                acc.accum_dt = 0.0;
+                acc.last_frame = frame;
+            } else {
                 acc.accum_dt = 0.0;
                 acc.last_frame = frame;
             }
-        } else if acc.player_ptr == player_ptr && acc.accum_dt > 0.0 {
-            // Bot promoted from T3 -> T2: flush any pending accumulated dt immediately!
-            step_dt = (acc.accum_dt + frame_dt).min(0.065);
+        } else {
+            // Bot promoted from T3 -> T2: flush pending accumulated dt only when fresh!
+            if acc.accum_dt > 0.0 && fresh_prev {
+                step_dt = (acc.accum_dt + frame_dt).min(max_accum_dt);
+            }
             acc.accum_dt = 0.0;
             acc.last_frame = frame;
         }
@@ -1270,9 +1567,14 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
 
 // ==================== Lifecycle ====================
 
-pub unsafe fn install_all(_ga_base: usize, _slab: &RelaySlab) -> u64 {
-    // Bit 39 (V3-KIN via M4-U1 detour_update_avatars direct injection) & Bit 41 (V3-MCBRAIN persistent pool)
-    (1u64 << 39) | (1u64 << 41)
+pub unsafe fn install_all(_ga_base: usize, _slab: &RelaySlab, u1_installed: bool) -> u64 {
+    // Bit 39 (V3-KIN via M4-U1 detour_update_avatars direct injection) requires M4-U1 installed!
+    // Bit 41 (V3-MCBRAIN persistent pool) is pure Rust.
+    let mut mask = 1u64 << 41;
+    if u1_installed {
+        mask |= 1u64 << 39;
+    }
+    mask
 }
 
 pub unsafe fn uninstall_all() {
@@ -1284,6 +1586,7 @@ pub unsafe fn uninstall_all() {
 pub fn reset_raid_state() {
     CURRENT_EPOCH.fetch_add(1, Ordering::AcqRel);
     wait_pool_idle();
+    POOL_IN_FLIGHT.store(false, Ordering::Release);
     LAST_DISPATCH_QPC.store(0, Ordering::Relaxed);
     clear_t3_arms_players();
     unsafe {
@@ -1293,6 +1596,7 @@ pub fn reset_raid_state() {
         SNAP_BUFS[0].bot_count = 0;
         SNAP_BUFS[1].bot_count = 0;
         STATIC_COVERS.clear();
+        COVER_GRID_BUCKETS.clear();
         STATIC_COVER_COUNT.store(0, Ordering::Release);
         for ev in &mut HEARING_RING {
             ev.power = 0.0;
@@ -1311,6 +1615,8 @@ pub fn set_frame_time(game_time: f32, dt: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEST_GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_kinematic_motion_forward_slope_and_idle() {
@@ -1352,17 +1658,137 @@ mod tests {
         let (_, _, ok_dead) = compute_kinematic_motion(&b, 10.05, 0.02);
         assert!(!ok_dead);
 
-        // Accumulated 3-frame dt (0.06s) -> exact 3x distance (0.24m)
+        // Accumulated 3-frame dt at 20 FPS (0.15s) -> exact 3x distance (0.60m), not capped at 0.065/0.10!
         b.input_x = 0.0;
         b.input_y = 1.0;
-        let (m3, dt3, ok3) = compute_kinematic_motion(&b, 10.05, 0.06);
+        let (m3, dt3, ok3) = compute_kinematic_motion(&b, 10.05, 0.15);
         assert!(ok3);
-        assert!((dt3 - 0.06).abs() < 1e-6);
-        assert!((m3.z - 0.24).abs() < 1e-4);
+        assert!((dt3 - 0.15).abs() < 1e-6);
+        assert!((m3.z - 0.60).abs() < 1e-4);
+
+        // C3 regression: NaN / Inf inputs or forward vectors must NEVER produce ok=true!
+        let mut b_nan = b;
+        b_nan.input_x = f32::NAN;
+        let (mn1, _, ok_n1) = compute_kinematic_motion(&b_nan, 10.05, 0.02);
+        assert!(!ok_n1 && mn1.x.is_finite() && mn1.z.is_finite());
+
+        let mut b_inf = b;
+        b_inf.input_y = f32::INFINITY;
+        let (_, _, ok_inf) = compute_kinematic_motion(&b_inf, 10.05, 0.02);
+        assert!(!ok_inf);
+
+        let mut b_fwd_nan = b;
+        b_fwd_nan.forward.z = f32::NAN;
+        let (_, _, ok_fn) = compute_kinematic_motion(&b_fwd_nan, 10.05, 0.02);
+        assert!(!ok_fn);
     }
 
     #[test]
-    fn test_persistent_pool_cover_scoring_and_ttl() {
+    fn test_kin_accum_collision_dedup_lowfps_and_backptr() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap();
+        reset_raid_state();
+
+        // 1. Open-addressing collision + tombstone chain preservation (B1)
+        let p1: usize = 0x2000_0040;
+        let p2: usize = p1 + 0x10_0000; // Identical initial hash bucket ((p>>4)^(p>>12)) & 255!
+        assert_eq!(
+            ((p1 >> 4) ^ (p1 >> 12)) & (KIN_ACCUM_SLOTS - 1),
+            ((p2 >> 4) ^ (p2 >> 12)) & (KIN_ACCUM_SLOTS - 1)
+        );
+        unsafe {
+            let s1 = find_or_alloc_kin_slot(p1, 10);
+            let s2 = find_or_alloc_kin_slot(p2, 10);
+            assert_ne!(s1, s2);
+            clear_player_t3_arms_and_kin(p1);
+            assert_eq!(find_kin_slot_existing(p1), None);
+            assert_eq!(find_kin_slot_existing(p2), Some(s2));
+        }
+
+        // 2. End-to-end S3 double-call dedup + B2 30FPS full speed + C1 back-pointer + stale T3->T2 flush guard
+        reset_raid_state();
+        let mut fake_player = vec![0u8; 0xE00];
+        let mut fake_mc = vec![0u8; 0x500];
+        let p_ptr = fake_player.as_mut_ptr() as usize;
+        let mc_ptr = fake_mc.as_mut_ptr() as usize;
+
+        unsafe {
+            *(fake_player.as_mut_ptr().add(PLAYER_OFF_MC) as *mut usize) = mc_ptr;
+            *(fake_player.as_mut_ptr().add(crate::bsg_common::PLAYER_OFF_AI_DATA) as *mut usize) = 0x100000;
+            *fake_player.as_mut_ptr().add(crate::bsg_common::PLAYER_OFF_IS_YOUR_PLAYER) = 0;
+            *(fake_player.as_mut_ptr().add(PLAYER_OFF_INPUT_DIR) as *mut f32) = 0.0;
+            *(fake_player.as_mut_ptr().add(PLAYER_OFF_INPUT_DIR + 4) as *mut f32) = 1.0;
+            *(fake_player.as_mut_ptr().add(PLAYER_OFF_LAST_MOVE) as *mut f32) = 10.0;
+
+            *(fake_mc.as_mut_ptr().add(MC_OFF_PLAYER) as *mut usize) = p_ptr;
+            *(fake_mc.as_mut_ptr().add(MC_OFF_REAL_FORWARD) as *mut Vec3) = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+            *(fake_mc.as_mut_ptr().add(MC_OFF_SURFACE_NORMAL) as *mut Vec3) = Vec3 { x: 0.0, y: 1.0, z: 0.0 };
+            *(fake_mc.as_mut_ptr().add(MC_OFF_CHAR_SPEED) as *mut f32) = 1.0;
+            *(fake_mc.as_mut_ptr().add(MC_OFF_MAX_SPEED) as *mut f32) = 4.0;
+            *(fake_mc.as_mut_ptr().add(MC_OFF_STATE_SPEED_LIM) as *mut f32) = 4.0;
+            *(fake_mc.as_mut_ptr().add(MC_OFF_POSE_LEVEL) as *mut f32) = 1.0;
+            *(fake_mc.as_mut_ptr().add(MC_OFF_LAST_DT) as *mut f32) = 0.033; // 30 FPS
+            *fake_mc.as_mut_ptr().add(MC_OFF_IS_GROUNDED) = 1;
+        }
+
+        IN_RAID.store(true, Ordering::SeqCst);
+        ENABLE_V30_KINEMATIC_PROXY.store(true, Ordering::SeqCst);
+        V30_T3_KIN_STRIDE.store(3, Ordering::SeqCst);
+        set_frame_time(10.05, 0.033);
+
+        // Pick first frame so phase starts at 1 -> deferred on f0, f1, steps on f2!
+        let base_phase = (p_ptr >> 6) as u64;
+        let f0 = 100 + ((3 - ((100 + base_phase) % 3)) % 3) + 1;
+
+        let mut total_steps = 0;
+        let mut applied_dt = 0.0f32;
+        let mut applied_z = 0.0f32;
+        for df in 0..3u64 {
+            FRAME_INDEX.store(f0 + df, Ordering::SeqCst);
+            unsafe {
+                *fake_mc.as_mut_ptr().add(MC_OFF_SCHED_APPLY) = 0;
+                // Simulate Unity calling Animator::UpdateAvatars TWICE per frame!
+                apply_kinematic_for_skipped_player(p_ptr, 2);
+                apply_kinematic_for_skipped_player(p_ptr, 2);
+                if *fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY) != 0 {
+                    total_steps += 1;
+                    applied_dt = *(fake_mc.as_ptr().add(MC_OFF_SCHED_DT) as *const f32);
+                    applied_z = (*(fake_mc.as_ptr().add(MC_OFF_SCHED_MOTION) as *const Vec3)).z;
+                }
+            }
+        }
+        assert_eq!(total_steps, 1);
+        // Must be exact 3 * 0.033 = 0.099s (NOT double-counted 5*0.033 and NOT clamped to 0.065!)
+        assert!((applied_dt - 0.099).abs() < 1e-4, "expected 0.099, got {}", applied_dt);
+        assert!((applied_z - 0.396).abs() < 1e-3, "expected 0.396, got {}", applied_z);
+
+        // Stale T3->T2 promotion must NOT flush ancient accumulated dt (B11)
+        FRAME_INDEX.store(f0 + 3, Ordering::SeqCst);
+        unsafe {
+            *fake_mc.as_mut_ptr().add(MC_OFF_SCHED_APPLY) = 0;
+            apply_kinematic_for_skipped_player(p_ptr, 2); // deferred (phase=1) -> accum_dt = 0.033
+            assert_eq!(*fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY), 0);
+            FRAME_INDEX.store(f0 + 60, Ordering::SeqCst); // 57 frames later -> stale!
+            apply_kinematic_for_skipped_player(p_ptr, 1); // promoted T2
+            assert_eq!(*fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY), 1);
+            let promo_dt = *(fake_mc.as_ptr().add(MC_OFF_SCHED_DT) as *const f32);
+            assert!((promo_dt - 0.033).abs() < 1e-4, "stale accum leaked: {}", promo_dt);
+
+            // C1 back-pointer rejection: mismatched MC._player must abort write!
+            *(fake_mc.as_mut_ptr().add(MC_OFF_PLAYER) as *mut usize) = p_ptr + 0x100;
+            *fake_mc.as_mut_ptr().add(MC_OFF_SCHED_APPLY) = 0;
+            FRAME_INDEX.store(f0 + 61, Ordering::SeqCst);
+            apply_kinematic_for_skipped_player(p_ptr, 1);
+            assert_eq!(*fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY), 0);
+        }
+
+        ENABLE_V30_KINEMATIC_PROXY.store(false, Ordering::SeqCst);
+        IN_RAID.store(false, Ordering::SeqCst);
+        reset_raid_state();
+    }
+
+    #[test]
+    fn test_persistent_pool_cover_scoring_ttl_and_restart() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap();
         reset_raid_state();
         let covers = [
             StaticCoverPoint {
@@ -1445,6 +1871,123 @@ mod tests {
         let n_expired = unsafe { read_latest_intents(out.as_mut_ptr(), 4, 4) };
         assert_eq!(n_expired, 0);
 
+        // C2 regression: shutdown_pool() followed by restart must NOT deadlock or treat old dispatch_gen as work!
         shutdown_pool();
+        FRAME_INDEX.store(120, Ordering::Relaxed);
+        unsafe {
+            SNAP_BUFS[0].frame_id = 120;
+            INTENT_BUFS[0].frame_id = 120;
+            INTENT_BUFS[0].epoch = epoch;
+            INTENT_BUFS[0].count = 1;
+        }
+        let pool2 = ensure_pool_started(2);
+        assert_eq!(WORKER_ACTIVE_COUNT.load(Ordering::Acquire), 2);
+        assert!(!POOL_IN_FLIGHT.load(Ordering::Acquire));
+        POOL_IN_FLIGHT.store(true, Ordering::Release);
+        {
+            let mut st = pool2.state.lock().unwrap();
+            assert!(!st.shutdown);
+            st.snap_buf_idx = 0;
+            st.out_buf_idx = 0;
+            st.bot_count = 1;
+            st.active_workers = 2;
+            st.completed_workers = 0;
+            st.dispatch_gen += 1;
+            pool2.wake_workers.notify_all();
+        }
+        wait_pool_idle();
+        assert!(!POOL_IN_FLIGHT.load(Ordering::Acquire));
+        let n2 = unsafe { read_latest_intents(out.as_mut_ptr(), 4, 4) };
+        assert_eq!(n2, 1);
+        assert_eq!(out[0].best_cover_id, 101);
+
+        shutdown_pool();
+    }
+
+    #[test]
+    fn test_cover_spatial_grid_matches_bruteforce_top4() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap();
+        reset_raid_state();
+
+        // Deterministic 2,000 covers across [-600..600] including negative (-1,-1) cell boundary!
+        let mut raw = Vec::with_capacity(2000);
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        for id in 0..2000i32 {
+            let x = (next_f() - 0.5) * 1200.0;
+            let z = (next_f() - 0.5) * 1200.0;
+            let y = (next_f() - 0.5) * 12.0;
+            let ang = next_f() * 6.2831853;
+            raw.push(StaticCoverPoint {
+                cover_id: id,
+                pos: Vec3 { x, y, z },
+                wall_dir_x: ang.cos(),
+                wall_dir_z: ang.sin(),
+                cover_level: (id % 3),
+                place_id: 1,
+                conn_group: 1,
+            });
+        }
+        // Explicitly place covers inside (-1, -1) cell ([-40..0), [-40..0)) to test sentinel safety
+        raw.push(StaticCoverPoint {
+            cover_id: 9001,
+            pos: Vec3 { x: -12.0, y: 0.0, z: -15.0 },
+            wall_dir_x: 1.0,
+            wall_dir_z: 0.0,
+            cover_level: 2,
+            place_id: 1,
+            conn_group: 1,
+        });
+
+        unsafe { upload_static_covers(raw.as_ptr(), raw.len()) };
+
+        let queries = [
+            (Vec3 { x: -10.0, y: 0.0, z: -10.0 }, Vec3 { x: 30.0, y: 0.0, z: -10.0 }),
+            (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 50.0, y: 0.0, z: 50.0 }),
+            (Vec3 { x: 240.0, y: 2.0, z: -319.9 }, Vec3 { x: 200.0, y: 2.0, z: -280.0 }),
+            (Vec3 { x: -410.0, y: -1.0, z: 380.0 }, Vec3 { x: -380.0, y: 0.0, z: 350.0 }),
+        ];
+
+        for &(bot_pos, threat_pos) in &queries {
+            // Brute-force reference
+            let mut ref_ids = [-1i32; 4];
+            let mut ref_scores = [-1e9f32; 4];
+            for c in &raw {
+                let dx = c.pos.x - bot_pos.x;
+                let dy = c.pos.y - bot_pos.y;
+                let dz = c.pos.z - bot_pos.z;
+                if dy.abs() > 8.0 { continue; }
+                let d2 = dx * dx + dz * dz;
+                if d2 > 1600.0 { continue; }
+                let tx = threat_pos.x - c.pos.x;
+                let tz = threat_pos.z - c.pos.z;
+                let tlen = (tx * tx + tz * tz).sqrt().max(0.01);
+                let shield_dot = (c.wall_dir_x * tx + c.wall_dir_z * tz) / tlen;
+                let level_bonus = if c.cover_level >= 2 { 12.0 } else if c.cover_level == 1 { 6.0 } else { 0.0 };
+                let score = level_bonus + shield_dot * 15.0 - d2.sqrt() * 0.45;
+                if score > ref_scores[3] {
+                    let mut pos_k = 3;
+                    while pos_k > 0 && score > ref_scores[pos_k - 1] {
+                        ref_scores[pos_k] = ref_scores[pos_k - 1];
+                        ref_ids[pos_k] = ref_ids[pos_k - 1];
+                        pos_k -= 1;
+                    }
+                    ref_scores[pos_k] = score;
+                    ref_ids[pos_k] = c.cover_id;
+                }
+            }
+
+            let (grid_ids, grid_scores) = unsafe {
+                score_top4_covers_spatial(&STATIC_COVERS[..], &COVER_GRID_BUCKETS[..], bot_pos, threat_pos)
+            };
+            assert_eq!(grid_ids, ref_ids);
+            for k in 0..4 {
+                assert!((grid_scores[k] - ref_scores[k]).abs() < 1e-5);
+            }
+        }
+        reset_raid_state();
     }
 }

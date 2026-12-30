@@ -68,6 +68,7 @@ static mut INSTALLED_MASK: u64 = 0;
 ///   bit 39: V3.0-KIN Decoupled Kinematic Locomotion Proxy (GA!0x0880320 AnimatorStatesLateUpdate)
 ///   bit 40: V3.0-ARM T3 Offscreen Non-Combat AI ArmsLateUpdate 10Hz Delta-Accumulated (GA!0x25F13E0)
 ///   bit 41: V3.0-MCB Persistent Rust Multi-Core Brain/Spatial/Cover/Hearing Worker Pool
+///   bit 42: V3.1-MLD MainCamera LODGroupManager::CalculateLODs Private-Snapshot Micro-Move Cache
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NativeStatsSnapshot {
@@ -152,6 +153,10 @@ pub struct NativeStatsSnapshot {
     pub v30_mc_cover_scored: u64,
     pub v30_mc_intents_valid: u64,
     pub v30_mc_intents_expired: u64,
+    // v3.1 engine counters
+    pub v31_main_lod_skipped: u64,
+    pub v31_main_lod_miss_move: u64,
+    pub v31_main_lod_miss_fade: u64,
 }
 
 static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -190,7 +195,8 @@ pub extern "C" fn m4_init() -> u64 {
             mask |= unsafe { bsg_render::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_ai_audio::install_all(ga_base, &slab) };
             mask |= unsafe { bsg_lod_visual::install_all(ga_base, &slab) };
-            mask |= unsafe { mc_engine::install_all(ga_base, &slab) };
+            let u1_installed = (mask & (1u64 << 0)) != 0;
+            mask |= unsafe { mc_engine::install_all(ga_base, &slab, u1_installed) };
             unsafe { GA_SLAB = Some(slab) };
         }
     }
@@ -291,14 +297,21 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
         bsg_common::clear_visual_prop_skips();
     }
 
-    // v3.0 multi-core features
-    mc_engine::ENABLE_V30_KINEMATIC_PROXY.store(bit(39), Ordering::SeqCst);
+    // v3.0 multi-core features (bit 39 V3-KIN strictly requires M4-U1 active!)
+    mc_engine::ENABLE_V30_KINEMATIC_PROXY.store(bit(39) && u1, Ordering::SeqCst);
     let arms_late = bit(40);
     bsg_physics::ENABLE_V30_ARMS_LATE_THROTTLE.store(arms_late, Ordering::SeqCst);
     if !arms_late {
         mc_engine::clear_t3_arms_players();
     }
     mc_engine::ENABLE_V30_MC_BRAIN_POOL.store(bit(41), Ordering::SeqCst);
+
+    // v3.1 MainCamera LODGroup private-snapshot micro-movement cache (bit 42)
+    let main_lod = bit(42);
+    unity_hooks::ENABLE_V31_MAIN_LOD_CACHE.store(main_lod, Ordering::SeqCst);
+    if !main_lod {
+        unity_hooks::invalidate_main_lod_cache();
+    }
 
     let mut rc = 0i32;
     unsafe {
@@ -495,6 +508,16 @@ pub extern "C" fn m4_set_optic_camera_ptr(cam_ptr: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn m4_set_main_camera_ptr(cam_ptr: usize) {
+    unity_hooks::set_main_camera_ptr(cam_ptr);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_set_main_lod_params(move_meters: f32, max_age_ms: u32) {
+    unity_hooks::set_main_lod_params(move_meters, max_age_ms);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn m4_set_shared_navmesh_path(path_ptr: usize) {
     bsg_common::SHARED_NAVMESH_PATH_PTR.store(path_ptr, Ordering::Release);
 }
@@ -555,6 +578,18 @@ pub extern "C" fn m4_clear_player_visual_prop_skip(player_ptr: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn m4_clear_player_anim_and_arms(player_ptr: usize, is_dead: u8) {
+    if !INITIALIZED.load(Ordering::Relaxed) || player_ptr < 0x10000 {
+        return;
+    }
+    unity_hooks::clear_player_anim_entry(player_ptr);
+    mc_engine::clear_player_t3_arms_and_kin(player_ptr);
+    if is_dead != 0 {
+        bsg_physics::clear_player_arms_accum(player_ptr);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn m4_mark_hostility_dirty() {
     bsg_ai_audio::mark_hostility_dirty();
 }
@@ -594,6 +629,9 @@ pub extern "C" fn m4_reset_stats() {
     unity_hooks::STAT_V25_LIGHT_FAST_PASSES.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V25_LIGHT_CACHE_HITS.store(0, Ordering::Relaxed);
     unity_hooks::STAT_V25_OPTIC_LOD_SKIPPED.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V31_MAIN_LOD_SKIPPED.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V31_MAIN_LOD_MISS_MOVE.store(0, Ordering::Relaxed);
+    unity_hooks::STAT_V31_MAIN_LOD_MISS_FADE.store(0, Ordering::Relaxed);
 
     bsg_physics::STAT_G1A_TOTAL.store(0, Ordering::Relaxed);
     bsg_physics::STAT_G1A_HITS.store(0, Ordering::Relaxed);
@@ -728,6 +766,9 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             v30_mc_cover_scored: mc_engine::STAT_V30_MC_COVER_SCORED.load(Ordering::Relaxed),
             v30_mc_intents_valid: mc_engine::STAT_V30_MC_INTENTS_VALID.load(Ordering::Relaxed),
             v30_mc_intents_expired: mc_engine::STAT_V30_MC_INTENTS_EXPIRED.load(Ordering::Relaxed),
+            v31_main_lod_skipped: unity_hooks::STAT_V31_MAIN_LOD_SKIPPED.load(Ordering::Relaxed),
+            v31_main_lod_miss_move: unity_hooks::STAT_V31_MAIN_LOD_MISS_MOVE.load(Ordering::Relaxed),
+            v31_main_lod_miss_fade: unity_hooks::STAT_V31_MAIN_LOD_MISS_FADE.load(Ordering::Relaxed),
         };
     }
 }

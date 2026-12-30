@@ -57,6 +57,7 @@ internal struct LodEvalParams
     public float DowngradeCooldownSec;
     public int T2AnimStride;
     public int T3AnimStride;
+    public int ArmsAnimStride;
     public int T3VisualPassStride;
     public float MainSphereRadius;
     public float OpticSphereRadius;
@@ -147,6 +148,7 @@ internal static class LodWorkerScheduler
         int end = start + count;
         int t2Stride = p.T2AnimStride < 1 ? 1 : p.T2AnimStride;
         int animStride = p.T3AnimStride < 2 ? 2 : p.T3AnimStride;
+        int armsStride = p.ArmsAnimStride < 2 ? 2 : p.ArmsAnimStride;
         int visStride = p.T3VisualPassStride < 2 ? 2 : p.T3VisualPassStride;
 
         for (int i = start; i < end; i++)
@@ -192,9 +194,8 @@ internal static class LodWorkerScheduler
             if (finalTier == (byte)BodyLodTier.T3_OffscreenOrOccluded)
             {
                 int phase = cam.FrameNumber + inp.StableSlot;
-                byte runT3 = (phase % animStride) == 0 ? (byte)1 : (byte)0;
-                outp.RunAnimTick = runT3;
-                outp.RunArmsAnimTick = runT3;
+                outp.RunAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
+                outp.RunArmsAnimTick = (phase % armsStride) == 0 ? (byte)1 : (byte)0;
                 outp.RunVisualPass = (phase % visStride) == 0 ? (byte)1 : (byte)0;
             }
             else if (finalTier == (byte)BodyLodTier.T2_FarVisible)
@@ -202,7 +203,7 @@ internal static class LodWorkerScheduler
                 int phase = cam.FrameNumber + inp.StableSlot;
                 byte runT2 = t2Stride > 1 ? ((phase % t2Stride) == 0 ? (byte)1 : (byte)0) : (byte)1;
                 outp.RunAnimTick = runT2;
-                outp.RunArmsAnimTick = (phase % animStride) == 0 ? (byte)1 : (byte)0;
+                outp.RunArmsAnimTick = (phase % armsStride) == 0 ? (byte)1 : (byte)0;
                 outp.RunVisualPass = runT2;
             }
             else if (finalTier == (byte)BodyLodTier.T1_MidOrOptic)

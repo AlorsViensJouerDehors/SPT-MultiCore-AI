@@ -5,6 +5,7 @@ using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using SPTMultiCoreAI.BodyLod;
 using SPTMultiCoreAI.Diagnostics;
+using SPTMultiCoreAI.MultiCore;
 using SPTMultiCoreAI.Native;
 using SPTMultiCoreAI.Rendering;
 using UnityEngine;
@@ -24,7 +25,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "3.0.0-test";
+    public const string PluginVersion = "3.1.0";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -112,6 +113,11 @@ public class Plugin : BasePlugin
             }
             NativeBridge.ApplyCurrentPolicy("StageChanged");
             NativeBridge.ResetRaidCaches();
+            if (!IsHeadlessModeActive)
+            {
+                OpticCameraOptimizer.InvalidateCachedCameraPtrs();
+            }
+            MultiCoreBrainCoordinator.OnConfigOrStageChanged();
             NativeBridge.ResetStats();
             HierarchicalProfiler.ResetWindow(clearCompletedSnapshot: true);
             ProfilerHud.ForceRefresh();
@@ -207,6 +213,9 @@ public class Plugin : BasePlugin
         ModConfig.V3BrainWorkerCount.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3BrainIntervalMs.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3AsyncBatchRaycast.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V31MainLodCache.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V31MainLodMoveMeters.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V31MainLodMaxAgeMs.SettingChanged += OnNativeConfigChanged;
         ModConfig.V25OpticShadowMode.SettingChanged += (_, _) =>
         {
             OpticCameraOptimizer.EnsureShadowRestored();

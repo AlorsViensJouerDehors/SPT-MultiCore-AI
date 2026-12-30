@@ -105,6 +105,7 @@ internal static class BodyLodController
     private static int _frameCounter;
     private static bool _wasM1bActive;
     private static bool _wasHeadlessTablesPopulated;
+    private static bool _nativeTablesPopulated;
     private static int _lastFrameCount;
     private static float _lastShotHostilityDirtyRealtime = -10f;
 
@@ -182,6 +183,8 @@ internal static class BodyLodController
         NativeBridge.SyncT3ArmsPlayers(null, 0);
         _wasM1bActive = false;
         _wasHeadlessTablesPopulated = false;
+        _nativeTablesPopulated = false;
+        _lastFrameCount = 0;
         _frameCounter = 0;
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
         CountOpticWakes = CountHitWakes = 0;
@@ -197,6 +200,7 @@ internal static class BodyLodController
         NativeBridge.SyncT23Entities(null, 0);
         NativeBridge.SyncVisualPropSkips(null, 0);
         NativeBridge.SyncT3ArmsPlayers(null, 0);
+        _nativeTablesPopulated = false;
         int restored = 0;
         for (int i = 0; i < Capacity; i++)
         {
@@ -425,6 +429,7 @@ internal static class BodyLodController
         int t3Stride = NativeBridge.IsV3KinematicActiveNow
             ? Math.Max(4, ModConfig.V3T3BodyAnimStride.Value)
             : Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value);
+        int armsStride = Math.Max(2, ModConfig.M1bT3AnimatorStrideFrames.Value);
 
         var parms = new LodEvalParams
         {
@@ -437,6 +442,7 @@ internal static class BodyLodController
             DowngradeCooldownSec = ModConfig.M1bDowngradeCooldownSec.Value,
             T2AnimStride = Math.Max(1, ModConfig.M1bT2AnimatorStrideFrames.Value),
             T3AnimStride = t3Stride,
+            ArmsAnimStride = armsStride,
             T3VisualPassStride = Math.Max(2, ModConfig.M1cT3VisualPassStrideFrames.Value),
             MainSphereRadius = 2.6f,
             OpticSphereRadius = 3.8f,
@@ -770,6 +776,20 @@ internal static class BodyLodController
     {
         if (!ModConfig.IsM1bActive || _lastFrameCount <= 0)
         {
+            if (_nativeTablesPopulated && NativeBridge.IsLoaded)
+            {
+                NativeBridge.SyncAnimTable(null, 0);
+                NativeBridge.SyncNonT0Players(null, 0);
+                NativeBridge.SyncT23Entities(null, 0);
+                NativeBridge.SyncT3ArmsPlayers(null, 0);
+                NativeBridge.SyncVisualPropSkips(null, 0);
+                _nativeTablesPopulated = false;
+            }
+            if (_lastFrameCount <= 0)
+            {
+                CountT0 = CountT1 = CountT2 = CountT3 = 0;
+                CountAnimThrottled = CountArmsAnimThrottled = CountCullingForcedHidden = 0;
+            }
             return;
         }
 
@@ -945,6 +965,12 @@ internal static class BodyLodController
             {
                 NativeBridge.SyncVisualPropSkips(null, 0);
             }
+            _nativeTablesPopulated =
+                (u1NativeParallel && nativeAnimCount > 0) ||
+                nonT0Count > 0 ||
+                t23Count > 0 ||
+                (v3ArmsLate && t3ArmsCount > 0) ||
+                (nativeVisualProp && visualPropSkipCount > 0);
         }
 
         if (v3Active)
@@ -1297,6 +1323,7 @@ internal static class BodyLodController
         st.PendingAnimDt = 0f;
         st.PendingArmsAnimDt = 0f;
         NativeBridge.ClearVisualPropSkip(player.Pointer);
+        NativeBridge.ClearPlayerAnimAndArms(player.Pointer, isDead: false);
 
         if (wasThrottled)
         {
@@ -1316,6 +1343,7 @@ internal static class BodyLodController
         if (!Plugin.IsHeadlessModeActive)
         {
             NativeBridge.ClearVisualPropSkip(player.Pointer);
+            NativeBridge.ClearPlayerAnimAndArms(player.Pointer, isDead: true);
         }
 
         long key = player.Pointer.ToInt64();

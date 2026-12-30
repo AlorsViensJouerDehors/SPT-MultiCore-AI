@@ -3,20 +3,18 @@ use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::bsg_common::{
-    FRAME_INDEX, IN_RAID, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME, MC_OFF_IS_PRONE, MC_OFF_PLAYER,
+    FRAME_INDEX, IN_RAID, MAIN_PLAYER_PTR, MC_OFF_FREEFALL_TIME, MC_OFF_IS_PRONE,
     MC_OFF_POSE_LEVEL, MC_OFF_PREV_POS, PLAYER_OFF_MC, Vec3, is_ai_player, is_human_player,
     now_qpc, qpc_ticks_per_us,
 };
-use crate::hook::{InlineHook, RelaySlab};
+use crate::hook::RelaySlab;
 
-// ==================== Verified EFT 1.3.5.1.48982 Offsets & RVAs (ALL ICF=1!) ====================
-const RVA_MC_ANIMATOR_STATES_LATE_UPDATE: usize = 0x0880320; // EFT.MovementContext.AnimatorStatesLateUpdate (ICF=1)
-// Exact verified 11-byte non-RIP-relative prologue at GA!0x0880320:
-//   48 83 EC 38              sub rsp, 38h
-//   80 B9 60 03 00 00 00     cmp byte ptr [rcx + 0x360], 0
-const SIG_MC_ANIMATOR_STATES_LATE_UPDATE: [u8; 11] = [
-    0x48, 0x83, 0xEC, 0x38, 0x80, 0xB9, 0x60, 0x03, 0x00, 0x00, 0x00,
-];
+// Note: `EFT.MovementContext.AnimatorStatesLateUpdate` (GA!0x0880320, 76B) is inlined into
+// `EFT.Player.LateUpdate` (GA!0x25B86E0 +0xB3: `cmp byte ptr [rcx+0x360], 0`).
+// Therefore V3-KIN injects `(motion, dt)` directly inside `unity_hooks::detour_update_avatars`
+// at the exact moment a bot's BodyAnimator is skipped — the exact same Unity PlayerLoop slot where
+// vanilla `OnStateMove` writes `[mc + 0x360..0x370]` right before `Player.LateUpdate` consumes it!
+// Zero extra inline hook, zero hash lookup, zero main-player/T0/T1 overhead.
 
 // Verified EFT.Player field offsets
 const PLAYER_OFF_INPUT_DIR: usize = 0x00A8; // Vector2 <InputDirection>
@@ -72,8 +70,6 @@ pub static STAT_V30_MC_WORK_US: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_MC_COVER_SCORED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_MC_INTENTS_VALID: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V30_MC_INTENTS_EXPIRED: AtomicU64 = AtomicU64::new(0);
-
-static mut HOOK_MC_ANIM_STATES_LATE: InlineHook = InlineHook::empty();
 
 // ==================== FFI Input / Output POD Structs ====================
 
@@ -333,67 +329,11 @@ static mut HEARING_RING: [HearingEvent; MAX_HEARING_EVENTS] = [HearingEvent {
 }; MAX_HEARING_EVENTS];
 static HEARING_WRITE_HEAD: AtomicUsize = AtomicUsize::new(0);
 
-// ==================== Lock-Free Skipped BodyAnimator Tracker (for V3-KIN!) ====================
-// Written by `unity_hooks::detour_update_avatars` on Main Thread whenever a BodyAnimator is skipped;
-// read moments later in `detour_mc_animator_states_late_update` on Main Thread.
-const SKIP_TRACK_SLOTS: usize = 128;
-#[derive(Clone, Copy)]
-struct SkippedBodySlot {
-    player_ptr: usize,
-    skipped_frame: u64,
-}
-impl SkippedBodySlot {
-    const EMPTY: Self = Self { player_ptr: 0, skipped_frame: 0 };
-}
-static mut SKIPPED_BODY_TABLE: [SkippedBodySlot; SKIP_TRACK_SLOTS] =
-    [SkippedBodySlot::EMPTY; SKIP_TRACK_SLOTS];
-
-// Also keep a fast T3 offscreen non-combat player table for bit 40 `ArmsLateUpdate` 10Hz throttle!
+// ==================== T3 Offscreen Non-Combat Player Table (for bit 40 V3-ARMS) ====================
 const MAX_T3_ARMS_PLAYERS: usize = 128;
 static mut T3_ARMS_BUFS: [[usize; MAX_T3_ARMS_PLAYERS]; 2] = [[0; MAX_T3_ARMS_PLAYERS]; 2];
 static mut T3_ARMS_COUNTS: [usize; 2] = [0, 0];
 static ACTIVE_T3_ARMS_BUF: AtomicUsize = AtomicUsize::new(0);
-
-#[inline(always)]
-pub fn mark_body_anim_skipped(player_ptr: usize) {
-    if player_ptr < 0x10000 {
-        return;
-    }
-    let f = FRAME_INDEX.load(Ordering::Relaxed);
-    let idx = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (SKIP_TRACK_SLOTS - 1);
-    unsafe {
-        // Linear probe up to 4 slots to avoid hash collisions across 30-60 bots
-        for probe in 0..4 {
-            let s = &mut SKIPPED_BODY_TABLE[(idx + probe) & (SKIP_TRACK_SLOTS - 1)];
-            if s.player_ptr == player_ptr || s.skipped_frame != f {
-                s.player_ptr = player_ptr;
-                s.skipped_frame = f;
-                return;
-            }
-        }
-        SKIPPED_BODY_TABLE[idx] = SkippedBodySlot {
-            player_ptr,
-            skipped_frame: f,
-        };
-    }
-}
-
-#[inline(always)]
-fn was_body_anim_skipped_this_frame(player_ptr: usize, frame: u64) -> bool {
-    if player_ptr < 0x10000 || frame == 0 {
-        return false;
-    }
-    let idx = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (SKIP_TRACK_SLOTS - 1);
-    unsafe {
-        for probe in 0..4 {
-            let s = &SKIPPED_BODY_TABLE[(idx + probe) & (SKIP_TRACK_SLOTS - 1)];
-            if s.player_ptr == player_ptr && s.skipped_frame == frame {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 pub unsafe fn sync_t3_arms_players(ptrs: *const usize, count: usize) {
     let next = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire) ^ 1;
@@ -1175,107 +1115,87 @@ pub unsafe fn read_latest_cover_topk(out: *mut BotCoverTopK, max_count: usize, m
 }
 
 // ==================== Bit 39: V3-KIN Decoupled Kinematic Locomotion Proxy ====================
-// Hooks GA!0x0880320 (`EFT.MovementContext.AnimatorStatesLateUpdate`, ICF=1):
-//   When M4-U1 skipped an AI's BodyAnimator on this frame (`was_body_anim_skipped_this_frame`),
-//   `OnStateMove` did NOT run, so `[mc + 0x360]` (`_scheduleDirectApplyMotion`) is still 0.
-//   If the bot has active movement intent (`Player._lastMovement` recent & non-zero InputDirection),
-//   we synthesize exact slope-projected analytic `(motion, dt)` and populate `[mc + 0x360..0x370]`
-//   right before calling vanilla `AnimatorStatesLateUpdate(mc)` -> `DirectApplyMotion` -> `SimpleCC.Move`!
-//   Result: 100% full-rate locomotion for Bosses, PMCs, Scavs, AND SAIN even while BodyAnimator is paused!
+// Called directly from `unity_hooks::detour_update_avatars` on Main Thread at the exact moment
+// a bot's BodyAnimator is skipped (`should_run == 0 && is_body != 0`).
+// Writes exact slope-projected `(motion, dt)` into `MovementContext` `[+0x360..+0x370]` so the
+// immediately following `EFT.Player.LateUpdate` (which inlines `AnimatorStatesLateUpdate`) consumes
+// it via vanilla `DirectApplyMotion -> SimpleCC.Move -> BifacialTransform.set_position()`!
 
-type VoidMcFn = unsafe extern "C" fn(*mut u8, *const u8);
-
-unsafe extern "C" fn detour_mc_animator_states_late_update(mc: *mut u8, method: *const u8) {
-    let orig: VoidMcFn = unsafe { core::mem::transmute(HOOK_MC_ANIM_STATES_LATE.trampoline) };
-
-    if ENABLE_V30_KINEMATIC_PROXY.load(Ordering::Relaxed)
-        && IN_RAID.load(Ordering::Relaxed)
-        && !mc.is_null()
+#[inline]
+pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize) {
+    if !ENABLE_V30_KINEMATIC_PROXY.load(Ordering::Relaxed)
+        || !IN_RAID.load(Ordering::Relaxed)
+        || player_ptr < 0x10000
     {
-        unsafe {
-            // Fast path: if vanilla OnStateMove ALREADY scheduled motion (+0x360 != 0), zero interference!
-            if *mc.add(MC_OFF_SCHED_APPLY) == 0 {
-                let player_ptr = *(mc.add(MC_OFF_PLAYER) as *const usize);
-                let frame = FRAME_INDEX.load(Ordering::Relaxed);
-                if was_body_anim_skipped_this_frame(player_ptr, frame) && is_ai_player(player_ptr) {
-                    let game_time = f32::from_bits(CURRENT_GAME_TIME_BITS.load(Ordering::Relaxed));
-                    let fallback_dt = f32::from_bits(CURRENT_FRAME_DT_BITS.load(Ordering::Relaxed));
-
-                    // Build lightweight stack BotSnap directly from live Player + MovementContext (0 allocations, ~15ns!)
-                    let mut b = BotSnap::EMPTY;
-                    b.player_ptr = player_ptr;
-                    b.mc_ptr = mc as usize;
-                    b.is_alive = 1;
-                    let p = player_ptr as *const u8;
-                    b.input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
-                    b.input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
-                    b.last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
-                    if b.input_x * b.input_x + b.input_y * b.input_y < 0.0001 {
-                        b.input_x = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
-                        b.input_y = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
-                    }
-                    b.forward = *(mc.add(MC_OFF_REAL_FORWARD) as *const Vec3);
-                    b.surface_normal = *(mc.add(MC_OFF_SURFACE_NORMAL) as *const Vec3);
-                    b.char_speed = *(mc.add(MC_OFF_CHAR_SPEED) as *const f32);
-                    b.max_speed = *(mc.add(MC_OFF_MAX_SPEED) as *const f32);
-                    b.sprint_speed = *(mc.add(MC_OFF_SPRINT_SPEED) as *const f32);
-                    b.state_speed_limit = *(mc.add(MC_OFF_STATE_SPEED_LIM) as *const f32);
-                    b.pose_level = *(mc.add(MC_OFF_POSE_LEVEL) as *const f32);
-                    b.last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
-                    b.freefall_time = *(mc.add(MC_OFF_FREEFALL_TIME) as *const f32);
-                    b.is_sprint = *mc.add(MC_OFF_IS_SPRINT_BTN);
-                    b.is_prone = *mc.add(MC_OFF_IS_PRONE);
-                    b.is_grounded = *mc.add(MC_OFF_IS_GROUNDED);
-                    b.in_mounted = *mc.add(MC_OFF_IN_MOUNTED);
-
-                    let (motion, dt, ok) = compute_kinematic_motion(&b, game_time, fallback_dt);
-                    if ok {
-                        *(mc.add(MC_OFF_SCHED_MOTION) as *mut Vec3) = motion;
-                        *(mc.add(MC_OFF_SCHED_DT) as *mut f32) = dt;
-                        *mc.add(MC_OFF_SCHED_APPLY) = 1;
-                        STAT_V30_KIN_STEPS.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
+        return;
     }
 
-    unsafe { orig(mc, method) };
+    unsafe {
+        if !is_ai_player(player_ptr) {
+            return;
+        }
+        let p = player_ptr as *const u8;
+        let mc_ptr = *(p.add(PLAYER_OFF_MC) as *const usize);
+        if mc_ptr < 0x10000 {
+            return;
+        }
+        let mc = mc_ptr as *mut u8;
+        // If vanilla already scheduled motion (+0x360 != 0), never overwrite!
+        if *mc.add(MC_OFF_SCHED_APPLY) != 0 {
+            return;
+        }
+
+        let game_time = f32::from_bits(CURRENT_GAME_TIME_BITS.load(Ordering::Relaxed));
+        let fallback_dt = f32::from_bits(CURRENT_FRAME_DT_BITS.load(Ordering::Relaxed));
+
+        let mut b = BotSnap::EMPTY;
+        b.player_ptr = player_ptr;
+        b.mc_ptr = mc_ptr;
+        b.is_alive = 1;
+        b.input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
+        b.input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
+        b.last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
+        if b.input_x * b.input_x + b.input_y * b.input_y < 0.0001 {
+            b.input_x = *(mc.add(MC_OFF_MOVE_DIR) as *const f32);
+            b.input_y = *(mc.add(MC_OFF_MOVE_DIR + 4) as *const f32);
+        }
+        b.forward = *(mc.add(MC_OFF_REAL_FORWARD) as *const Vec3);
+        b.surface_normal = *(mc.add(MC_OFF_SURFACE_NORMAL) as *const Vec3);
+        b.char_speed = *(mc.add(MC_OFF_CHAR_SPEED) as *const f32);
+        b.max_speed = *(mc.add(MC_OFF_MAX_SPEED) as *const f32);
+        b.sprint_speed = *(mc.add(MC_OFF_SPRINT_SPEED) as *const f32);
+        b.state_speed_limit = *(mc.add(MC_OFF_STATE_SPEED_LIM) as *const f32);
+        b.pose_level = *(mc.add(MC_OFF_POSE_LEVEL) as *const f32);
+        b.last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
+        b.freefall_time = *(mc.add(MC_OFF_FREEFALL_TIME) as *const f32);
+        b.is_sprint = *mc.add(MC_OFF_IS_SPRINT_BTN);
+        b.is_prone = *mc.add(MC_OFF_IS_PRONE);
+        b.is_grounded = *mc.add(MC_OFF_IS_GROUNDED);
+        b.in_mounted = *mc.add(MC_OFF_IN_MOUNTED);
+
+        let (motion, dt, ok) = compute_kinematic_motion(&b, game_time, fallback_dt);
+        if ok {
+            *(mc.add(MC_OFF_SCHED_MOTION) as *mut Vec3) = motion;
+            *(mc.add(MC_OFF_SCHED_DT) as *mut f32) = dt;
+            *mc.add(MC_OFF_SCHED_APPLY) = 1;
+            STAT_V30_KIN_STEPS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 // ==================== Lifecycle ====================
 
-pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
-    let mut mask: u64 = 0;
-
-    // Bit 39: V3-KIN MovementContext.AnimatorStatesLateUpdate
-    if let Ok(h) = unsafe {
-        InlineHook::install(
-            slab,
-            ga_base + RVA_MC_ANIMATOR_STATES_LATE_UPDATE,
-            detour_mc_animator_states_late_update as *const () as usize,
-            &SIG_MC_ANIMATOR_STATES_LATE_UPDATE,
-        )
-    } {
-        unsafe { HOOK_MC_ANIM_STATES_LATE = h };
-        mask |= 1u64 << 39;
-    }
-
-    // Bit 41: V3-MCBRAIN Persistent Rust Multi-Core Engine (pure software pool, always available!)
-    mask |= 1u64 << 41;
-
-    mask
+pub unsafe fn install_all(_ga_base: usize, _slab: &RelaySlab) -> u64 {
+    // Bit 39 (V3-KIN via M4-U1 detour_update_avatars direct injection) & Bit 41 (V3-MCBRAIN persistent pool)
+    (1u64 << 39) | (1u64 << 41)
 }
 
 pub unsafe fn uninstall_all() {
     ENABLE_V30_KINEMATIC_PROXY.store(false, Ordering::SeqCst);
     ENABLE_V30_MC_BRAIN_POOL.store(false, Ordering::SeqCst);
     shutdown_pool();
-    unsafe {
-        HOOK_MC_ANIM_STATES_LATE.uninstall();
-    }
 }
 
 pub fn reset_raid_state() {
@@ -1284,7 +1204,6 @@ pub fn reset_raid_state() {
     LAST_DISPATCH_QPC.store(0, Ordering::Relaxed);
     clear_t3_arms_players();
     unsafe {
-        SKIPPED_BODY_TABLE = [SkippedBodySlot::EMPTY; SKIP_TRACK_SLOTS];
         INTENT_BUFS[0].count = 0;
         INTENT_BUFS[1].count = 0;
         SNAP_BUFS[0].bot_count = 0;

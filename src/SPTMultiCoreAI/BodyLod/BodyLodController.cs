@@ -51,6 +51,7 @@ internal static class BodyLodController
         public bool BodyIsUnityWrapper;
         public IntPtr NativeBodyAnimatorPtr;
         public IntPtr NativeArmsAnimatorPtr;
+        public SimpleCharacterController CachedSimpleCc;
         public IntPtr SimpleCcPtr;
         public IntPtr PhysicalPtr;
         public bool IsCombatNow;
@@ -74,6 +75,7 @@ internal static class BodyLodController
         public bool RunArmsAnimTickThisFrame;
         public bool RunVisualPassThisFrame;
         public Vector3 LastPos;
+        public int LastRayOccFrame;
         public byte RayOccludedStreak;
         public bool RayOccluded;
 
@@ -166,6 +168,7 @@ internal static class BodyLodController
             s.BodyIsUnityWrapper = false;
             s.NativeBodyAnimatorPtr = IntPtr.Zero;
             s.NativeArmsAnimatorPtr = IntPtr.Zero;
+            s.CachedSimpleCc = null;
             s.SimpleCcPtr = IntPtr.Zero;
             s.PhysicalPtr = IntPtr.Zero;
             s.IsCombatNow = false;
@@ -178,6 +181,7 @@ internal static class BodyLodController
             s.BrainRoleChecked = false;
             s.IsBossOrGuard = false;
             s.IsSainBot = false;
+            s.LastRayOccFrame = 0;
             s.RayOccludedStreak = 0;
             s.RayOccluded = false;
         }
@@ -928,13 +932,31 @@ internal static class BodyLodController
 
             if (tier >= BodyLodTier.T2_FarVisible && !st.IsCombatNow && !st.CachedIsDead && t23Count < Capacity)
             {
-                if (st.SimpleCcPtr != IntPtr.Zero && !IsUnityObjectAlive(st.SimpleCcPtr))
+                if (st.CachedSimpleCc != null)
                 {
-                    st.SimpleCcPtr = IntPtr.Zero;
+                    IntPtr ccPtr = st.CachedSimpleCc.Pointer;
+                    if (!IsUnityObjectAlive(ccPtr))
+                    {
+                        st.CachedSimpleCc = null;
+                        st.SimpleCcPtr = IntPtr.Zero;
+                    }
+                    else
+                    {
+                        st.SimpleCcPtr = ccPtr;
+                    }
                 }
                 if (st.SimpleCcPtr == IntPtr.Zero)
                 {
-                    try { var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>(); if (cc != null && IsUnityObjectAlive(cc.Pointer)) st.SimpleCcPtr = cc.Pointer; } catch { }
+                    try
+                    {
+                        var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>();
+                        if (cc != null && IsUnityObjectAlive(cc.Pointer))
+                        {
+                            st.CachedSimpleCc = cc;
+                            st.SimpleCcPtr = cc.Pointer;
+                        }
+                    }
+                    catch { }
                 }
                 if (st.PhysicalPtr == IntPtr.Zero)
                 {
@@ -1411,6 +1433,7 @@ internal static class BodyLodController
 
         bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs;
         st.Tier = BodyLodTier.T0_Full;
+        st.LastRayOccFrame = 0;
         st.RayOccludedStreak = 0;
         st.RayOccluded = false;
         st.RunAnimTickThisFrame = true;
@@ -1436,13 +1459,15 @@ internal static class BodyLodController
         NativeBridge.MarkHostilityDirty();
 
         if (player == null) return;
+        IntPtr ptr = player.Pointer;
+        if (ptr == IntPtr.Zero) return;
         if (!Plugin.IsHeadlessModeActive)
         {
-            NativeBridge.ClearVisualPropSkip(player.Pointer);
-            NativeBridge.ClearPlayerAnimAndArms(player.Pointer, isDead: true);
+            NativeBridge.ClearVisualPropSkip(ptr);
+            NativeBridge.ClearPlayerAnimAndArms(ptr, isDead: true);
         }
 
-        long key = player.Pointer.ToInt64();
+        long key = ptr.ToInt64();
         if (!_ptrToSlot.TryGetValue(key, out int slotIdx)) return;
 
         var st = _slots[slotIdx];
@@ -1547,6 +1572,7 @@ internal static class BodyLodController
                 st.BodyIsUnityWrapper = false;
                 st.NativeBodyAnimatorPtr = IntPtr.Zero;
                 st.NativeArmsAnimatorPtr = IntPtr.Zero;
+                st.CachedSimpleCc = null;
                 st.SimpleCcPtr = IntPtr.Zero;
                 st.PhysicalPtr = IntPtr.Zero;
                 st.IsCombatNow = false;
@@ -1566,6 +1592,7 @@ internal static class BodyLodController
                 st.BrainRoleChecked = false;
                 st.IsBossOrGuard = false;
                 st.IsSainBot = false;
+                st.LastRayOccFrame = 0;
                 st.RayOccludedStreak = 0;
                 st.RayOccluded = false;
                 _ptrToSlot[ptrKey] = i;
@@ -1598,6 +1625,7 @@ internal static class BodyLodController
         st.BodyIsUnityWrapper = false;
         st.NativeBodyAnimatorPtr = IntPtr.Zero;
         st.NativeArmsAnimatorPtr = IntPtr.Zero;
+        st.CachedSimpleCc = null;
         st.SimpleCcPtr = IntPtr.Zero;
         st.PhysicalPtr = IntPtr.Zero;
         st.IsCombatNow = false;
@@ -1607,6 +1635,7 @@ internal static class BodyLodController
         st.BrainRoleChecked = false;
         st.IsBossOrGuard = false;
         st.IsSainBot = false;
+        st.LastRayOccFrame = 0;
         st.RayOccludedStreak = 0;
         st.RayOccluded = false;
     }
@@ -1665,27 +1694,38 @@ internal static class BodyLodController
             Vector3 chestPos = st.LastPos + new Vector3(0f, 0.95f, 0f);
             Vector3 headPos = st.LastPos + new Vector3(0f, 1.75f, 0f);
 
-            bool hasChest = AsyncBatchRaycastPool.TryGetCachedHit(keyChest, frameCounter, maxAgeFrames: 10, out bool hitChest, out float distChest);
-            bool hasHead = AsyncBatchRaycastPool.TryGetCachedHit(keyHead, frameCounter, maxAgeFrames: 10, out bool hitHead, out float distHead);
+            bool hasChest = AsyncBatchRaycastPool.TryGetCachedHit(keyChest, frameCounter, maxAgeFrames: 10, out bool hitChest, out float distChest, out int frameChest);
+            bool hasHead = AsyncBatchRaycastPool.TryGetCachedHit(keyHead, frameCounter, maxAgeFrames: 10, out bool hitHead, out float distHead, out int frameHead);
 
             if (hasChest && hasHead)
             {
+                int latestSampleFrame = Math.Max(frameChest, frameHead);
+                int oldestSampleFrame = Math.Min(frameChest, frameHead);
                 float dChest = Vector3.Distance(camPos, chestPos);
                 float dHead = Vector3.Distance(camPos, headPos);
                 bool solidBlocked = hitChest && hitHead &&
                                     distChest > 0f && distChest < (dChest - 1.5f) &&
                                     distHead > 0f && distHead < (dHead - 1.5f);
-                if (solidBlocked)
-                {
-                    if (st.RayOccludedStreak < 4) st.RayOccludedStreak++;
-                    if (st.RayOccludedStreak >= 2) st.RayOccluded = true;
-                }
-                else
+                if (!solidBlocked)
                 {
                     // 0-frame instant wake the moment either chest or head clears the solid wall!
+                    st.LastRayOccFrame = latestSampleFrame;
                     st.RayOccludedStreak = 0;
                     st.RayOccluded = false;
                 }
+                else if (oldestSampleFrame > st.LastRayOccFrame)
+                {
+                    // Only advance streak when a brand-new dual-ray pair arrives (true 2-round debounce)
+                    st.LastRayOccFrame = latestSampleFrame;
+                    if (st.RayOccludedStreak < 4) st.RayOccludedStreak++;
+                    if (st.RayOccludedStreak >= 2) st.RayOccluded = true;
+                }
+            }
+            else
+            {
+                // Fail-open if ray results expired or pool cleared: never leave a visible bot stuck in T3
+                st.RayOccludedStreak = 0;
+                st.RayOccluded = false;
             }
 
             if (st.RayOccluded) occludedNow++;
@@ -1724,7 +1764,11 @@ internal static class BodyLodController
             try
             {
                 var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>();
-                if (cc != null) st.SimpleCcPtr = cc.Pointer;
+                if (cc != null && IsUnityObjectAlive(cc.Pointer))
+                {
+                    st.CachedSimpleCc = cc;
+                    st.SimpleCcPtr = cc.Pointer;
+                }
             }
             catch { }
             try

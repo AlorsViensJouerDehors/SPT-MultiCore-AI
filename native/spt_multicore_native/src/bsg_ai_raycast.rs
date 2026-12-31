@@ -318,7 +318,13 @@ pub unsafe fn publish_batch_results(results: *const BatchRayResult, count: usize
     unsafe {
         for i in 0..clamped {
             let r = *results.add(i);
-            if !r.from.x.is_finite() || !r.to.x.is_finite() {
+            if !r.from.x.is_finite()
+                || !r.from.y.is_finite()
+                || !r.from.z.is_finite()
+                || !r.to.x.is_finite()
+                || !r.to.y.is_finite()
+                || !r.to.z.is_finite()
+            {
                 continue;
             }
             let hash = compute_segment_hash(r.from, r.to, r.layer_mask, r.query_trigger);
@@ -412,7 +418,11 @@ unsafe extern "C" fn detour_cover_raycast4(
             COVER_TOL_SQ,
         ) {
             if !out_hit.is_null() {
-                *out_hit = entry.hit;
+                *out_hit = if entry.has_hit != 0 {
+                    entry.hit
+                } else {
+                    RayCacheEntry::EMPTY.hit
+                };
             }
             if age >= 2 {
                 enqueue_pending_ray(from, to, layer_mask, 0, hash);
@@ -633,10 +643,18 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
         }
     }
 
-    // Require all 5 call sites verified so telemetry & behavior stay 100% consistent
+    // Require all 5 call sites verified so telemetry & behavior stay 100% consistent;
+    // if partial verification occurred, clear all patch descriptors so sync_ray_patches() never activates a subset.
     if installed_any == 0x1F {
         1u64 << 43
     } else {
+        unsafe {
+            PATCH_CANSHOOT_FWD = AtomicCodePatch::empty();
+            PATCH_CANSHOOT_REV = AtomicCodePatch::empty();
+            PATCH_CHECKSHOT_HIDE = AtomicCodePatch::empty();
+            PATCH_VISION_DOCAST = AtomicCodePatch::empty();
+            PATCH_VISION_CANSHOOT = AtomicCodePatch::empty();
+        }
         0
     }
 }

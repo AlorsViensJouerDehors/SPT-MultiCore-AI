@@ -128,6 +128,7 @@ public class Plugin : BasePlugin
         void OnNativeConfigChanged(object sender, EventArgs args)
         {
             BodyLodController.RestoreAllTrackedToVanilla("NativeConfigChanged");
+            MultiCoreCoverPatches.Apply(HarmonyInstance);
             NativeBridge.ApplyCurrentPolicy("NativeConfigChanged");
             if (!IsHeadlessModeActive)
             {

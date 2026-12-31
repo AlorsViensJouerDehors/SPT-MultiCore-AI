@@ -33,7 +33,10 @@ internal static class MultiCoreCoverPatches
 
     internal static void Apply(Harmony harmony)
     {
-        Attached = false;
+        if (Attached || harmony == null)
+        {
+            return;
+        }
         if (Plugin.IsHeadlessModeActive || !ModConfig.V3MultiCoreBrainPool.Value || !ModConfig.V32CoverFastPath.Value)
         {
             return;

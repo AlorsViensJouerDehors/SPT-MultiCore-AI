@@ -1150,20 +1150,27 @@ unsafe fn pack_single_bot_native(inp: &McBotInput) -> BotSnap {
         return b;
     }
 
-    unsafe {
-        let p = inp.player_ptr as *const u8;
-        // Live UnityEngine.Object.m_CachedPtr (+0x10) guard: never dereference fields of a destroyed Player!
-        if *(p.add(0x10) as *const usize) < 0x10000 {
+    // Kernel-SEH safe read of UnityEngine.Object.m_CachedPtr (+0x10): never faults even if freed/unmapped!
+    match crate::win32::safe_read_val::<usize>(inp.player_ptr.wrapping_add(0x10)) {
+        Some(cached) if cached >= 0x10000 => {}
+        _ => {
             b.is_alive = 0;
             return b;
         }
+    }
+
+    unsafe {
+        let p = inp.player_ptr as *const u8;
         b.input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
         b.input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
         b.last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
 
         let mc_ptr = *(p.add(PLAYER_OFF_MC) as *const usize);
         b.mc_ptr = mc_ptr;
-        if mc_ptr >= 0x10000 {
+        if mc_ptr >= 0x10000
+            && crate::win32::safe_read_val::<usize>(mc_ptr.wrapping_add(MC_OFF_PLAYER))
+                == Some(inp.player_ptr)
+        {
             let mc = mc_ptr as *const u8;
             b.pos = *(mc.add(MC_OFF_PREV_POS) as *const Vec3);
             b.forward = *(mc.add(MC_OFF_REAL_FORWARD) as *const Vec3);
@@ -1186,27 +1193,29 @@ unsafe fn pack_single_bot_native(inp: &McBotInput) -> BotSnap {
             }
         }
 
-        if inp.bot_ptr >= 0x10000 {
+        if inp.bot_ptr >= 0x10000
+            && matches!(
+                crate::win32::safe_read_val::<usize>(inp.bot_ptr.wrapping_add(0x10)),
+                Some(cached) if cached >= 0x10000
+            )
+        {
             let bot = inp.bot_ptr as *const u8;
-            // BotOwner inherits MonoBehaviour -> UnityEngine.Object.m_CachedPtr at +0x10
-            if *(bot.add(0x10) as *const usize) >= 0x10000 {
-                let mem_ptr = *(bot.add(BOT_OFF_MEMORY) as *const usize);
-                if mem_ptr >= 0x10000 {
-                    let mem = mem_ptr as *const u8;
-                    b.is_in_cover = *mem.add(MEM_OFF_IS_IN_COVER);
-                    b.under_fire_end = *(mem.add(MEM_OFF_UNDER_FIRE_END) as *const f32);
-                    let enemy_ptr = *(mem.add(MEM_OFF_GOAL_ENEMY) as *const usize);
-                    if enemy_ptr >= 0x10000 {
-                        let en = enemy_ptr as *const u8;
-                        b.has_goal_enemy = 1;
-                        b.goal_enemy_visible = *en.add(ENEMY_OFF_IS_VISIBLE);
-                        b.goal_enemy_pos = *(en.add(ENEMY_OFF_LAST_POS) as *const Vec3);
-                    }
+            let mem_ptr = *(bot.add(BOT_OFF_MEMORY) as *const usize);
+            if mem_ptr >= 0x10000 {
+                let mem = mem_ptr as *const u8;
+                b.is_in_cover = *mem.add(MEM_OFF_IS_IN_COVER);
+                b.under_fire_end = *(mem.add(MEM_OFF_UNDER_FIRE_END) as *const f32);
+                let enemy_ptr = *(mem.add(MEM_OFF_GOAL_ENEMY) as *const usize);
+                if enemy_ptr >= 0x10000 {
+                    let en = enemy_ptr as *const u8;
+                    b.has_goal_enemy = 1;
+                    b.goal_enemy_visible = *en.add(ENEMY_OFF_IS_VISIBLE);
+                    b.goal_enemy_pos = *(en.add(ENEMY_OFF_LAST_POS) as *const Vec3);
                 }
-                let shoot_ptr = *(bot.add(BOT_OFF_SHOOT_DATA) as *const usize);
-                if shoot_ptr >= 0x10000 {
-                    b.is_shooting = *((shoot_ptr + SHOOT_OFF_SHOOTING) as *const u8);
-                }
+            }
+            let shoot_ptr = *(bot.add(BOT_OFF_SHOOT_DATA) as *const usize);
+            if shoot_ptr >= 0x10000 {
+                b.is_shooting = *((shoot_ptr + SHOOT_OFF_SHOOTING) as *const u8);
             }
         }
     }
@@ -1439,24 +1448,26 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
         return;
     }
 
+    // Kernel-SEH safe read of Player m_CachedPtr (+0x10) before touching any Player/MC fields
+    match crate::win32::safe_read_val::<usize>(player_ptr.wrapping_add(0x10)) {
+        Some(cached) if cached >= 0x10000 => {}
+        _ => return,
+    }
+
     unsafe {
         if !is_ai_player(player_ptr) {
             return;
         }
         let p = player_ptr as *const u8;
-        // Defense-in-depth UnityEngine.Object.m_CachedPtr (+0x10) guard against destroyed Player
-        if *(p.add(0x10) as *const usize) < 0x10000 {
-            return;
-        }
-        let mc_ptr = *(p.add(PLAYER_OFF_MC) as *const usize);
-        if mc_ptr < 0x10000 {
+        let mc_ptr = match crate::win32::safe_read_val::<usize>(player_ptr.wrapping_add(PLAYER_OFF_MC)) {
+            Some(v) if v >= 0x10000 => v,
+            _ => return,
+        };
+        // Defense-in-depth pointer validity check: MovementContext._player (+0x40) must point back to player_ptr!
+        if crate::win32::safe_read_val::<usize>(mc_ptr.wrapping_add(MC_OFF_PLAYER)) != Some(player_ptr) {
             return;
         }
         let mc = mc_ptr as *mut u8;
-        // Defense-in-depth pointer validity check: MovementContext._player (+0x40) must point back to player_ptr!
-        if *(mc.add(MC_OFF_PLAYER) as *const usize) != player_ptr {
-            return;
-        }
         // If vanilla already scheduled motion (+0x360 != 0), never overwrite!
         if *mc.add(MC_OFF_SCHED_APPLY) != 0 {
             return;

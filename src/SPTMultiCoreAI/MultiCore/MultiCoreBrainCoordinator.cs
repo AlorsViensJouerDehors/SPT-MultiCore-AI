@@ -428,7 +428,30 @@ internal static class MultiCoreBrainCoordinator
                 {
                     long rayKey = baseKey ^ (uint)cid;
                     // Require 8-core AsyncBatchRaycastPool to have positively confirmed solid cover occlusion!
-                    if (!AsyncBatchRaycastPool.TryGetCachedHit(rayKey, _lastFrameCounter, maxAgeFrames: 12, out bool hasHit, out _) || !hasHit)
+                    if (!AsyncBatchRaycastPool.TryGetCachedHit(rayKey, _lastFrameCounter, maxAgeFrames: 12, out bool hasHit, out _))
+                    {
+                        // On-demand enqueue for next query instead of speculative per-frame spray
+                        Vector3 threatPos = centerPos;
+                        if (carePositions != null && carePositions.Count > 0)
+                        {
+                            foreach (Vector3 cp in carePositions)
+                            {
+                                threatPos = cp;
+                                break;
+                            }
+                        }
+                        Vector3 coverEye = gpos + new Vector3(0f, 1.45f, 0f);
+                        Vector3 threatEye = threatPos + new Vector3(0f, 1.45f, 0f);
+                        AsyncBatchRaycastPool.EnqueueSegment(
+                            rayKey,
+                            in coverEye,
+                            in threatEye,
+                            AsyncBatchRaycastPool.SolidOcclusionMask,
+                            QueryTriggerInteraction.Ignore,
+                            publishToNative: false);
+                        continue;
+                    }
+                    if (!hasHit)
                     {
                         continue;
                     }

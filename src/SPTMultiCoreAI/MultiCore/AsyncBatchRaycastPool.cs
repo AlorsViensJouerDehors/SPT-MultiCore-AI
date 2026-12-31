@@ -255,17 +255,26 @@ internal static unsafe class AsyncBatchRaycastPool
         cur.FrameId = frameId;
     }
 
+    private const int ReservedOcclusionSlots = 32;
+
     internal static bool TryGetCachedHit(long key, int currentFrame, int maxAgeFrames, out bool hasHit, out float distance)
+    {
+        return TryGetCachedHit(key, currentFrame, maxAgeFrames, out hasHit, out distance, out _);
+    }
+
+    internal static bool TryGetCachedHit(long key, int currentFrame, int maxAgeFrames, out bool hasHit, out float distance, out int resultFrameId)
     {
         if (_results.TryGetValue(key, out var r) && (currentFrame - r.FrameId) <= maxAgeFrames)
         {
             hasHit = r.HasHit;
             distance = r.Distance;
+            resultFrameId = r.FrameId;
             TotalCacheHits++;
             return true;
         }
         hasHit = false;
         distance = -1f;
+        resultFrameId = -1;
         return false;
     }
 
@@ -276,7 +285,10 @@ internal static unsafe class AsyncBatchRaycastPool
     internal static int DrainNativePendingRays()
     {
         if (!_initialized || _failedPermanently || !NativeBridge.IsV32RayCacheActiveNow) return 0;
-        int n = NativeBridge.RayDrainPending(_drainScratch, MaxRaysPerBatch);
+        int budget = ModConfig.V32RayOcclusionLod.Value
+            ? Math.Max(1, MaxRaysPerBatch - ReservedOcclusionSlots)
+            : MaxRaysPerBatch;
+        int n = NativeBridge.RayDrainPending(_drainScratch, budget);
         int enqueued = 0;
         for (int i = 0; i < n; i++)
         {

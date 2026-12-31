@@ -74,6 +74,18 @@ public enum ShadowCascadeMode
 
 internal static class ModConfig
 {
+    internal const int CurrentConfigVersion = 1;
+
+    // Minimal duck-typed tag recognized by BepInEx ConfigurationManager to hide internal keys from F12 UI
+    private sealed class ConfigurationManagerAttributes
+    {
+        public bool? Browsable;
+        public bool? ReadOnly;
+    }
+
+    // 0. Internal
+    internal static ConfigEntry<int> ConfigVersion;
+
     // 1. General
     internal static ConfigEntry<bool> RuntimeActive;
     internal static ConfigEntry<M1StagePreset> M1Stage;
@@ -371,7 +383,18 @@ internal static class ModConfig
 
     internal static void Bind(ConfigFile config)
     {
+        bool hadExistingCfg = File.Exists(config.ConfigFilePath);
         string defaultLogsDir = ResolveDefaultLogsDir();
+
+        // === 0. Internal ===
+        ConfigVersion = config.Bind(
+            "0. Internal",
+            "ConfigVersion",
+            0,
+            new ConfigDescription(
+                "Internal config schema version for one-time migration on upgrade. Do not edit manually.",
+                null,
+                new ConfigurationManagerAttributes { Browsable = false, ReadOnly = true }));
 
         // === 1. General ===
         RuntimeActive = config.Bind(
@@ -1162,5 +1185,76 @@ internal static class ModConfig
             new ConfigDescription(
                 "v3.1 主相机 LOD 缓存最大复用时间 (ms)（默认 66ms ≈ 15Hz 保底刷新）",
                 new AcceptableValueRange<int>(16, 150)));
+
+        MigrateIfNeeded(config, hadExistingCfg);
+    }
+
+    private static void MigrateIfNeeded(ConfigFile config, bool hadExistingCfg)
+    {
+        if (!hadExistingCfg)
+        {
+            ConfigVersion.Value = CurrentConfigVersion;
+            return;
+        }
+
+        int oldVersion = ConfigVersion.Value;
+        if (oldVersion >= CurrentConfigVersion)
+        {
+            return;
+        }
+
+        bool prevSaveOnSet = config.SaveOnConfigSet;
+        config.SaveOnConfigSet = false;
+        var migrated = new System.Collections.Generic.List<string>(6);
+
+        try
+        {
+            if (oldVersion < 1)
+            {
+                // Upgrade legacy stages (M1c/M4_v1/V2_Full -> V3_Full), preserving deliberate Off
+                if (M1Stage.Value != M1StagePreset.Off && M1Stage.Value < M1StagePreset.V3_Full)
+                {
+                    var prev = M1Stage.Value;
+                    M1Stage.Value = M1StagePreset.V3_Full;
+                    migrated.Add($"M1Stage:{prev}->V3_Full");
+                }
+
+                // v2.6.0 -> v2.6.1+ spin defaults
+                if (V25JobQueueSpinUs.Value == 60)
+                {
+                    V25JobQueueSpinUs.Value = 0;
+                    migrated.Add("V25JobQueueSpinUs:60->0");
+                }
+                if (V26JobQueueStealSpinPatch.Value)
+                {
+                    V26JobQueueStealSpinPatch.Value = false;
+                    migrated.Add("V26JobQueueStealSpinPatch:true->false");
+                }
+
+                // v3.0/v3.1 -> v3.2 defaults
+                if (V3MultiCoreBrainPool.Value)
+                {
+                    V3MultiCoreBrainPool.Value = false;
+                    migrated.Add("V3MultiCoreBrainPool:true->false");
+                }
+                if (!V3AsyncBatchRaycast.Value)
+                {
+                    V3AsyncBatchRaycast.Value = true;
+                    migrated.Add("V3AsyncBatchRaycast:false->true");
+                }
+            }
+
+            ConfigVersion.Value = CurrentConfigVersion;
+            config.Save();
+        }
+        finally
+        {
+            config.SaveOnConfigSet = prevSaveOnSet;
+        }
+
+        Plugin.LogSource?.LogInfo(
+            migrated.Count > 0
+                ? $"[ModConfig] Migrated legacy config v{oldVersion} -> v{CurrentConfigVersion}: {string.Join(", ", migrated)}"
+                : $"[ModConfig] Stamped config schema v{oldVersion} -> v{CurrentConfigVersion} (all settings already current).");
     }
 }

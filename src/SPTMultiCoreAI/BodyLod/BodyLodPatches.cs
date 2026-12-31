@@ -38,6 +38,8 @@ internal static class BodyLodPatches
         }
         Patch(harmony, typeof(Player), "ApplyShot", AnyInstance, nameof(ApplyShot_Prefix), Priority.First);
         Patch(harmony, typeof(LocalPlayer), "OnDead", AnyInstance, nameof(LocalPlayer_OnDead_Prefix), Priority.First);
+        Patch(harmony, typeof(Player), "OnDestroy", AnyInstance, nameof(Player_OnDestroyOrDispose_Prefix), Priority.First);
+        Patch(harmony, typeof(Player), "Dispose", AnyInstance, nameof(Player_OnDestroyOrDispose_Prefix), Priority.First);
 
         // If another mod (e.g. Fika) hooked GameWorld.BallisticsTick before Rust native init,
         // attach a lightweight Harmony fallback guard so P1-01 bullet hit-reg sync stays 0-frame!
@@ -150,6 +152,11 @@ internal static class BodyLodPatches
     private static void LocalPlayer_OnDead_Prefix(LocalPlayer __instance)
     {
         BodyLodController.OnPlayerDeadRestore(__instance);
+    }
+
+    private static void Player_OnDestroyOrDispose_Prefix(Player __instance)
+    {
+        BodyLodController.OnPlayerDestroyed(__instance);
     }
 
     private static void BallisticsTick_Prefix()

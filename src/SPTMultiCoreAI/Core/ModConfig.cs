@@ -219,6 +219,9 @@ internal static class ModConfig
     internal static ConfigEntry<int> V3BrainWorkerCount;
     internal static ConfigEntry<int> V3BrainIntervalMs;
     internal static ConfigEntry<bool> V3AsyncBatchRaycast;
+    internal static ConfigEntry<bool> V32RayCacheConsumer;
+    internal static ConfigEntry<bool> V32RayOcclusionLod;
+    internal static ConfigEntry<bool> V32CoverFastPath;
 
     // 15. V3.1: Engine Wait-Reduction & Spatial Acceleration (active in V3_Full)
     internal static ConfigEntry<bool> V31MainLodCache;
@@ -350,6 +353,9 @@ internal static class ModConfig
             "|mcb=", V3MultiCoreBrainPool.Value ? "1" : "0",
             "|mcw=", V3BrainWorkerCount.Value,
             "|ray=", V3AsyncBatchRaycast.Value ? "1" : "0",
+            "|rc=", V32RayCacheConsumer.Value ? "1" : "0",
+            "|rocc=", V32RayOcclusionLod.Value ? "1" : "0",
+            "|cfp=", V32CoverFastPath.Value ? "1" : "0",
             "|mlod=", V31MainLodCache.Value ? "1" : "0",
             "|mlm=", V31MainLodMoveMeters.Value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
             "|mla=", V31MainLodMaxAgeMs.Value);
@@ -742,8 +748,8 @@ internal static class ModConfig
         M4G1cHostilityIntervalMs = config.Bind(
             "9. M4 (Rust Native v1)",
             "M4G1cHostilityIntervalMs",
-            1000,
-            new ConfigDescription("M4-G1c 阵营敌对稳态刷新间隔 (ms)（v2.6.1 默认 1000ms = 1Hz + 刷人/死亡/交火首枪 0 帧立即刷新，消除 1.8%~2.3% 主线程常驻重算开销；0=100%每帧原版）", new AcceptableValueRange<int>(0, 2000)));
+            250,
+            new ConfigDescription("M4-G1c 阵营敌对稳态刷新间隔 (ms)（v3.2.1 默认 250ms = 4Hz + 刷人/死亡/交火首枪 0 帧立即刷新，兼顾 >95% 主线程减负与动态转敌响应速度；0=100%每帧原版）", new AcceptableValueRange<int>(0, 2000)));
 
         // === 10. V2: Verified Zero-Side-Effect BSG + Unity Native Takeovers ===
         V2Enable = config.Bind(
@@ -1092,7 +1098,7 @@ internal static class ModConfig
             "14. V3.0 (True Multi-Core AI)",
             "V3MultiCoreBrainPool",
             false,
-            "v3.0 [bit 41 V3-MCB・默认关闭待 v3.1 消费端接入]: 启用 Rust 常驻多核决策/空间工作线程池（原生偏移直读打包世界快照 + 静态掩体 SoA Top-4 预评分；v3.0 阶段尚未接入游戏消费端，默认关闭避免无收益空转）");
+            "v3.2 [bit 41 V3-MCB・可选实验开关，默认关闭]: 启用 Rust 常驻多核决策/空间工作线程池（40m CSR 空间网格 Top-4 掩体预评分；实测常规海关非交战掩体快路径命中率低，默认关闭以避免后台线程与静态表上传空转）");
 
         V3BrainWorkerCount = config.Bind(
             "14. V3.0 (True Multi-Core AI)",
@@ -1113,8 +1119,26 @@ internal static class ModConfig
         V3AsyncBatchRaycast = config.Bind(
             "14. V3.0 (True Multi-Core AI)",
             "V3AsyncBatchRaycast",
+            true,
+            "v3.2 [默认开启]: 启用 8 核 Unity Job System 异步批量射线池（RaycastCommand.ScheduleBatch 子切片派发，并行执行中远距 AI 视觉/射界/掩体射线与实心墙体遮挡验证；原版与 SAIN 均可收益）");
+
+        V32RayCacheConsumer = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V32RayCacheConsumer",
+            true,
+            "v3.2 [bit 43 V3.2-RAY・默认开启]: 零桥接重定向 5 处 AI 视觉与掩体射线调用点（EnemyPartVision.DoCastAndCacheObstacles/CheckCanShoot + AIUtility.CanShootToTarget + CoverFindLibrary.CheckCanShotHide），近战 <=15m(视觉)/<=10m(掩体) 100% 同步直通，中远距消费 8 核异步批处理结果并保留完整烟雾/植被/碰撞体存活校验");
+
+        V32RayOcclusionLod = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V32RayOcclusionLod",
+            true,
+            "v3.2 [V3.2-OCC・默认开启]: 利用 8 核异步射线池对视锥内 >30m 非开镜 AI 每 3 帧做胸+头双点实心建筑/山体（TerrainLowPoly，排除玻璃/草丛/角色）遮挡验证，连续 2 轮被实心墙挡住安全降入 T3（绝不隐藏视锥内模型、任一点通透 0 帧唤醒），消除户外图面向建筑群时的“假可见”掉帧");
+
+        V32CoverFastPath = config.Bind(
+            "14. V3.0 (True Multi-Core AI)",
+            "V32CoverFastPath",
             false,
-            "v3.0 [默认关闭待 v3.1 消费端接入]: 启用 8 核 Unity Job System 异步批量射线池（RaycastCommand.ScheduleBatch 子切片派发；v3.0 阶段尚未接入游戏消费端，默认关闭避免无收益空转）");
+            "v3.2 [V3.2-COV・可选实验开关，默认关闭]: 将 Rust 40m CSR Top-4 预评分掩体接入 CoverPointMaster.GetCoverPointMain2 快路径（需同时开启 V3MultiCoreBrainPool，仅服务原版远距非交战 AI）");
 
         // === 15. V3.1: Engine Wait-Reduction & Spatial Acceleration ===
         V31MainLodCache = config.Bind(

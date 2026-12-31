@@ -50,8 +50,69 @@ unsafe extern "system" {
         lpBaseAddress: *const c_void,
         dwSize: usize,
     ) -> i32;
+    pub fn ReadProcessMemory(
+        hProcess: *mut c_void,
+        lpBaseAddress: *const c_void,
+        lpBuffer: *mut c_void,
+        nSize: usize,
+        lpNumberOfBytesRead: *mut usize,
+    ) -> i32;
     pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
+}
+
+/// Safely reads a Copy value from an untrusted virtual address in the current process
+/// via kernel-SEH-backed `ReadProcessMemory(GetCurrentProcess(), ...)`.
+/// Never raises 0xC0000005 even on freed, unmapped, guard, or non-canonical addresses.
+#[inline]
+pub fn safe_read_val<T: Copy>(addr: usize) -> Option<T> {
+    let sz = core::mem::size_of::<T>();
+    if addr < 0x10000 || addr > 0x0000_7FFF_FFFF_0000usize.saturating_sub(sz) {
+        return None;
+    }
+    let mut val = core::mem::MaybeUninit::<T>::uninit();
+    let mut bytes_read: usize = 0;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            val.as_mut_ptr() as *mut c_void,
+            sz,
+            &mut bytes_read,
+        )
+    };
+    if ok != 0 && bytes_read == sz {
+        Some(unsafe { val.assume_init() })
+    } else {
+        None
+    }
+}
+
+/// Reads PE OptionalHeader.SizeOfImage from a loaded module base, or returns 0 if invalid.
+pub fn get_module_image_size(base: usize) -> usize {
+    if base < 0x10000 {
+        return 0;
+    }
+    let dos_sig: u16 = match safe_read_val(base) {
+        Some(v) => v,
+        None => return 0,
+    };
+    if dos_sig != 0x5A4D {
+        return 0;
+    }
+    let e_lfanew = match safe_read_val::<u32>(base + 0x3C) {
+        Some(v) if v > 0 && v <= 0x4000 => v as usize,
+        _ => return 0,
+    };
+    let pe_sig: u32 = match safe_read_val(base + e_lfanew) {
+        Some(v) => v,
+        None => return 0,
+    };
+    if pe_sig != 0x0000_4550 {
+        return 0;
+    }
+    // OptionalHeader begins at e_lfanew + 24; SizeOfImage is at offset +0x38 within OptionalHeader.
+    safe_read_val::<u32>(base + e_lfanew + 24 + 0x38).unwrap_or(0) as usize
 }
 
 pub fn get_module_base(ascii_name: &str) -> usize {

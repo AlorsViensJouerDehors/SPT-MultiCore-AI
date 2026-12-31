@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AnimationSystem;
 using EFT;
@@ -72,6 +73,9 @@ internal static class BodyLodController
         public bool RunAnimTickThisFrame;
         public bool RunArmsAnimTickThisFrame;
         public bool RunVisualPassThisFrame;
+        public Vector3 LastPos;
+        public byte RayOccludedStreak;
+        public bool RayOccluded;
 
         // Applied control mirrors (avoid redundant native calls)
         public bool TriggerDisabledByUs;
@@ -107,6 +111,7 @@ internal static class BodyLodController
     private static bool _wasHeadlessTablesPopulated;
     private static bool _nativeTablesPopulated;
     private static int _lastFrameCount;
+    private static Vector3 _lastCamPos;
     private static float _lastShotHostilityDirtyRealtime = -10f;
 
     // Live telemetry for HUD / Reports
@@ -114,6 +119,7 @@ internal static class BodyLodController
     internal static int CountT1 { get; private set; }
     internal static int CountT2 { get; private set; }
     internal static int CountT3 { get; private set; }
+    internal static int CountRayOccluded { get; private set; }
     internal static int CountOpticWakes { get; private set; }
     internal static int CountHitWakes { get; private set; }
     internal static int CountAnimThrottled { get; private set; }
@@ -172,6 +178,8 @@ internal static class BodyLodController
             s.BrainRoleChecked = false;
             s.IsBossOrGuard = false;
             s.IsSainBot = false;
+            s.RayOccludedStreak = 0;
+            s.RayOccluded = false;
         }
 
         DualFrustumExtractor.Reset();
@@ -187,6 +195,7 @@ internal static class BodyLodController
         _lastFrameCount = 0;
         _frameCounter = 0;
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
+        CountRayOccluded = 0;
         CountOpticWakes = CountHitWakes = 0;
         CountAnimThrottled = CountArmsAnimThrottled = CountCullingForcedHidden = 0;
         CountVisualPassSkippedThisFrame = 0;
@@ -218,6 +227,7 @@ internal static class BodyLodController
         }
 
         CountT0 = CountT1 = CountT2 = CountT3 = 0;
+        CountRayOccluded = 0;
         CountAnimThrottled = CountArmsAnimThrottled = 0;
         CountCullingForcedHidden = 0;
         if (restored > 0)
@@ -264,6 +274,7 @@ internal static class BodyLodController
 
         float now = Time.realtimeSinceStartup;
         CameraSnapshot cam = DualFrustumExtractor.Capture(mainPlayer.Position, _frameCounter, now);
+        _lastCamPos = new Vector3(cam.MainPosX, cam.MainPosY, cam.MainPosZ);
         IsOpticActiveNow = cam.OpticActive != 0;
 
         int listCount = aliveList.Count;
@@ -280,7 +291,8 @@ internal static class BodyLodController
             if (p == null) continue;
 
             IntPtr ptr = p.Pointer;
-            if (ptr == IntPtr.Zero || ptr == mainPtr) continue;
+            if (ptr == IntPtr.Zero || ptr == mainPtr || !IsUnityObjectAlive(ptr)) continue;
+            try { if (p.Destroyed) continue; } catch { continue; }
             if (!p.IsAI)
             {
                 // Exempt remote human teammates (Fika Coop Client) from Rust AI-only hooks
@@ -310,6 +322,7 @@ internal static class BodyLodController
             }
 
             Vector3 pos = p.Position;
+            st.LastPos = pos;
 
             bool isCombat = false;
             var bot = st.BotOwner;
@@ -375,7 +388,13 @@ internal static class BodyLodController
                 try
                 {
                     var hc = st.CachedHealth ?? (st.CachedHealth = p.HealthController);
-                    st.CachedIsDead = hc != null && !hc.IsAlive;
+                    bool deadNow = hc != null && !hc.IsAlive;
+                    if (deadNow && !st.CachedIsDead)
+                    {
+                        NativeBridge.ClearVisualPropSkip(ptr);
+                        NativeBridge.ClearPlayerAnimAndArms(ptr, isDead: true);
+                    }
+                    st.CachedIsDead = deadNow;
                 }
                 catch
                 {
@@ -408,6 +427,7 @@ internal static class BodyLodController
             inp.IsStationary = st.CachedIsStationary ? (byte)1 : (byte)0;
             inp.IsDead = st.CachedIsDead ? (byte)1 : (byte)0;
             inp.NativeCullingHidden = nativeHidden ? (byte)1 : (byte)0;
+            inp.RayOccluded = st.RayOccluded ? (byte)1 : (byte)0;
             inp.PrevTier = (byte)st.Tier;
             inp.LastPromoteTime = st.LastPromoteTime;
             inp.ForceWakeUntil = st.ForceWakeUntil;
@@ -506,7 +526,8 @@ internal static class BodyLodController
             if (p == null) continue;
 
             IntPtr ptr = p.Pointer;
-            if (ptr == IntPtr.Zero) continue;
+            if (ptr == IntPtr.Zero || !IsUnityObjectAlive(ptr)) continue;
+            try { if (p.Destroyed) continue; } catch { continue; }
 
             if (!p.IsAI)
             {
@@ -607,7 +628,13 @@ internal static class BodyLodController
                 try
                 {
                     var hc = st.CachedHealth ?? (st.CachedHealth = p.HealthController);
-                    st.CachedIsDead = hc != null && !hc.IsAlive;
+                    bool deadNow = hc != null && !hc.IsAlive;
+                    if (deadNow && !st.CachedIsDead)
+                    {
+                        NativeBridge.ClearVisualPropSkip(ptr);
+                        NativeBridge.ClearPlayerAnimAndArms(ptr, isDead: true);
+                    }
+                    st.CachedIsDead = deadNow;
                 }
                 catch
                 {
@@ -829,6 +856,20 @@ internal static class BodyLodController
             var st = _slots[_frameSlotOrder[i]];
             if (!st.Occupied || st.PtrKey != outp.PtrKey || st.Player == null) continue;
 
+            IntPtr playerPtr = st.Player.Pointer;
+            bool playerDestroyed = !IsUnityObjectAlive(playerPtr);
+            if (!playerDestroyed)
+            {
+                try { playerDestroyed = st.Player.Destroyed; } catch { playerDestroyed = true; }
+            }
+            if (playerDestroyed)
+            {
+                NativeBridge.ClearVisualPropSkip(new IntPtr(st.PtrKey));
+                NativeBridge.ClearPlayerAnimAndArms(new IntPtr(st.PtrKey), isDead: true);
+                UnregisterSlot(st);
+                continue;
+            }
+
             BodyLodTier prevTier = st.Tier;
             BodyLodTier tier = (BodyLodTier)outp.TargetTier;
 
@@ -887,9 +928,13 @@ internal static class BodyLodController
 
             if (tier >= BodyLodTier.T2_FarVisible && !st.IsCombatNow && !st.CachedIsDead && t23Count < Capacity)
             {
+                if (st.SimpleCcPtr != IntPtr.Zero && !IsUnityObjectAlive(st.SimpleCcPtr))
+                {
+                    st.SimpleCcPtr = IntPtr.Zero;
+                }
                 if (st.SimpleCcPtr == IntPtr.Zero)
                 {
-                    try { var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>(); if (cc != null) st.SimpleCcPtr = cc.Pointer; } catch { }
+                    try { var cc = st.Player.CharacterController?.TryCast<SimpleCharacterController>(); if (cc != null && IsUnityObjectAlive(cc.Pointer)) st.SimpleCcPtr = cc.Pointer; } catch { }
                 }
                 if (st.PhysicalPtr == IntPtr.Zero)
                 {
@@ -928,10 +973,25 @@ internal static class BodyLodController
                     case BotBrainTier.ExemptBoss: brainBoss++; break;
                     default: brainSain++; break;
                 }
+                IntPtr liveBotPtr = IntPtr.Zero;
+                if (st.BotOwner != null)
+                {
+                    IntPtr bp = st.BotOwner.Pointer;
+                    if (IsUnityObjectAlive(bp))
+                    {
+                        liveBotPtr = bp;
+                        MultiCoreBrainCoordinator.RecordBotBrainTier(st.BotOwner, st.PtrKey, bTier);
+                    }
+                    else
+                    {
+                        st.BotOwner = null;
+                        st.CachedBotMemory = null;
+                    }
+                }
                 mcInputs[mcBotCount++] = new NativeMcBotInput
                 {
                     PlayerPtr = new IntPtr(st.PtrKey),
-                    BotPtr = st.BotOwner != null ? st.BotOwner.Pointer : IntPtr.Zero,
+                    BotPtr = liveBotPtr,
                     BodyTier = (byte)tier,
                     BrainTier = (byte)bTier,
                     IsAlive = st.CachedIsDead ? (byte)0 : (byte)1,
@@ -1031,6 +1091,10 @@ internal static class BodyLodController
         ref int nativeAnimCount)
     {
         var p = st.Player;
+        if (p == null || st.CachedIsDead || !IsUnityObjectAlive(p.Pointer))
+        {
+            return;
+        }
 
         // 1. EnabledAnimators bitmask (natively respected by EFT.Player.VisualPass & FBBIKUpdate)
         if (stripAnimators)
@@ -1070,7 +1134,33 @@ internal static class BodyLodController
         }
 
         // 3. Native C++ Animator Throttling (M4-U1 8-core parallel batch in M4/V2, or serial ManualThrottle fallback in M1c)
+        // v3.1.2: NEVER trust a permanently cached native UnityEngine::Animator*! Always re-read live `m_CachedPtr`
+        // (+0x10) on the Main Thread right before syncing to Rust; if an Animator was destroyed/swapped (weapon/hands
+        // rebuild, despawn, culling), clear stale refs and re-acquire cleanly so Rust NEVER sees a dangling pointer.
         EnsureAnimatorRefs(st);
+        bool liveBody = TryReadLiveNativeAnimatorPtr(st.BodyWrapper, out IntPtr liveBodyNativePtr);
+        if (!liveBody && st.BodyAnimator != null)
+        {
+            st.BodyAnimator = null;
+            st.BodyWrapper = null;
+            st.BodyIsUnityWrapper = false;
+            st.NativeBodyAnimatorPtr = IntPtr.Zero;
+            EnsureAnimatorRefs(st);
+            liveBody = TryReadLiveNativeAnimatorPtr(st.BodyWrapper, out liveBodyNativePtr);
+        }
+        st.NativeBodyAnimatorPtr = liveBodyNativePtr;
+
+        bool liveArms = TryReadLiveNativeAnimatorPtr(st.ArmsWrapper, out IntPtr liveArmsNativePtr);
+        if (!liveArms && st.ArmsAnimator != null)
+        {
+            st.ArmsAnimator = null;
+            st.ArmsWrapper = null;
+            st.NativeArmsAnimatorPtr = IntPtr.Zero;
+            EnsureAnimatorRefs(st);
+            liveArms = TryReadLiveNativeAnimatorPtr(st.ArmsWrapper, out liveArmsNativePtr);
+        }
+        st.NativeArmsAnimatorPtr = liveArmsNativePtr;
+
         bool allowT2ParallelBody =
             (ModConfig.V25M4U1ThrottleT2Parallel.Value || !ModConfig.M1bKeepT2NativeParallel.Value) &&
             ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
@@ -1079,17 +1169,21 @@ internal static class BodyLodController
             ModConfig.M1bT2AnimatorStrideFrames.Value > 1;
 
         bool wantBodyThrottle =
+            !st.CachedIsDead &&
             animMode == T3AnimatorThrottleMode.ManualThrottle &&
             st.BodyIsUnityWrapper &&
+            liveBody &&
             (tier == BodyLodTier.T3_OffscreenOrOccluded ||
              (tier == BodyLodTier.T2_FarVisible && (u1NativeParallel ? allowT2ParallelBody : allowT2SerialBody)));
 
         // v2.5.1 P3-02 + v2.6.1: T2/T3 ArmsAnimator runs at stride=4; T1 (30..80m visible) optionally runs
         // ArmsAnimator (invisible first-person viewmodel hands) at stride=2 while keeping third-person BodyAnimator 100% full-rate!
         bool wantArmsThrottle =
+            !st.CachedIsDead &&
             u1NativeParallel &&
-            st.NativeArmsAnimatorPtr != IntPtr.Zero &&
-            st.NativeArmsAnimatorPtr != st.NativeBodyAnimatorPtr &&
+            liveArms &&
+            liveArmsNativePtr != IntPtr.Zero &&
+            liveArmsNativePtr != liveBodyNativePtr &&
             ((ModConfig.V25P302ThrottleT3ArmsAnim.Value &&
               (tier == BodyLodTier.T3_OffscreenOrOccluded || tier == BodyLodTier.T2_FarVisible)) ||
              (ModConfig.V26ThrottleT1ArmsAnim.Value && tier == BodyLodTier.T1_MidOrOptic));
@@ -1101,7 +1195,7 @@ internal static class BodyLodController
                 DisengageManualAnimatorThrottle(st, flushPose: false);
             }
 
-            if (wantBodyThrottle && st.NativeBodyAnimatorPtr != IntPtr.Zero)
+            if (wantBodyThrottle && liveBodyNativePtr != IntPtr.Zero)
             {
                 animThrottled++;
                 st.PendingAnimDt += dt;
@@ -1119,7 +1213,7 @@ internal static class BodyLodController
                 {
                     _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
                     {
-                        AnimatorPtr = st.NativeBodyAnimatorPtr,
+                        AnimatorPtr = liveBodyNativePtr,
                         PlayerPtr = new IntPtr(st.PtrKey),
                         SpeedScale = speedScale,
                         ShouldRun = runNow ? (byte)1 : (byte)0,
@@ -1149,7 +1243,7 @@ internal static class BodyLodController
                 {
                     _nativeAnimInputs[nativeAnimCount++] = new NativeAnimThrottleInput
                     {
-                        AnimatorPtr = st.NativeArmsAnimatorPtr,
+                        AnimatorPtr = liveArmsNativePtr,
                         PlayerPtr = new IntPtr(st.PtrKey),
                         SpeedScale = armsScale,
                         ShouldRun = runArmsNow ? (byte)1 : (byte)0,
@@ -1317,6 +1411,8 @@ internal static class BodyLodController
 
         bool wasThrottled = st.Tier != BodyLodTier.T0_Full || st.AnimatorsDisabledByUs || st.CullingForcedByUs;
         st.Tier = BodyLodTier.T0_Full;
+        st.RayOccludedStreak = 0;
+        st.RayOccluded = false;
         st.RunAnimTickThisFrame = true;
         st.RunArmsAnimTickThisFrame = true;
         st.RunVisualPassThisFrame = true;
@@ -1362,6 +1458,58 @@ internal static class BodyLodController
         }
 
         UnregisterSlot(st);
+    }
+
+    /// <summary>
+    /// Guard 4 (v3.1.2): Called in EFT.Player.OnDestroy &amp; EFT.Player.Dispose Prefixes.
+    /// Zero Unity component mutations (safe during teardown/despawn/SAIN/Donuts/Fika recycling);
+    /// immediately purges native Animator/Visual/Arms tables and unregisters the slot.
+    /// </summary>
+    internal static void OnPlayerDestroyed(Player player)
+    {
+        NativeBridge.MarkHostilityDirty();
+        if (player == null) return;
+
+        IntPtr ptr = player.Pointer;
+        if (ptr == IntPtr.Zero) return;
+
+        if (!Plugin.IsHeadlessModeActive)
+        {
+            NativeBridge.ClearVisualPropSkip(ptr);
+            NativeBridge.ClearPlayerAnimAndArms(ptr, isDead: true);
+        }
+
+        long key = ptr.ToInt64();
+        if (_ptrToSlot.TryGetValue(key, out int slotIdx))
+        {
+            var st = _slots[slotIdx];
+            if (st.Occupied)
+            {
+                UnregisterSlot(st);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsUnityObjectAlive(IntPtr il2cppObjPtr)
+    {
+        if (il2cppObjPtr.ToInt64() < 0x10000) return false;
+        return Marshal.ReadIntPtr(il2cppObjPtr, 0x10).ToInt64() >= 0x10000;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadLiveNativeAnimatorPtr(UnityAnimatorWrapper wrapper, out IntPtr nativePtr)
+    {
+        nativePtr = IntPtr.Zero;
+        if (wrapper == null) return false;
+        IntPtr wrapperPtr = wrapper.Pointer;
+        if (wrapperPtr.ToInt64() < 0x10000) return false;
+        IntPtr managedAnimPtr = Marshal.ReadIntPtr(wrapperPtr, 0x10);
+        if (managedAnimPtr.ToInt64() < 0x10000) return false;
+        IntPtr cachedPtr = Marshal.ReadIntPtr(managedAnimPtr, 0x10);
+        if (cachedPtr.ToInt64() < 0x10000) return false;
+        nativePtr = cachedPtr;
+        return true;
     }
 
     // ==================== LOW-LEVEL STATE HELPERS ====================
@@ -1418,6 +1566,8 @@ internal static class BodyLodController
                 st.BrainRoleChecked = false;
                 st.IsBossOrGuard = false;
                 st.IsSainBot = false;
+                st.RayOccludedStreak = 0;
+                st.RayOccluded = false;
                 _ptrToSlot[ptrKey] = i;
                 return st;
             }
@@ -1457,6 +1607,110 @@ internal static class BodyLodController
         st.BrainRoleChecked = false;
         st.IsBossOrGuard = false;
         st.IsSainBot = false;
+        st.RayOccludedStreak = 0;
+        st.RayOccluded = false;
+    }
+
+    /// <summary>
+    /// v3.2.1 8-Core Solid-Wall Occlusion LOD:
+    /// Called inside `MultiCoreBrainCoordinator.TickFrame` right after `CompletePreviousAndBeginFrame()`
+    /// and Priority-1 `DrainNativePendingRays()`, and right before `DispatchCurrentBatch()`.
+    /// Uses opaque `TerrainLowPoly` (excluding glass/foliage/players) chest+head dual rays every 3 frames
+    /// for in-frustum AI beyond `T0MaxDistance` so bots hidden behind concrete warehouses/hills on outdoor
+    /// maps drop cleanly into T3 (without hiding their mesh), waking in 0 frames the instant either ray clears!
+    /// </summary>
+    internal static void EvaluateAndEnqueueRayOcclusion(int frameCounter)
+    {
+        if (!ModConfig.IsV3Active ||
+            !ModConfig.V3AsyncBatchRaycast.Value ||
+            !ModConfig.V32RayOcclusionLod.Value ||
+            !AsyncBatchRaycastPool.IsReady)
+        {
+            if (CountRayOccluded != 0)
+            {
+                for (int i = 0; i < Capacity; i++)
+                {
+                    _slots[i].RayOccludedStreak = 0;
+                    _slots[i].RayOccluded = false;
+                }
+                CountRayOccluded = 0;
+            }
+            return;
+        }
+
+        Vector3 camPos = _lastCamPos;
+        float minDist = ModConfig.M1bT0MaxDistance.Value + 2f;
+        int solidMask = AsyncBatchRaycastPool.SolidOcclusionMask;
+        int occludedNow = 0;
+
+        for (int i = 0; i < _lastFrameCount; i++)
+        {
+            var st = _slots[_frameSlotOrder[i]];
+            if (!st.Occupied || st.CachedIsDead)
+            {
+                st.RayOccludedStreak = 0;
+                st.RayOccluded = false;
+                continue;
+            }
+
+            if (!st.InMainFrustum || st.InOpticFrustum || st.Distance <= minDist)
+            {
+                st.RayOccludedStreak = 0;
+                st.RayOccluded = false;
+                continue;
+            }
+
+            long keyChest = (st.PtrKey << 2) | 1L;
+            long keyHead = (st.PtrKey << 2) | 2L;
+            Vector3 chestPos = st.LastPos + new Vector3(0f, 0.95f, 0f);
+            Vector3 headPos = st.LastPos + new Vector3(0f, 1.75f, 0f);
+
+            bool hasChest = AsyncBatchRaycastPool.TryGetCachedHit(keyChest, frameCounter, maxAgeFrames: 10, out bool hitChest, out float distChest);
+            bool hasHead = AsyncBatchRaycastPool.TryGetCachedHit(keyHead, frameCounter, maxAgeFrames: 10, out bool hitHead, out float distHead);
+
+            if (hasChest && hasHead)
+            {
+                float dChest = Vector3.Distance(camPos, chestPos);
+                float dHead = Vector3.Distance(camPos, headPos);
+                bool solidBlocked = hitChest && hitHead &&
+                                    distChest > 0f && distChest < (dChest - 1.5f) &&
+                                    distHead > 0f && distHead < (dHead - 1.5f);
+                if (solidBlocked)
+                {
+                    if (st.RayOccludedStreak < 4) st.RayOccludedStreak++;
+                    if (st.RayOccludedStreak >= 2) st.RayOccluded = true;
+                }
+                else
+                {
+                    // 0-frame instant wake the moment either chest or head clears the solid wall!
+                    st.RayOccludedStreak = 0;
+                    st.RayOccluded = false;
+                }
+            }
+
+            if (st.RayOccluded) occludedNow++;
+
+            // Stagger across 3 frames (~4-8 bots/frame = 8-16 rays/frame on 8 background JobWorkers)
+            if (((frameCounter + st.StableSlot) % 3) == 0)
+            {
+                AsyncBatchRaycastPool.EnqueueSegment(
+                    keyChest,
+                    in camPos,
+                    in chestPos,
+                    solidMask,
+                    QueryTriggerInteraction.Ignore,
+                    publishToNative: false);
+                AsyncBatchRaycastPool.EnqueueSegment(
+                    keyHead,
+                    in camPos,
+                    in headPos,
+                    solidMask,
+                    QueryTriggerInteraction.Ignore,
+                    publishToNative: false);
+            }
+        }
+
+        CountRayOccluded = occludedNow;
     }
 
     private static void CaptureOriginals(AiBodyState st)
@@ -1503,17 +1757,13 @@ internal static class BodyLodController
                     st.BodyAnimator = ba;
                     st.BodyWrapper = ba.TryCast<UnityAnimatorWrapper>();
                     st.BodyIsUnityWrapper = st.BodyWrapper != null;
-                    if (st.BodyWrapper != null)
+                    if (st.BodyWrapper != null && TryReadLiveNativeAnimatorPtr(st.BodyWrapper, out IntPtr liveBody))
                     {
-                        IntPtr wrapperPtr = st.BodyWrapper.Pointer;
-                        if (wrapperPtr != IntPtr.Zero)
-                        {
-                            IntPtr managedAnimPtr = Marshal.ReadIntPtr(wrapperPtr, 0x10);
-                            if (managedAnimPtr != IntPtr.Zero)
-                            {
-                                st.NativeBodyAnimatorPtr = Marshal.ReadIntPtr(managedAnimPtr, 0x10);
-                            }
-                        }
+                        st.NativeBodyAnimatorPtr = liveBody;
+                    }
+                    else
+                    {
+                        st.NativeBodyAnimatorPtr = IntPtr.Zero;
                     }
                 }
             }
@@ -1529,17 +1779,13 @@ internal static class BodyLodController
                 {
                     st.ArmsAnimator = aa;
                     st.ArmsWrapper = aa.TryCast<UnityAnimatorWrapper>();
-                    if (st.ArmsWrapper != null)
+                    if (st.ArmsWrapper != null && TryReadLiveNativeAnimatorPtr(st.ArmsWrapper, out IntPtr liveArms))
                     {
-                        IntPtr wrapperPtr = st.ArmsWrapper.Pointer;
-                        if (wrapperPtr != IntPtr.Zero)
-                        {
-                            IntPtr managedAnimPtr = Marshal.ReadIntPtr(wrapperPtr, 0x10);
-                            if (managedAnimPtr != IntPtr.Zero)
-                            {
-                                st.NativeArmsAnimatorPtr = Marshal.ReadIntPtr(managedAnimPtr, 0x10);
-                            }
-                        }
+                        st.NativeArmsAnimatorPtr = liveArms;
+                    }
+                    else
+                    {
+                        st.NativeArmsAnimatorPtr = IntPtr.Zero;
                     }
                 }
             }

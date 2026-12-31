@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using Il2CppInterop.Runtime;
 using SPTMultiCoreAI.Core;
+using UnityEngine;
 using UnityEngine.AI;
 
 namespace SPTMultiCoreAI.Native;
@@ -59,6 +60,33 @@ internal struct NativeBotCoverTopK
     public float Score1;
     public float Score2;
     public float Score3;
+}
+
+/// <summary>
+/// Exact 32-byte ABI match with Rust `bsg_ai_raycast::PendingRay`.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativePendingRay
+{
+    public Vector3 From;
+    public Vector3 To;
+    public int LayerMask;
+    public int QueryTrigger;
+}
+
+/// <summary>
+/// Exact 88-byte ABI match with Rust `bsg_ai_raycast::BatchRayResult`.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeBatchRayResult
+{
+    public Vector3 From;
+    public Vector3 To;
+    public int LayerMask;
+    public int QueryTrigger;
+    public NativeRaycastHit Hit;
+    public byte HasHit;
+    private byte _p0, _p1, _p2, _p3, _p4, _p5, _p6;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -175,6 +203,11 @@ internal struct NativeStatsSnapshot
     public ulong V31MainLodSkipped;
     public ulong V31MainLodMissMove;
     public ulong V31MainLodMissFade;
+    // v3.2 multi-core consumer counters
+    public ulong V32RayVisionHits;
+    public ulong V32RayCoverHits;
+    public ulong V32RayMisses;
+    public ulong V32RayBatchPublished;
 }
 
 /// <summary>
@@ -229,8 +262,9 @@ internal static class NativeBridge
     internal const ulong BitV30ArmsLateThrottle = 1UL << 40;
     internal const ulong BitV30McBrainPool = 1UL << 41;
     internal const ulong BitV31MainLodCache = 1UL << 42;
+    internal const ulong BitV32RayCache = 1UL << 43;
 
-    private const int TotalExpectedHookBits = 43;
+    private const int TotalExpectedHookBits = 44;
     private static readonly string[] HookBitLabels =
     {
         "bit 0: M4-U1 Animator::UpdateAvatars+PrepareFrameJob",
@@ -275,7 +309,8 @@ internal static class NativeBridge
         "bit 39: V3.0-KIN MovementContext.AnimatorStatesLateUpdate Kinematic Proxy",
         "bit 40: V3.0-ARM Player.ArmsLateUpdate T3 10Hz Delta-Accumulated",
         "bit 41: V3.0-MCB Persistent Rust Multi-Core Brain Worker Pool",
-        "bit 42: V3.1-MLD MainCamera LODGroupManager Private-Snapshot Cache"
+        "bit 42: V3.1-MLD MainCamera LODGroupManager Private-Snapshot Cache",
+        "bit 43: V3.2-RAY Zero-Bridge AI Vision/Cover 8-Core Async Batch Raycast Consumer"
     };
 
     internal const byte SkipFlagVisual = 1 << 0;
@@ -323,6 +358,8 @@ internal static class NativeBridge
     private delegate void McDispatchDelegate(IntPtr bots, uint botCount, IntPtr humans, uint humanCount, float gameTime, float dt);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint McReadWithAgeDelegate(IntPtr outBuf, uint maxCount, ulong maxAgeFrames);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint DrainPtrTableDelegate(IntPtr outBuf, uint maxCount);
 
     private static IntPtr _libHandle;
     private static InitDelegate _fnInit;
@@ -359,6 +396,8 @@ internal static class NativeBridge
     private static SyncPtrTableDelegate _fnMcUploadCovers;
     private static McDispatchDelegate _fnMcDispatchFrame;
     private static McReadWithAgeDelegate _fnMcReadCoverTopK;
+    private static DrainPtrTableDelegate _fnRayDrainPending;
+    private static SyncPtrTableDelegate _fnRayPublishResults;
 
     // Strong managed root for P2-07a persistent NavMeshPath (never collected by IL2CPP GC)
     private static NavMeshPath _sharedNavMeshPath;
@@ -380,6 +419,7 @@ internal static class NativeBridge
     internal static bool IsV3KinematicActiveNow => IsU1AnimParallelActiveNow && HasBit(BitV30KinematicProxy) && (ActiveFlags & BitV30KinematicProxy) != 0;
     internal static bool IsV3ArmsLateActiveNow => HasBit(BitV30ArmsLateThrottle) && (ActiveFlags & BitV30ArmsLateThrottle) != 0;
     internal static bool IsV3McBrainActiveNow => HasBit(BitV30McBrainPool) && (ActiveFlags & BitV30McBrainPool) != 0;
+    internal static bool IsV32RayCacheActiveNow => HasBit(BitV32RayCache) && (ActiveFlags & BitV32RayCache) != 0;
 
     internal static bool Initialize()
     {
@@ -437,6 +477,8 @@ internal static class NativeBridge
             _fnMcUploadCovers = TryBind<SyncPtrTableDelegate>("m4_mc_upload_covers");
             _fnMcDispatchFrame = TryBind<McDispatchDelegate>("m4_mc_dispatch_frame");
             _fnMcReadCoverTopK = TryBind<McReadWithAgeDelegate>("m4_mc_read_cover_topk");
+            _fnRayDrainPending = TryBind<DrainPtrTableDelegate>("m4_ray_drain_pending");
+            _fnRayPublishResults = TryBind<SyncPtrTableDelegate>("m4_ray_publish_results");
 
             InstalledMask = _fnInit();
             IsLoaded = true;
@@ -584,6 +626,7 @@ internal static class NativeBridge
             if (!headless && ModConfig.V3FarArmsLateThrottle.Value && HasBit(BitV30ArmsLateThrottle)) flags |= BitV30ArmsLateThrottle;
             if (ModConfig.V3MultiCoreBrainPool.Value && HasBit(BitV30McBrainPool)) flags |= BitV30McBrainPool;
             if (!headless && ModConfig.V31MainLodCache.Value && HasBit(BitV31MainLodCache)) flags |= BitV31MainLodCache;
+            if (!headless && ModConfig.V3AsyncBatchRaycast.Value && ModConfig.V32RayCacheConsumer.Value && HasBit(BitV32RayCache)) flags |= BitV32RayCache;
         }
 
         uint spinUs = (uint)Math.Clamp(ModConfig.V25JobQueueSpinUs.Value, 0, 100);
@@ -871,6 +914,24 @@ internal static class NativeBridge
         }
     }
 
+    internal static unsafe int RayDrainPending(NativePendingRay[] outBuf, int maxCount)
+    {
+        if (!IsLoaded || _fnRayDrainPending == null || outBuf == null || maxCount <= 0) return 0;
+        fixed (NativePendingRay* p = outBuf)
+        {
+            return (int)_fnRayDrainPending((IntPtr)p, (uint)Math.Min(maxCount, outBuf.Length));
+        }
+    }
+
+    internal static unsafe void RayPublishResults(NativeBatchRayResult[] results, int count)
+    {
+        if (!IsLoaded || _fnRayPublishResults == null || results == null || count <= 0) return;
+        fixed (NativeBatchRayResult* p = results)
+        {
+            _fnRayPublishResults((IntPtr)p, (uint)Math.Min(count, results.Length));
+        }
+    }
+
     internal static void MarkHostilityDirty()
     {
         if (IsLoaded) _fnMarkHostilityDirty?.Invoke();
@@ -948,6 +1009,6 @@ internal static class NativeBridge
     {
         if (!IsLoaded || !ModConfig.IsV3Active) return string.Empty;
         var s = GetStats();
-        return $"V3-MC: Kin={s.V30KinSteps}(Def:{s.V30KinDeferred}/Idle:{s.V30KinSkippedIdle}) ArmsSkip={s.V30ArmsLateSkipped} | Pool(W={ModConfig.V3BrainWorkerCount.Value} Pack={s.V30McPackUs}us Work={s.V30McWorkUs}us Cov={s.V30McCoverScored}) | Brain(N:{MultiCore.MultiCoreBrainCoordinator.CountBrainNear}/F:{MultiCore.MultiCoreBrainCoordinator.CountBrainFar}/B:{MultiCore.MultiCoreBrainCoordinator.CountBrainBoss}/S:{MultiCore.MultiCoreBrainCoordinator.CountBrainSain}) | Ray8C={MultiCore.AsyncBatchRaycastPool.TotalRaysScheduled}({MultiCore.AsyncBatchRaycastPool.LastBatchRayCount}/f)";
+        return $"V3-MC: Kin={s.V30KinSteps}(Def:{s.V30KinDeferred}/Idle:{s.V30KinSkippedIdle}) ArmsSkip={s.V30ArmsLateSkipped} | RayOcc={BodyLod.BodyLodController.CountRayOccluded} | Ray8C={MultiCore.AsyncBatchRaycastPool.TotalRaysScheduled}({MultiCore.AsyncBatchRaycastPool.LastBatchRayCount}/f,Hit:{s.V32RayVisionHits}v+{s.V32RayCoverHits}c/Pub:{s.V32RayBatchPublished}) | Pool(W={ModConfig.V3BrainWorkerCount.Value} Pack={s.V30McPackUs}us Work={s.V30McWorkUs}us Cov={s.V30McCoverScored}/Fast:{MultiCore.MultiCoreCoverPatches.FastPathHits})";
     }
 }

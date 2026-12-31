@@ -25,6 +25,7 @@ internal struct AiLodEvalInput
     public byte IsStationary;
     public byte IsDead;
     public byte NativeCullingHidden;
+    public byte RayOccluded;
     public byte PrevTier;
     public float LastPromoteTime;
     public float ForceWakeUntil;
@@ -182,7 +183,7 @@ internal static class LodWorkerScheduler
             if (rawTier > prev)
             {
                 bool inCooldown = (cam.RealtimeNow - inp.LastPromoteTime) < p.DowngradeCooldownSec;
-                if (inCooldown || ShouldHoldPreviousTierByHysteresis(prev, rawTier, dist, inMain, inOptic, in p))
+                if (inCooldown || ShouldHoldPreviousTierByHysteresis(prev, rawTier, dist, inMain, inOptic, inp.RayOccluded != 0, in p))
                 {
                     finalTier = prev;
                 }
@@ -231,7 +232,7 @@ internal static class LodWorkerScheduler
         float now,
         in LodEvalParams p)
     {
-        bool visibleNotOccluded = inOptic || (inMain && inp.NativeCullingHidden == 0);
+        bool visibleNotOccluded = inOptic || (inMain && inp.NativeCullingHidden == 0 && inp.RayOccluded == 0);
 
         if (inp.IsDead != 0 ||
             inp.IsStationary != 0 ||
@@ -270,6 +271,11 @@ internal static class LodWorkerScheduler
             return (byte)BodyLodTier.T3_OffscreenOrOccluded;
         }
 
+        if (inMain && inp.RayOccluded != 0 && dist > p.T0MaxDist + 4f)
+        {
+            return (byte)BodyLodTier.T3_OffscreenOrOccluded;
+        }
+
         if (inMain && inp.NativeCullingHidden != 0 && dist >= p.T3MinOccludedDist)
         {
             return (byte)BodyLodTier.T3_OffscreenOrOccluded;
@@ -290,6 +296,7 @@ internal static class LodWorkerScheduler
         float dist,
         bool inMain,
         bool inOptic,
+        bool rayOccluded,
         in LodEvalParams p)
     {
         float h = p.Hysteresis;
@@ -305,7 +312,9 @@ internal static class LodWorkerScheduler
         {
             if (!inMain && !inOptic && dist < p.T3MinOffscreenDist + h)
                 return true;
-            if (inMain && dist < p.T3MinOccludedDist + h)
+            if (inMain && !rayOccluded && dist < p.T3MinOccludedDist + h)
+                return true;
+            if (inMain && rayOccluded && dist < p.T0MaxDist + 4f + h * 0.5f)
                 return true;
         }
 

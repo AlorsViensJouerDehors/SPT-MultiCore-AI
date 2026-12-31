@@ -113,9 +113,9 @@ public class RuntimeBehaviour : MonoBehaviour
         {
             var s = NativeBridge.GetStats();
             Plugin.LogSource.LogInfo(
-                $"[V3.0 MultiCore] RaidExit | SAIN={Plugin.SainDetected} | KinSteps={s.V30KinSteps} (IdleSkip={s.V30KinSkippedIdle}) | " +
-                $"ArmsLateSkip={s.V30ArmsLateSkipped} | McPool(Dispatches={s.V30McDispatches}, Pack={s.V30McPackUs}us, Work={s.V30McWorkUs}us, Covers={MultiCoreBrainCoordinator.UploadedCoverCount}, Scored={s.V30McCoverScored}) | " +
-                $"BatchRays8C={AsyncBatchRaycastPool.TotalRaysScheduled} ({AsyncBatchRaycastPool.TotalBatchesDispatched} batches)");
+                $"[V3.2 MultiCore] RaidExit | SAIN={Plugin.SainDetected} | KinSteps={s.V30KinSteps} (IdleSkip={s.V30KinSkippedIdle}) | " +
+                $"ArmsLateSkip={s.V30ArmsLateSkipped} | McPool(Dispatches={s.V30McDispatches}, Pack={s.V30McPackUs}us, Work={s.V30McWorkUs}us, Covers={MultiCoreBrainCoordinator.UploadedCoverCount}, Scored={s.V30McCoverScored}, FastHits={MultiCoreCoverPatches.FastPathHits}/{MultiCoreCoverPatches.FastPathAttempts}) | " +
+                $"BatchRays8C={AsyncBatchRaycastPool.TotalRaysScheduled} ({AsyncBatchRaycastPool.TotalBatchesDispatched} batches, VisHit={s.V32RayVisionHits}, CovHit={s.V32RayCoverHits}, Miss={s.V32RayMisses}, Pub={s.V32RayBatchPublished})");
         }
 
         _lightO1ProbedThisRaid = false;

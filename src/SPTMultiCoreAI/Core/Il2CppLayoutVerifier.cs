@@ -72,13 +72,16 @@ internal static class Il2CppLayoutVerifier
         int managedSceneSize = Unsafe.SizeOf<PhysicsScene>();
         int managedEntitySize = Unsafe.SizeOf<EntityId>();
         int managedNavNodeSize = Unsafe.SizeOf<NavNode>();
+        int pendingRaySize = Unsafe.SizeOf<Native.NativePendingRay>();
+        int batchResSize = Unsafe.SizeOf<Native.NativeBatchRayResult>();
 
-        sb.AppendLine($"Sizes: RaycastCommand={managedCmdSize}/{mirrorCmdSize}B, RaycastHit={managedHitSize}/{mirrorHitSize}B, QueryParameters={managedQpSize}/{mirrorQpSize}B, PhysicsScene={managedSceneSize}B, EntityId={managedEntitySize}B, NavNode={managedNavNodeSize}B");
+        sb.AppendLine($"Sizes: RaycastCommand={managedCmdSize}/{mirrorCmdSize}B, RaycastHit={managedHitSize}/{mirrorHitSize}B, QueryParameters={managedQpSize}/{mirrorQpSize}B, PhysicsScene={managedSceneSize}B, EntityId={managedEntitySize}B, NavNode={managedNavNodeSize}B, PendingRay={pendingRaySize}B, BatchRayResult={batchResSize}B");
 
         if (managedCmdSize != 52 || mirrorCmdSize != 52) rayOk = false;
         if (managedHitSize != 48 || mirrorHitSize != 48) rayOk = false;
         if (managedQpSize != 16 || mirrorQpSize != 16) rayOk = false;
         if (managedSceneSize != 8 || managedEntitySize != 8) rayOk = false;
+        if (pendingRaySize != 32 || batchResSize != 88) rayOk = false;
 
         rayOk &= CheckStructFieldOffsets(typeof(RaycastCommand), "NativeFieldOffset__from_k__BackingField", new (string, int)[]
         {

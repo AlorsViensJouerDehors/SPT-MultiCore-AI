@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsiz
 
 use crate::bsg_common::{FRAME_INDEX, IN_RAID, QPC_TICKS_PER_US, now_qpc, qpc_ticks_per_ms};
 use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder, patch_code_bytes_atomic};
+use crate::win32::{get_module_image_size, safe_read_val};
 
 // ==================== Verified UnityPlayer.dll RVAs (Unity 6000.5.7f1 / EFT 1.3.5.1.48982) ====================
 const RVA_UPDATE_AVATARS: usize = 0x08EFD20;
@@ -136,6 +137,12 @@ pub static STAT_V31_MAIN_LOD_MISS_FADE: AtomicU64 = AtomicU64::new(0);
 
 // ==================== Hook State ====================
 static mut UP_BASE: usize = 0;
+static UP_RANGE_START: AtomicUsize = AtomicUsize::new(0);
+static UP_RANGE_END: AtomicUsize = AtomicUsize::new(0);
+// Dynamically learned C++ vtable of live `UnityEngine::Animator` instances seen inside Unity's own
+// `Animator::UpdateAvatars` array (lives inside UnityPlayer.dll .rdata). Rejects freed/reused heap UAF!
+static ANIMATOR_VTABLE_PRIMARY: AtomicUsize = AtomicUsize::new(0);
+static ANIMATOR_VTABLE_MULTI: AtomicBool = AtomicBool::new(false);
 static mut HOOK_UPDATE_AVATARS: InlineHook = InlineHook::empty();
 static mut HOOK_PREPARE_FRAME_JOB: InlineHook = InlineHook::empty();
 static mut HOOK_CALC_LODS_JOB: InlineHook = InlineHook::empty();
@@ -227,23 +234,87 @@ pub fn mark_explicit_sync_completed() {
     LAST_SYNC_QPC.store(now_qpc(), Ordering::Relaxed);
 }
 
-#[inline(always)]
-unsafe fn read_animator_playable_graph(animator_ptr: usize) -> usize {
-    if animator_ptr < 0x10000 {
-        return 0;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AnimSlotHeader {
+    slot: usize,  // +0x638
+    gen_raw: u32, // +0x640
+    _pad: u32,    // +0x644
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PlayableSlotData {
+    slot_gen: u32,    // +0x20
+    _pad: u32,        // +0x24
+    graph_ptr: usize, // +0x28
+}
+
+#[inline]
+fn observe_live_animator_vtable(anim_ptr: usize) {
+    let up_start = UP_RANGE_START.load(Ordering::Relaxed);
+    let up_end = UP_RANGE_END.load(Ordering::Relaxed);
+    if up_start == 0 || up_end <= up_start || ANIMATOR_VTABLE_MULTI.load(Ordering::Relaxed) {
+        return;
     }
-    unsafe {
-        let slot = *(animator_ptr.wrapping_add(0x638) as *const usize);
-        if slot < 0x10000 {
-            return 0;
-        }
-        let gen_val = (*(animator_ptr.wrapping_add(0x640) as *const u32)) & 0xFFFF_FFFE;
-        let slot_gen = *(slot.wrapping_add(0x20) as *const u32);
-        if slot_gen != gen_val {
-            return 0;
-        }
-        *(slot.wrapping_add(0x28) as *const usize)
+    let vt = unsafe { *(anim_ptr as *const usize) };
+    if vt < up_start || vt >= up_end {
+        return;
     }
+    let primary = ANIMATOR_VTABLE_PRIMARY.load(Ordering::Relaxed);
+    if primary == 0 {
+        let _ = ANIMATOR_VTABLE_PRIMARY.compare_exchange(0, vt, Ordering::Release, Ordering::Relaxed);
+    } else if primary != vt {
+        // Fallback cleanly to full [UP_BASE, UP_END) range if Unity ever hosts >1 Animator vtable
+        ANIMATOR_VTABLE_MULTI.store(true, Ordering::Release);
+    }
+}
+
+/// Validates that `animator_ptr` points to a readable, live `UnityEngine::Animator` (via kernel-SEH
+/// `ReadProcessMemory` + UnityPlayer vtable verification) and extracts its `PlayableGraph*`.
+/// Returns `None` if `animator_ptr` is freed/unmapped/reused (caller must reject entry),
+/// `Some(0)` if the Animator is live but currently has no valid PlayableGraph,
+/// or `Some(graph_ptr)` when bound.
+fn validate_and_read_animator_graph(animator_ptr: usize) -> Option<usize> {
+    if animator_ptr < 0x10000 || (animator_ptr & 7) != 0 {
+        return None;
+    }
+
+    // 1) Safe-read C++ vtable at +0x00 (never faults even on unmapped/freed pages!)
+    let vtable: usize = safe_read_val(animator_ptr)?;
+    let up_start = UP_RANGE_START.load(Ordering::Acquire);
+    let up_end = UP_RANGE_END.load(Ordering::Acquire);
+    if up_start != 0 && up_end > up_start {
+        if vtable < up_start || vtable >= up_end {
+            return None;
+        }
+        if !ANIMATOR_VTABLE_MULTI.load(Ordering::Acquire) {
+            let primary = ANIMATOR_VTABLE_PRIMARY.load(Ordering::Acquire);
+            if primary != 0 && vtable != primary {
+                return None;
+            }
+        }
+    }
+
+    // 2) Safe-read slot pointer (+0x638) & generation (+0x640)
+    let hdr: AnimSlotHeader = safe_read_val(animator_ptr.wrapping_add(0x638))?;
+    if hdr.slot < 0x10000 || (hdr.slot & 7) != 0 {
+        return Some(0);
+    }
+
+    // 3) Safe-read slot generation (+0x20) & PlayableGraph* (+0x28)
+    let slot_data: PlayableSlotData = match safe_read_val(hdr.slot.wrapping_add(0x20)) {
+        Some(v) => v,
+        None => return Some(0),
+    };
+    let gen_val = hdr.gen_raw & 0xFFFF_FFFE;
+    if slot_data.slot_gen != gen_val {
+        return Some(0);
+    }
+    if slot_data.graph_ptr < 0x10000 || (slot_data.graph_ptr & 7) != 0 {
+        return Some(0);
+    }
+    Some(slot_data.graph_ptr)
 }
 
 pub unsafe fn sync_anim_table(inputs: *const AnimThrottleInput, count: usize) {
@@ -255,10 +326,10 @@ pub unsafe fn sync_anim_table(inputs: *const AnimThrottleInput, count: usize) {
         if !inputs.is_null() {
             for i in 0..clamped {
                 let inp = *inputs.add(i);
-                if inp.animator_ptr < 0x10000 {
-                    continue;
-                }
-                let graph_ptr = read_animator_playable_graph(inp.animator_ptr);
+                let graph_ptr = match validate_and_read_animator_graph(inp.animator_ptr) {
+                    Some(g) => g,
+                    None => continue, // Freed/reused/invalid Animator*: reject cleanly without faulting!
+                };
                 let scale = if inp.speed_scale.is_finite() {
                     inp.speed_scale.clamp(1.0, 8.0)
                 } else {
@@ -369,6 +440,11 @@ pub fn reset_sync_state() {
 // ==================== Init / Shutdown / Live Patch Controls ====================
 
 pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
+    let up_img_size = get_module_image_size(up_base);
+    UP_RANGE_START.store(up_base, Ordering::Release);
+    UP_RANGE_END.store(up_base.saturating_add(up_img_size), Ordering::Release);
+    ANIMATOR_VTABLE_PRIMARY.store(0, Ordering::Release);
+    ANIMATOR_VTABLE_MULTI.store(false, Ordering::Release);
     unsafe {
         UP_BASE = up_base;
         FN_CALC_LOD_MASK = up_base + RVA_CALC_LOD_MASK;
@@ -664,6 +740,10 @@ pub unsafe fn uninstall_all() {
     MAIN_NATIVE_CAM_PTR.store(0, Ordering::SeqCst);
     OPTIC_LOD_EPOCH.fetch_add(1, Ordering::SeqCst);
     MAIN_LOD_EPOCH.fetch_add(1, Ordering::SeqCst);
+    ANIMATOR_VTABLE_PRIMARY.store(0, Ordering::SeqCst);
+    ANIMATOR_VTABLE_MULTI.store(false, Ordering::SeqCst);
+    UP_RANGE_START.store(0, Ordering::SeqCst);
+    UP_RANGE_END.store(0, Ordering::SeqCst);
     unsafe {
         let _ = PATCH_JOBQUEUE_SPIN.set_active(false);
         let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(false);
@@ -807,6 +887,7 @@ unsafe extern "C" fn detour_update_avatars(
             let anim_ptr = *((elem + 0xC0) as *const usize);
             let mut matched: Option<&AnimThrottleEntry> = None;
             if anim_ptr >= 0x10000 {
+                observe_live_animator_vtable(anim_ptr);
                 for j in 0..tcount {
                     let e = &table.entries[j];
                     if e.animator_ptr == anim_ptr {
@@ -2334,5 +2415,88 @@ mod tests {
         assert!(should_run_implicit_sync(12, 10, 10, false, ms15, stale));
         // Once frame 12 synced implicitly, 2nd call on frame 12 skips:
         assert!(!should_run_implicit_sync(12, 12, 10, false, 10_000, stale));
+    }
+
+    #[test]
+    fn test_sync_anim_table_safe_read_and_uaf_rejection() {
+        use crate::win32::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+
+        // Reset module range so we can simulate UnityPlayer.dll [up_start, up_end)
+        let fake_up_start: usize = 0x7FF7_1000_0000;
+        let fake_up_end: usize = 0x7FF7_1400_0000;
+        let good_vt: usize = fake_up_start + 0x123450;
+        let bad_vt: usize = fake_up_start + 0x999990;
+        UP_RANGE_START.store(fake_up_start, Ordering::SeqCst);
+        UP_RANGE_END.store(fake_up_end, Ordering::SeqCst);
+        ANIMATOR_VTABLE_PRIMARY.store(good_vt, Ordering::SeqCst);
+        ANIMATOR_VTABLE_MULTI.store(false, Ordering::SeqCst);
+
+        // 1) Completely unmapped dangling address -> MUST return None without 0xC0000005!
+        assert_eq!(validate_and_read_animator_graph(0x0000_0000_DEAD_BEE0), None);
+        // Unaligned / kernel-half addresses -> MUST return None!
+        assert_eq!(validate_and_read_animator_graph(0x0000_0000_0010_0003), None);
+        assert_eq!(validate_and_read_animator_graph(0xFFFF_8000_0000_1000), None);
+
+        // 2) Explicitly VirtualAlloc -> VirtualFree'd page (exact freed-page UAF!) -> MUST return None!
+        unsafe {
+            let freed_page = VirtualAlloc(core::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!freed_page.is_null());
+            let freed_addr = freed_page as usize;
+            assert_ne!(VirtualFree(freed_page, 0, MEM_RELEASE), 0);
+            assert_eq!(validate_and_read_animator_graph(freed_addr), None);
+        }
+
+        // 3) Valid live Animator with valid slot + matching gen -> MUST return exact graph_ptr!
+        let mut fake_anim = vec![0u64; 0x100]; // 2048B, 8-byte aligned
+        let mut fake_slot = vec![0u64; 0x10];  // 128B, 8-byte aligned
+        let anim_ptr = fake_anim.as_mut_ptr() as usize;
+        let slot_ptr = fake_slot.as_mut_ptr() as usize;
+        let expected_graph: usize = 0x0000_0123_4567_89A0;
+        unsafe {
+            *(anim_ptr as *mut usize) = good_vt;
+            *((anim_ptr + 0x638) as *mut usize) = slot_ptr;
+            *((anim_ptr + 0x640) as *mut u32) = 0x0000_0043; // masked with & !1 -> 0x42
+            *((slot_ptr + 0x20) as *mut u32) = 0x0000_0042;
+            *((slot_ptr + 0x28) as *mut usize) = expected_graph;
+        }
+        assert_eq!(validate_and_read_animator_graph(anim_ptr), Some(expected_graph));
+
+        // 4) Valid Animator whose slot pointer points to unmapped garbage -> returns Some(0) without faulting!
+        unsafe {
+            *((anim_ptr + 0x638) as *mut usize) = 0x0000_0000_CAFE_BAB0;
+        }
+        assert_eq!(validate_and_read_animator_graph(anim_ptr), Some(0));
+
+        // 5) Heap-reuse UAF (readable page, overwritten with another object's vtable or non-UP data) -> None!
+        unsafe {
+            *((anim_ptr + 0x638) as *mut usize) = slot_ptr;
+            *(anim_ptr as *mut usize) = bad_vt;
+        }
+        assert_eq!(validate_and_read_animator_graph(anim_ptr), None);
+        unsafe {
+            *(anim_ptr as *mut usize) = 0x4142_4344_4546_4748; // ASCII heap reuse
+        }
+        assert_eq!(validate_and_read_animator_graph(anim_ptr), None);
+
+        // 6) sync_anim_table end-to-end: skips dangling + UAF entries, keeps valid entry with graph_ptr!
+        unsafe {
+            *(anim_ptr as *mut usize) = good_vt;
+            let inputs = [
+                AnimThrottleInput { animator_ptr: 0xDEAD_BEE0, player_ptr: 0x100000, speed_scale: 1.0, should_run: 0, is_body: 2, _pad: [0; 2] },
+                AnimThrottleInput { animator_ptr: anim_ptr, player_ptr: 0x200000, speed_scale: 2.0, should_run: 1, is_body: 1, _pad: [0; 2] },
+            ];
+            sync_anim_table(inputs.as_ptr(), inputs.len());
+            let active = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
+            assert_eq!(ANIM_BUFS[active].count, 1);
+            assert_eq!(ANIM_BUFS[active].entries[0].animator_ptr, anim_ptr);
+            assert_eq!(ANIM_BUFS[active].entries[0].graph_ptr, expected_graph);
+            clear_anim_table();
+        }
+
+        // Clean up global range state for other unit tests
+        UP_RANGE_START.store(0, Ordering::SeqCst);
+        UP_RANGE_END.store(0, Ordering::SeqCst);
+        ANIMATOR_VTABLE_PRIMARY.store(0, Ordering::SeqCst);
+        ANIMATOR_VTABLE_MULTI.store(false, Ordering::SeqCst);
     }
 }

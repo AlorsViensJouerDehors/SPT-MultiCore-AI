@@ -25,7 +25,7 @@ public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.spt.multicoreai";
     public const string PluginName = "SPT-MultiCore-AI";
-    public const string PluginVersion = "3.1.1";
+    public const string PluginVersion = "3.2.0";
 
     internal static ManualLogSource LogSource;
     internal static Harmony HarmonyInstance;
@@ -63,6 +63,7 @@ public class Plugin : BasePlugin
         // Minimal functional C# Harmony hooks (affinity guard + BodyLod/wakeup hooks; headless skips all rendering/camera/shadow/profiler hooks)
         AffinityTuner.Initialize(HarmonyInstance);
         BodyLodPatches.Apply(HarmonyInstance);
+        MultiCoreCoverPatches.Apply(HarmonyInstance);
         if (!IsHeadlessModeActive)
         {
             OpticCameraOptimizer.Initialize();
@@ -218,6 +219,9 @@ public class Plugin : BasePlugin
         ModConfig.V3BrainWorkerCount.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3BrainIntervalMs.SettingChanged += OnNativeConfigChanged;
         ModConfig.V3AsyncBatchRaycast.SettingChanged += OnStageOrRuntimeChanged;
+        ModConfig.V32RayCacheConsumer.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V32RayOcclusionLod.SettingChanged += OnNativeConfigChanged;
+        ModConfig.V32CoverFastPath.SettingChanged += OnNativeConfigChanged;
         ModConfig.V31MainLodCache.SettingChanged += OnNativeConfigChanged;
         ModConfig.V31MainLodMoveMeters.SettingChanged += OnNativeConfigChanged;
         ModConfig.V31MainLodMaxAgeMs.SettingChanged += OnNativeConfigChanged;
@@ -264,12 +268,12 @@ public class Plugin : BasePlugin
         if (ModConfig.RuntimeActive.Value && ModConfig.M1Stage.Value == M1StagePreset.V2_Full && ModConfig.V3Enable.Value)
         {
             LogSource.LogInfo(
-                "[Config Upgrade Hint] M1Stage is currently 'V2_Full' (from an older config). Switch M1Stage -> 'V3_Full' in F12 (or press Insert) to activate v3.1 V3-KIN, V3-ARM & MainCamera LOD Cache.");
+                "[Config Upgrade Hint] M1Stage is currently 'V2_Full' (from an older config). Switch M1Stage -> 'V3_Full' in F12 (or press Insert) to activate v3.2 V3-KIN, V3-ARM, MainLOD Cache & 8-Core Ray/Cover consumers.");
         }
-        if (ModConfig.V3MultiCoreBrainPool.Value || ModConfig.V3AsyncBatchRaycast.Value)
+        if (ModConfig.IsV3Active && !ModConfig.V3AsyncBatchRaycast.Value)
         {
             LogSource.LogInfo(
-                "[Config Upgrade Hint] V3MultiCoreBrainPool/V3AsyncBatchRaycast are enabled (from an older v3.0-test config); both default to false in v3.1 until v3.2 consumers are wired.");
+                "[Config Upgrade Hint] V3AsyncBatchRaycast is disabled (likely carried over from v3.1.x .cfg). Enable it in F12 (or regenerate .cfg) to activate v3.2 8-core AI raycast offloading & solid-wall occlusion LOD.");
         }
     }
 

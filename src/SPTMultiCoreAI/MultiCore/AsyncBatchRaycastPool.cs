@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using SPTMultiCoreAI.Core;
+using SPTMultiCoreAI.Native;
 using Unity.Collections;
 using Unity.Jobs;
 using UnityEngine;
@@ -19,7 +20,13 @@ namespace SPTMultiCoreAI.MultiCore;
 internal static unsafe class AsyncBatchRaycastPool
 {
     internal const int MaxRaysPerBatch = 256;
-    private const int DefaultCoverMask = 1 << 12 | 1 << 11 | 1 << 18; // HighPolyCollider / Terrain / LowPolyCollider
+    private const int DefaultCoverMask = (1 << 11) | (1 << 18); // Terrain | LowPolyCollider fallback
+
+    /// <summary>
+    /// Verified opaque solid terrain &amp; building shell layer mask (excludes glass/transparent, foliage,
+    /// players, and triggers) resolved from EFT `LayersMaskController.TerrainLowPoly` on raid enter.
+    /// </summary>
+    internal static int SolidOcclusionMask { get; private set; } = DefaultCoverMask;
 
     internal struct CachedRayResult
     {
@@ -35,6 +42,11 @@ internal static unsafe class AsyncBatchRaycastPool
         public NativeRaycastCommand* CmdPtr;
         public NativeRaycastHit* HitPtr;
         public readonly long[] Keys = new long[MaxRaysPerBatch];
+        public readonly Vector3[] Froms = new Vector3[MaxRaysPerBatch];
+        public readonly Vector3[] Tos = new Vector3[MaxRaysPerBatch];
+        public readonly int[] Masks = new int[MaxRaysPerBatch];
+        public readonly int[] Triggers = new int[MaxRaysPerBatch];
+        public readonly byte[] PublishToNative = new byte[MaxRaysPerBatch];
         public int Count;
         public int FrameId;
         public bool InFlight;
@@ -43,6 +55,8 @@ internal static unsafe class AsyncBatchRaycastPool
     }
 
     private static readonly BatchSlot[] _slots = { new(), new() };
+    private static readonly NativePendingRay[] _drainScratch = new NativePendingRay[MaxRaysPerBatch];
+    private static readonly NativeBatchRayResult[] _publishScratch = new NativeBatchRayResult[MaxRaysPerBatch];
     private static int _writeSlot;
     private static bool _initialized;
     private static bool _failedPermanently;
@@ -88,8 +102,9 @@ internal static unsafe class AsyncBatchRaycastPool
             _writeSlot = 0;
             _results.Clear();
             _frameEnqueuedKeys.Clear();
+            ResolveSolidOcclusionMask();
             _initialized = true;
-            Plugin.LogSource.LogInfo($"[V3 BatchRay] Initialized double-buffered 8-core RaycastCommand pool ({MaxRaysPerBatch} rays/slot, zero-invoke unsafe pointers).");
+            Plugin.LogSource.LogInfo($"[V3 BatchRay] Initialized double-buffered 8-core RaycastCommand pool ({MaxRaysPerBatch} rays/slot, zero-invoke unsafe pointers, SolidOccMask=0x{SolidOcclusionMask:X}).");
         }
         catch (Exception ex)
         {
@@ -105,6 +120,23 @@ internal static unsafe class AsyncBatchRaycastPool
         TotalRaysScheduled = 0;
         TotalCacheHits = 0;
         LastBatchRayCount = 0;
+    }
+
+    private static void ResolveSolidOcclusionMask()
+    {
+        try
+        {
+            int solid = LayersMaskController.TerrainLowPoly.value;
+            int exclude = LayersMaskController.TransparentLayerMask.value
+                | LayersMaskController.Foliage.value
+                | LayersMaskController.PlayerMask.value;
+            int mask = solid & ~exclude;
+            SolidOcclusionMask = mask != 0 ? mask : DefaultCoverMask;
+        }
+        catch
+        {
+            SolidOcclusionMask = DefaultCoverMask;
+        }
     }
 
     internal static void ShutdownAndDispose()
@@ -160,16 +192,40 @@ internal static unsafe class AsyncBatchRaycastPool
             {
                 prev.Handle.Complete();
                 int n = prev.Count;
+                int pubCount = 0;
+                bool publishNative = NativeBridge.IsV32RayCacheActiveNow;
                 for (int i = 0; i < n; i++)
                 {
                     ref readonly NativeRaycastHit h = ref prev.HitPtr[i];
                     bool hasHit = h.ColliderEntityId.IsValid;
-                    _results[prev.Keys[i]] = new CachedRayResult
+                    long key = prev.Keys[i];
+                    if (key != 0)
                     {
-                        HasHit = hasHit,
-                        Distance = hasHit ? h.Distance : -1f,
-                        FrameId = prev.FrameId
-                    };
+                        _results[key] = new CachedRayResult
+                        {
+                            HasHit = hasHit,
+                            Distance = hasHit ? h.Distance : -1f,
+                            FrameId = prev.FrameId
+                        };
+                    }
+
+                    if (publishNative && prev.PublishToNative[i] != 0 && pubCount < MaxRaysPerBatch)
+                    {
+                        _publishScratch[pubCount++] = new NativeBatchRayResult
+                        {
+                            From = prev.Froms[i],
+                            To = prev.Tos[i],
+                            LayerMask = prev.Masks[i],
+                            QueryTrigger = prev.Triggers[i],
+                            Hit = h,
+                            HasHit = hasHit ? (byte)1 : (byte)0
+                        };
+                    }
+                }
+
+                if (pubCount > 0)
+                {
+                    NativeBridge.RayPublishResults(_publishScratch, pubCount);
                 }
             }
             catch (Exception ex)
@@ -213,16 +269,44 @@ internal static unsafe class AsyncBatchRaycastPool
         return false;
     }
 
+    /// <summary>
+    /// v3.2: Drains mid/far AI vision &amp; cover rays queued by Rust `bsg_ai_raycast` (priority 1,
+    /// works for BOTH vanilla AI and SAIN!) and enqueues them onto Unity's 8 Job Workers.
+    /// </summary>
+    internal static int DrainNativePendingRays()
+    {
+        if (!_initialized || _failedPermanently || !NativeBridge.IsV32RayCacheActiveNow) return 0;
+        int n = NativeBridge.RayDrainPending(_drainScratch, MaxRaysPerBatch);
+        int enqueued = 0;
+        for (int i = 0; i < n; i++)
+        {
+            ref readonly var pr = ref _drainScratch[i];
+            var trig = pr.QueryTrigger switch
+            {
+                1 => QueryTriggerInteraction.Ignore,
+                2 => QueryTriggerInteraction.Collide,
+                _ => QueryTriggerInteraction.UseGlobal
+            };
+            if (EnqueueSegment(0, in pr.From, in pr.To, pr.LayerMask, trig, publishToNative: true))
+            {
+                enqueued++;
+            }
+        }
+        return enqueued;
+    }
+
     internal static bool EnqueueSegment(
         long key,
         in Vector3 from,
         in Vector3 to,
         int layerMask = DefaultCoverMask,
-        QueryTriggerInteraction trigger = QueryTriggerInteraction.Ignore)
+        QueryTriggerInteraction trigger = QueryTriggerInteraction.Ignore,
+        bool publishToNative = false)
     {
         if (!_initialized || _failedPermanently) return false;
         var cur = _slots[_writeSlot];
-        if (cur.Count >= MaxRaysPerBatch || !_frameEnqueuedKeys.Add(key)) return false;
+        if (cur.Count >= MaxRaysPerBatch) return false;
+        if (key != 0 && !_frameEnqueuedKeys.Add(key)) return false;
 
         Vector3 delta = to - from;
         float distSq = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
@@ -236,6 +320,11 @@ internal static unsafe class AsyncBatchRaycastPool
 
         int idx = cur.Count++;
         cur.Keys[idx] = key;
+        cur.Froms[idx] = from;
+        cur.Tos[idx] = to;
+        cur.Masks[idx] = layerMask;
+        cur.Triggers[idx] = (int)trigger;
+        cur.PublishToNative[idx] = publishToNative ? (byte)1 : (byte)0;
         cur.CmdPtr[idx] = new NativeRaycastCommand
         {
             From = from,

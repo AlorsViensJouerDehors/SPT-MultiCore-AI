@@ -41,9 +41,14 @@ internal static class MultiCoreBrainCoordinator
     private static readonly IntPtr[] _humanPtrs = new IntPtr[RaidContext.MaxHumanAnchors + 1];
     private static readonly NativeBotCoverTopK[] _coverTopKScratch = new NativeBotCoverTopK[MaxBots];
     private static readonly Dictionary<int, Vector3> _coverPosLookup = new(4096);
+    private static readonly Dictionary<int, GroupPoint> _coverPointLookup = new(4096);
+    private static readonly Dictionary<int, BotBrainTier> _botIdToBrainTier = new(MaxBots * 2);
+    private static readonly Dictionary<int, long> _botIdToPlayerKey = new(MaxBots * 2);
+    private static readonly Dictionary<long, (NativeBotCoverTopK TopK, int Frame)> _playerKeyToTopK = new(MaxBots * 2);
 
     private static bool _coversUploadedThisRaid;
     private static int _coverUploadRetryFrame;
+    private static int _lastFrameCounter;
 
     // Live telemetry
     internal static int UploadedCoverCount { get; private set; }
@@ -57,12 +62,18 @@ internal static class MultiCoreBrainCoordinator
     {
         _coversUploadedThisRaid = false;
         _coverUploadRetryFrame = 0;
+        _lastFrameCounter = 0;
         _coverPosLookup.Clear();
+        _coverPointLookup.Clear();
+        _botIdToBrainTier.Clear();
+        _botIdToPlayerKey.Clear();
+        _playerKeyToTopK.Clear();
         UploadedCoverCount = 0;
         CountBrainNear = CountBrainFar = CountBrainBoss = CountBrainSain = 0;
         LastCoverTopKConsumed = 0;
         AsyncBatchRaycastPool.ShutdownAndDispose();
         AsyncBatchRaycastPool.ResetTelemetry();
+        MultiCoreCoverPatches.ResetTelemetry();
     }
 
     internal static void EnsureRaidResources()
@@ -79,6 +90,8 @@ internal static class MultiCoreBrainCoordinator
         _coversUploadedThisRaid = false;
         _coverUploadRetryFrame = 0;
         _coverPosLookup.Clear();
+        _coverPointLookup.Clear();
+        _playerKeyToTopK.Clear();
         UploadedCoverCount = 0;
         LastCoverTopKConsumed = 0;
 
@@ -202,6 +215,7 @@ internal static class MultiCoreBrainCoordinator
             int count = Math.Min(points.Count, MaxStaticCovers);
             var arr = new NativeStaticCoverPoint[count];
             _coverPosLookup.Clear();
+            _coverPointLookup.Clear();
             int validCount = 0;
 
             for (int i = 0; i < count; i++)
@@ -224,6 +238,7 @@ internal static class MultiCoreBrainCoordinator
                     ConnGroup = gp.ConnectionGroup
                 };
                 _coverPosLookup[id] = pos;
+                _coverPointLookup[id] = gp;
             }
 
             if (validCount <= 0) return;
@@ -261,6 +276,7 @@ internal static class MultiCoreBrainCoordinator
         CountBrainFar = farCount;
         CountBrainBoss = bossCount;
         CountBrainSain = sainCount;
+        _lastFrameCounter = frameCounter;
 
         if (!ModConfig.IsV3Active || !NativeBridge.IsLoaded)
         {
@@ -270,46 +286,30 @@ internal static class MultiCoreBrainCoordinator
         bool useBatchRay = ModConfig.V3AsyncBatchRaycast.Value && AsyncBatchRaycastPool.IsReady;
         if (useBatchRay)
         {
+            // 1) Complete last frame's 8-core JobWorker batch and publish hits straight into Rust RAY_CACHE
             AsyncBatchRaycastPool.CompletePreviousAndBeginFrame(frameCounter);
+            // 2) Priority-1 drain: real mid/far AI Vision & Cover rays queued by Rust bsg_ai_raycast
+            //    (works for BOTH vanilla AI AND SAIN!)
+            AsyncBatchRaycastPool.DrainNativePendingRays();
+            // 3) Priority-2: 8-core solid-wall (TerrainLowPoly) occlusion checks for in-frustum >30m AI
+            BodyLodController.EvaluateAndEnqueueRayOcclusion(frameCounter);
         }
 
-        // Dispatch persistent Rust worker pool (skip entirely under SAIN or when no FarMultiCore bots exist!)
+        // 4) Optional Rust persistent brain worker pool (only when explicitly enabled; vanilla FarMultiCore bots)
         if (ModConfig.V3MultiCoreBrainPool.Value && !Plugin.SainDetected && farCount > 0 && botInputCount > 0)
         {
             int clamped = Math.Min(botInputCount, MaxBots);
             NativeBridge.McDispatchFrame(inputs, clamped, humanPtrs, humanCount, gameTime, dt);
 
-            // Stage 2 of two-stage cover search: read Top-4 scored covers from Rust workers and schedule 8-core PhysX rays!
-            if (useBatchRay && _coversUploadedThisRaid)
+            if (_coversUploadedThisRaid)
             {
-                int topkCount = NativeBridge.McReadCoverTopK(_coverTopKScratch, MaxBots, maxAgeFrames: 12);
+                int topkCount = NativeBridge.McReadCoverTopK(_coverTopKScratch, MaxBots, maxAgeFrames: 15);
                 LastCoverTopKConsumed = topkCount;
-                Vector3 threatEye = mainPlayerPos + new Vector3(0f, 1.55f, 0f);
-
                 for (int i = 0; i < topkCount; i++)
                 {
                     ref readonly var tk = ref _coverTopKScratch[i];
                     if (tk.PlayerPtr == IntPtr.Zero) continue;
-                    long baseKey = tk.PlayerPtr.ToInt64() << 16;
-
-                    for (int c = 0; c < 4; c++)
-                    {
-                        int cid = c switch
-                        {
-                            0 => tk.CoverId0,
-                            1 => tk.CoverId1,
-                            2 => tk.CoverId2,
-                            _ => tk.CoverId3
-                        };
-                        if (cid < 0 || !_coverPosLookup.TryGetValue(cid, out Vector3 cpos)) continue;
-
-                        Vector3 coverEye = cpos + new Vector3(0f, 1.35f, 0f);
-                        long rayKey = baseKey ^ (uint)cid;
-                        if (!AsyncBatchRaycastPool.TryGetCachedHit(rayKey, frameCounter, maxAgeFrames: 8, out _, out _))
-                        {
-                            AsyncBatchRaycastPool.EnqueueSegment(rayKey, in coverEye, in threatEye);
-                        }
-                    }
+                    _playerKeyToTopK[tk.PlayerPtr.ToInt64()] = (tk, frameCounter);
                 }
             }
         }
@@ -318,6 +318,151 @@ internal static class MultiCoreBrainCoordinator
         {
             AsyncBatchRaycastPool.DispatchCurrentBatch();
         }
+    }
+
+    internal static void RecordBotBrainTier(BotOwner bot, long playerPtrKey, BotBrainTier tier)
+    {
+        if (bot == null) return;
+        try
+        {
+            int id = bot.Id;
+            _botIdToBrainTier[id] = tier;
+            _botIdToPlayerKey[id] = playerPtrKey;
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// v3.2 Consumer Fast-Path for `CoverPointMaster.GetCoverPointMain2(CoverSearchData)`:
+    /// Returns a fully validated `CustomNavigationPoint` from Rust's pre-scored CSR Top-4 covers
+    /// for `BotBrainTier.FarMultiCore` vanilla bots, or `false` to fall back 100% to vanilla search.
+    /// </summary>
+    internal static bool TryGetFastPathCover(CoverSearchData data, out CustomNavigationPoint result)
+    {
+        result = null;
+        if (!_coversUploadedThisRaid || data == null) return false;
+
+        try
+        {
+            var bot = data.Bot;
+            if (bot == null) return false;
+
+            int botId = bot.Id;
+            if (!_botIdToBrainTier.TryGetValue(botId, out BotBrainTier tier) || tier != BotBrainTier.FarMultiCore)
+            {
+                return false;
+            }
+            if (!_botIdToPlayerKey.TryGetValue(botId, out long playerKey))
+            {
+                return false;
+            }
+            if (!_playerKeyToTopK.TryGetValue(playerKey, out var cachedTopK) ||
+                (_lastFrameCounter - cachedTopK.Frame) > 15)
+            {
+                return false;
+            }
+            NativeBotCoverTopK tk = cachedTopK.TopK;
+
+            // Restrict fast-path strictly to standard non-special hide/neutral cover searches
+            if (data.Special != 0) return false;
+            var arrayType = data.ArrayType;
+            if (arrayType != PointsArrayType.byShootType &&
+                arrayType != PointsArrayType.covers &&
+                arrayType != PointsArrayType.both)
+            {
+                return false;
+            }
+            bool needHide = data.CheckShootHide == ECheckSHootHide.hide || data.shootType == CoverShootType.hide;
+            bool allowNeutral = data.CheckShootHide == ECheckSHootHide.nothing;
+            if (!needHide && !allowNeutral)
+            {
+                return false;
+            }
+            if (data.CheckShootHide == ECheckSHootHide.shoot || data.CheckShootHide == ECheckSHootHide.shootAndHide)
+            {
+                return false;
+            }
+
+            int botConnGroup = bot.ConnectionGroupId;
+            Vector3 centerPos = data.CenterPos;
+            float minDistSq = data.MinDistSqr;
+            float maxDistSq = data.MaxDistSqr;
+            var placeInfo = data.PlaceInfo;
+            bool hasPlace = placeInfo != null && placeInfo.HasValue;
+            int reqPlace = hasPlace ? placeInfo.Value : 0;
+            var envInfo = data.EnvironmentId;
+            bool hasEnv = envInfo != null && envInfo.HasValue;
+            int reqEnv = hasEnv ? envInfo.Value : 0;
+            float minCareSq = data.MinSDistToCarePos;
+            var carePositions = (minCareSq > 0f) ? data.CarePositions : null;
+            bool checkRayHide = needHide && AsyncBatchRaycastPool.IsReady;
+            long baseKey = playerKey << 16;
+
+            for (int c = 0; c < 4; c++)
+            {
+                int cid = c switch
+                {
+                    0 => tk.CoverId0,
+                    1 => tk.CoverId1,
+                    2 => tk.CoverId2,
+                    _ => tk.CoverId3
+                };
+                if (cid < 0 || !_coverPointLookup.TryGetValue(cid, out GroupPoint gp) || gp == null)
+                {
+                    continue;
+                }
+
+                if (gp.IsSpotted || !gp.IsFreeById(botId)) continue;
+                if (gp.ConnectionGroup != botConnGroup) continue;
+                if (gp.CoverType != CoverType.Wall) continue;
+                if (hasPlace && gp.PlaceId != reqPlace) continue;
+                if (hasEnv && gp.IdEnvironment != reqEnv) continue;
+
+                Vector3 gpos = gp.Position;
+                Vector3 dc = gpos - centerPos;
+                float dSq = dc.x * dc.x + dc.y * dc.y + dc.z * dc.z;
+                if (minDistSq > 0f && dSq < minDistSq) continue;
+                if (maxDistSq > 0f && dSq > maxDistSq) continue;
+
+                if (checkRayHide)
+                {
+                    long rayKey = baseKey ^ (uint)cid;
+                    // Require 8-core AsyncBatchRaycastPool to have positively confirmed solid cover occlusion!
+                    if (!AsyncBatchRaycastPool.TryGetCachedHit(rayKey, _lastFrameCounter, maxAgeFrames: 12, out bool hasHit, out _) || !hasHit)
+                    {
+                        continue;
+                    }
+                }
+
+                if (carePositions != null && carePositions.Count > 0)
+                {
+                    bool tooClose = false;
+                    foreach (Vector3 cp in carePositions)
+                    {
+                        Vector3 dCare = gpos - cp;
+                        if ((dCare.x * dCare.x + dCare.y * dCare.y + dCare.z * dCare.z) < minCareSq)
+                        {
+                            tooClose = true;
+                            break;
+                        }
+                    }
+                    if (tooClose) continue;
+                }
+
+                var navPt = gp.GetById(botId);
+                if (navPt != null)
+                {
+                    result = navPt;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
     }
 
     internal static NativeMcBotInput[] SharedBotInputBuffer => _botInputs;

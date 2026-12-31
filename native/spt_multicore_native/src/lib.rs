@@ -1,6 +1,7 @@
 #![allow(static_mut_refs, non_snake_case)]
 
 mod bsg_ai_audio;
+mod bsg_ai_raycast;
 mod bsg_common;
 mod bsg_lod_visual;
 mod bsg_physics;
@@ -12,6 +13,7 @@ mod win32;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bsg_ai_raycast::{BatchRayResult, PendingRay};
 use bsg_common::{HumanEntityInput, T23EntityInput, VisualPropSkipInput};
 use hook::RelaySlab;
 use mc_engine::{BotCoverTopK, BotIntentSlot, HearingEvent, McBotInput, StaticCoverPoint};
@@ -69,6 +71,7 @@ static mut INSTALLED_MASK: u64 = 0;
 ///   bit 40: V3.0-ARM T3 Offscreen Non-Combat AI ArmsLateUpdate 10Hz Delta-Accumulated (GA!0x25F13E0)
 ///   bit 41: V3.0-MCB Persistent Rust Multi-Core Brain/Spatial/Cover/Hearing Worker Pool
 ///   bit 42: V3.1-MLD MainCamera LODGroupManager::CalculateLODs Private-Snapshot Micro-Move Cache
+///   bit 43: V3.2-RAY Zero-Bridge AI Vision/Cover 8-Core Async Batch Raycast Consumer (5 GA call-sites)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NativeStatsSnapshot {
@@ -157,6 +160,11 @@ pub struct NativeStatsSnapshot {
     pub v31_main_lod_skipped: u64,
     pub v31_main_lod_miss_move: u64,
     pub v31_main_lod_miss_fade: u64,
+    // v3.2 multi-core consumer counters
+    pub v32_ray_vision_hits: u64,
+    pub v32_ray_cover_hits: u64,
+    pub v32_ray_misses: u64,
+    pub v32_ray_batch_published: u64,
 }
 
 static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -197,6 +205,7 @@ pub extern "C" fn m4_init() -> u64 {
             mask |= unsafe { bsg_lod_visual::install_all(ga_base, &slab) };
             let u1_installed = (mask & (1u64 << 0)) != 0;
             mask |= unsafe { mc_engine::install_all(ga_base, &slab, u1_installed) };
+            mask |= unsafe { bsg_ai_raycast::install_all(ga_base, &slab) };
             unsafe { GA_SLAB = Some(slab) };
         }
     }
@@ -314,6 +323,13 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
         unity_hooks::invalidate_main_lod_cache();
     }
 
+    // v3.2 Zero-Bridge AI Vision/Cover 8-Core Async Batch Raycast Consumer (bit 43)
+    let ray_cache = bit(43);
+    bsg_ai_raycast::ENABLE_V32_RAY_CACHE.store(ray_cache, Ordering::SeqCst);
+    if !ray_cache {
+        bsg_ai_raycast::reset_caches();
+    }
+
     let mut rc = 0i32;
     unsafe {
         if unity_hooks::set_u2_jobqueue_tso(u2) {
@@ -333,6 +349,7 @@ pub extern "C" fn m4_set_flags(flags: u64) -> i32 {
             rc |= 4;
         }
         unity_hooks::sync_v22_jobqueue_spin_patches();
+        bsg_ai_raycast::sync_ray_patches();
     }
     rc
 }
@@ -358,8 +375,28 @@ pub extern "C" fn m4_set_raid_state(in_raid: u8, main_player_ptr: usize, main_pl
         bsg_common::clear_t23_entities();
         bsg_common::clear_visual_prop_skips();
         mc_engine::reset_raid_state();
+        bsg_ai_raycast::reset_caches();
     }
-    unsafe { unity_hooks::sync_v22_jobqueue_spin_patches() };
+    unsafe {
+        unity_hooks::sync_v22_jobqueue_spin_patches();
+        bsg_ai_raycast::sync_ray_patches();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_ray_drain_pending(out: *mut PendingRay, max_count: u32) -> u32 {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    unsafe { bsg_ai_raycast::drain_pending_rays(out, max_count as usize) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn m4_ray_publish_results(results: *const BatchRayResult, count: u32) {
+    if !INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe { bsg_ai_raycast::publish_batch_results(results, count as usize) };
 }
 
 #[unsafe(no_mangle)]
@@ -608,6 +645,7 @@ pub extern "C" fn m4_reset_raid_caches() {
         bsg_render::reset_caches();
         bsg_ai_audio::reset_caches();
         mc_engine::reset_raid_state();
+        bsg_ai_raycast::reset_caches();
     }
 }
 
@@ -685,6 +723,10 @@ pub extern "C" fn m4_reset_stats() {
     mc_engine::STAT_V30_MC_COVER_SCORED.store(0, Ordering::Relaxed);
     mc_engine::STAT_V30_MC_INTENTS_VALID.store(0, Ordering::Relaxed);
     mc_engine::STAT_V30_MC_INTENTS_EXPIRED.store(0, Ordering::Relaxed);
+    bsg_ai_raycast::STAT_V32_RAY_VISION_HITS.store(0, Ordering::Relaxed);
+    bsg_ai_raycast::STAT_V32_RAY_COVER_HITS.store(0, Ordering::Relaxed);
+    bsg_ai_raycast::STAT_V32_RAY_MISSES.store(0, Ordering::Relaxed);
+    bsg_ai_raycast::STAT_V32_RAY_BATCH_PUBLISHED.store(0, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -770,6 +812,10 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
             v31_main_lod_skipped: unity_hooks::STAT_V31_MAIN_LOD_SKIPPED.load(Ordering::Relaxed),
             v31_main_lod_miss_move: unity_hooks::STAT_V31_MAIN_LOD_MISS_MOVE.load(Ordering::Relaxed),
             v31_main_lod_miss_fade: unity_hooks::STAT_V31_MAIN_LOD_MISS_FADE.load(Ordering::Relaxed),
+            v32_ray_vision_hits: bsg_ai_raycast::STAT_V32_RAY_VISION_HITS.load(Ordering::Relaxed),
+            v32_ray_cover_hits: bsg_ai_raycast::STAT_V32_RAY_COVER_HITS.load(Ordering::Relaxed),
+            v32_ray_misses: bsg_ai_raycast::STAT_V32_RAY_MISSES.load(Ordering::Relaxed),
+            v32_ray_batch_published: bsg_ai_raycast::STAT_V32_RAY_BATCH_PUBLISHED.load(Ordering::Relaxed),
         };
     }
 }
@@ -781,6 +827,7 @@ pub extern "C" fn m4_shutdown() {
     }
     DEBUG_NOP_ACTIVE.store(false, Ordering::SeqCst);
     unsafe {
+        bsg_ai_raycast::uninstall_all();
         unity_hooks::uninstall_all();
         bsg_physics::uninstall_all();
         bsg_render::uninstall_all();

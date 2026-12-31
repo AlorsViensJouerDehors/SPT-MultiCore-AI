@@ -1152,6 +1152,11 @@ unsafe fn pack_single_bot_native(inp: &McBotInput) -> BotSnap {
 
     unsafe {
         let p = inp.player_ptr as *const u8;
+        // Live UnityEngine.Object.m_CachedPtr (+0x10) guard: never dereference fields of a destroyed Player!
+        if *(p.add(0x10) as *const usize) < 0x10000 {
+            b.is_alive = 0;
+            return b;
+        }
         b.input_x = *(p.add(PLAYER_OFF_INPUT_DIR) as *const f32);
         b.input_y = *(p.add(PLAYER_OFF_INPUT_DIR + 4) as *const f32);
         b.last_move_time = *(p.add(PLAYER_OFF_LAST_MOVE) as *const f32);
@@ -1183,22 +1188,25 @@ unsafe fn pack_single_bot_native(inp: &McBotInput) -> BotSnap {
 
         if inp.bot_ptr >= 0x10000 {
             let bot = inp.bot_ptr as *const u8;
-            let mem_ptr = *(bot.add(BOT_OFF_MEMORY) as *const usize);
-            if mem_ptr >= 0x10000 {
-                let mem = mem_ptr as *const u8;
-                b.is_in_cover = *mem.add(MEM_OFF_IS_IN_COVER);
-                b.under_fire_end = *(mem.add(MEM_OFF_UNDER_FIRE_END) as *const f32);
-                let enemy_ptr = *(mem.add(MEM_OFF_GOAL_ENEMY) as *const usize);
-                if enemy_ptr >= 0x10000 {
-                    let en = enemy_ptr as *const u8;
-                    b.has_goal_enemy = 1;
-                    b.goal_enemy_visible = *en.add(ENEMY_OFF_IS_VISIBLE);
-                    b.goal_enemy_pos = *(en.add(ENEMY_OFF_LAST_POS) as *const Vec3);
+            // BotOwner inherits MonoBehaviour -> UnityEngine.Object.m_CachedPtr at +0x10
+            if *(bot.add(0x10) as *const usize) >= 0x10000 {
+                let mem_ptr = *(bot.add(BOT_OFF_MEMORY) as *const usize);
+                if mem_ptr >= 0x10000 {
+                    let mem = mem_ptr as *const u8;
+                    b.is_in_cover = *mem.add(MEM_OFF_IS_IN_COVER);
+                    b.under_fire_end = *(mem.add(MEM_OFF_UNDER_FIRE_END) as *const f32);
+                    let enemy_ptr = *(mem.add(MEM_OFF_GOAL_ENEMY) as *const usize);
+                    if enemy_ptr >= 0x10000 {
+                        let en = enemy_ptr as *const u8;
+                        b.has_goal_enemy = 1;
+                        b.goal_enemy_visible = *en.add(ENEMY_OFF_IS_VISIBLE);
+                        b.goal_enemy_pos = *(en.add(ENEMY_OFF_LAST_POS) as *const Vec3);
+                    }
                 }
-            }
-            let shoot_ptr = *(bot.add(BOT_OFF_SHOOT_DATA) as *const usize);
-            if shoot_ptr >= 0x10000 {
-                b.is_shooting = *((shoot_ptr + SHOOT_OFF_SHOOTING) as *const u8);
+                let shoot_ptr = *(bot.add(BOT_OFF_SHOOT_DATA) as *const usize);
+                if shoot_ptr >= 0x10000 {
+                    b.is_shooting = *((shoot_ptr + SHOOT_OFF_SHOOTING) as *const u8);
+                }
             }
         }
     }
@@ -1436,6 +1444,10 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
             return;
         }
         let p = player_ptr as *const u8;
+        // Defense-in-depth UnityEngine.Object.m_CachedPtr (+0x10) guard against destroyed Player
+        if *(p.add(0x10) as *const usize) < 0x10000 {
+            return;
+        }
         let mc_ptr = *(p.add(PLAYER_OFF_MC) as *const usize);
         if mc_ptr < 0x10000 {
             return;
@@ -1712,6 +1724,7 @@ mod tests {
         let mc_ptr = fake_mc.as_mut_ptr() as usize;
 
         unsafe {
+            *(fake_player.as_mut_ptr().add(0x10) as *mut usize) = 0x0000_0200_0000_1000; // live m_CachedPtr
             *(fake_player.as_mut_ptr().add(PLAYER_OFF_MC) as *mut usize) = mc_ptr;
             *(fake_player.as_mut_ptr().add(crate::bsg_common::PLAYER_OFF_AI_DATA) as *mut usize) = 0x100000;
             *fake_player.as_mut_ptr().add(crate::bsg_common::PLAYER_OFF_IS_YOUR_PLAYER) = 0;
@@ -1777,6 +1790,14 @@ mod tests {
             *(fake_mc.as_mut_ptr().add(MC_OFF_PLAYER) as *mut usize) = p_ptr + 0x100;
             *fake_mc.as_mut_ptr().add(MC_OFF_SCHED_APPLY) = 0;
             FRAME_INDEX.store(f0 + 61, Ordering::SeqCst);
+            apply_kinematic_for_skipped_player(p_ptr, 1);
+            assert_eq!(*fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY), 0);
+
+            // Destroyed Player (m_CachedPtr == 0) must abort cleanly!
+            *(fake_mc.as_mut_ptr().add(MC_OFF_PLAYER) as *mut usize) = p_ptr;
+            *(fake_player.as_mut_ptr().add(0x10) as *mut usize) = 0;
+            *fake_mc.as_mut_ptr().add(MC_OFF_SCHED_APPLY) = 0;
+            FRAME_INDEX.store(f0 + 62, Ordering::SeqCst);
             apply_kinematic_for_skipped_player(p_ptr, 1);
             assert_eq!(*fake_mc.as_ptr().add(MC_OFF_SCHED_APPLY), 0);
         }

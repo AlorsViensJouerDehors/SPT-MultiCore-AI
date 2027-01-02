@@ -1,4 +1,4 @@
-#![allow(static_mut_refs, non_snake_case)]
+#![allow(non_snake_case)]
 
 mod bsg_ai_audio;
 mod bsg_ai_raycast;
@@ -7,11 +7,14 @@ mod bsg_lod_visual;
 mod bsg_physics;
 mod bsg_render;
 mod hook;
+mod il2cpp_ptr;
 mod mc_engine;
+mod sync_primitives;
 mod unity_hooks;
 mod win32;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use bsg_ai_raycast::{BatchRayResult, PendingRay};
 use bsg_common::{HumanEntityInput, T23EntityInput, VisualPropSkipInput};
@@ -21,11 +24,11 @@ use unity_hooks::AnimThrottleInput;
 use win32::get_module_base;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static mut UP_SLAB: Option<RelaySlab> = None;
-static mut GA_SLAB: Option<RelaySlab> = None;
-static mut UP_BASE_DIAG: usize = 0;
-static mut GA_BASE_DIAG: usize = 0;
-static mut INSTALLED_MASK: u64 = 0;
+static UP_SLAB: OnceLock<RelaySlab> = OnceLock::new();
+static GA_SLAB: OnceLock<RelaySlab> = OnceLock::new();
+static UP_BASE_DIAG: AtomicUsize = AtomicUsize::new(0);
+static GA_BASE_DIAG: AtomicUsize = AtomicUsize::new(0);
+static INSTALLED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Unified 64-bit feature bitmask (identical between `m4_init()` installed mask and `m4_set_flags()`):
 ///   bit  0: M4-U1    UnityPlayer Parallel Mecanim Batch Throttle (UP!0x08EFD20 + UP!0x10CEAD0)
@@ -174,17 +177,15 @@ static DEBUG_NOP_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 pub extern "C" fn m4_init() -> u64 {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
-        return unsafe { INSTALLED_MASK };
+        return INSTALLED_MASK.load(Ordering::Acquire);
     }
 
     bsg_common::init_timing();
 
     let up_base = get_module_base("UnityPlayer.dll");
     let ga_base = get_module_base("GameAssembly.dll");
-    unsafe {
-        UP_BASE_DIAG = up_base;
-        GA_BASE_DIAG = ga_base;
-    }
+    UP_BASE_DIAG.store(up_base, Ordering::Release);
+    GA_BASE_DIAG.store(ga_base, Ordering::Release);
     bsg_common::GA_BASE.store(ga_base, Ordering::SeqCst);
 
     let mut mask: u64 = 0;
@@ -192,7 +193,7 @@ pub extern "C" fn m4_init() -> u64 {
     if up_base != 0 {
         if let Ok(slab) = RelaySlab::allocate_near_or_pe_cave(up_base, up_base + 0x100_0000, 16384) {
             mask |= unsafe { unity_hooks::install_all(up_base, &slab) };
-            unsafe { UP_SLAB = Some(slab) };
+            let _ = UP_SLAB.set(slab);
         }
     }
 
@@ -206,11 +207,11 @@ pub extern "C" fn m4_init() -> u64 {
             let u1_installed = (mask & (1u64 << 0)) != 0;
             mask |= unsafe { mc_engine::install_all(ga_base, &slab, u1_installed) };
             mask |= unsafe { bsg_ai_raycast::install_all(ga_base, &slab) };
-            unsafe { GA_SLAB = Some(slab) };
+            let _ = GA_SLAB.set(slab);
         }
     }
 
-    unsafe { INSTALLED_MASK = mask };
+    INSTALLED_MASK.store(mask, Ordering::Release);
     mask
 }
 
@@ -222,10 +223,10 @@ pub extern "C" fn m4_get_init_diag(
     out_ga_slab: *mut usize,
 ) {
     unsafe {
-        if !out_up_base.is_null() { *out_up_base = UP_BASE_DIAG; }
-        if !out_ga_base.is_null() { *out_ga_base = GA_BASE_DIAG; }
-        if !out_up_slab.is_null() { *out_up_slab = UP_SLAB.as_ref().map_or(0, |s| s.base()); }
-        if !out_ga_slab.is_null() { *out_ga_slab = GA_SLAB.as_ref().map_or(0, |s| s.base()); }
+        if !out_up_base.is_null() { *out_up_base = UP_BASE_DIAG.load(Ordering::Acquire); }
+        if !out_ga_base.is_null() { *out_ga_base = GA_BASE_DIAG.load(Ordering::Acquire); }
+        if !out_up_slab.is_null() { *out_up_slab = UP_SLAB.get().map_or(0, |s| s.base()); }
+        if !out_ga_slab.is_null() { *out_ga_slab = GA_SLAB.get().map_or(0, |s| s.base()); }
     }
 }
 
@@ -565,11 +566,9 @@ pub extern "C" fn m4_register_specialized_measure_step(fn_addr: usize) -> u8 {
     if !INITIALIZED.load(Ordering::SeqCst) || fn_addr < 0x10000 {
         return 0;
     }
-    unsafe {
-        if let Some(ref slab) = GA_SLAB {
-            if bsg_ai_audio::install_specialized_measure_step(fn_addr, slab) {
-                return 1;
-            }
+    if let Some(slab) = GA_SLAB.get() {
+        if unsafe { bsg_ai_audio::install_specialized_measure_step(fn_addr, slab) } {
+            return 1;
         }
     }
     0
@@ -736,7 +735,7 @@ pub extern "C" fn m4_get_stats(out: *mut NativeStatsSnapshot) {
     }
     unsafe {
         *out = NativeStatsSnapshot {
-            installed_mask: INSTALLED_MASK,
+            installed_mask: INSTALLED_MASK.load(Ordering::Acquire),
             u2_patched: unity_hooks::STAT_U2_PATCHED.load(Ordering::Relaxed) as u32,
             u3_verified: unity_hooks::STAT_U3_VERIFIED.load(Ordering::Relaxed) as u32,
             u3_patched: unity_hooks::STAT_U3_PATCHED.load(Ordering::Relaxed) as u32,

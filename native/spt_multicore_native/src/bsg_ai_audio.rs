@@ -1,10 +1,12 @@
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::bsg_common::{
     GA_BASE, HOSTILITY_INTERVAL_MS, IN_RAID, SHARED_NAVMESH_PATH_PTR, Vec3, is_ai_player,
     is_physical_t23, is_player_t23, now_qpc, ptr_slot, qpc_ticks_per_ms,
 };
-use crate::hook::{InlineHook, MidStubHook, RelaySlab, StubBuilder};
+use crate::hook::{HookError, HookGroup, HookTransaction, RelaySlab, StubBuilder};
+use crate::sync_primitives::MainThreadCell;
 
 // ==================== Verified GameAssembly.dll AI & Audio RVAs ====================
 const RVA_HOSTILITY_UPDATE_ALL: usize = 0x1BA5A40; // BotGroupHostility.UpdateHostilityStatusForAllPlayers (ICF=1)
@@ -89,22 +91,25 @@ pub static STAT_V21_HEALTH_STAMINA_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V21_MALFUNCTION_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_METAXR_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-// ==================== Hooks ====================
-static mut HOOK_HOSTILITY: InlineHook = InlineHook::empty();
-static mut HOOK_AUDIO_CULL_POS: InlineHook = InlineHook::empty();
-static mut HOOK_BETTER_SOURCE: InlineHook = InlineHook::empty();
-static mut HOOK_SPRING_MAG: InlineHook = InlineHook::empty();
-static mut HOOK_HEAL_NODE: InlineHook = InlineHook::empty();
-static mut HOOK_SURG_KIT_MID: MidStubHook = MidStubHook::empty();
-static mut HOOK_MEASURE_STEP_SHARED: InlineHook = InlineHook::empty();
-static mut HOOK_MEASURE_STEP_SPEC: InlineHook = InlineHook::empty();
-static mut HOOK_AI_TASK_GROUP: InlineHook = InlineHook::empty();
-static mut HOOK_FIND_PATH: InlineHook = InlineHook::empty();
-static mut HOOK_FIREARM_SET_AIM: InlineHook = InlineHook::empty();
-static mut HOOK_HEALTH_CTRL_UPDATE: InlineHook = InlineHook::empty();
-static mut HOOK_PHYSICAL_UPDATE: InlineHook = InlineHook::empty();
-static mut HOOK_MALFUNCTION_SHALL_USE: InlineHook = InlineHook::empty();
-static mut HOOK_METAXR_ACOUSTIC_LATE: InlineHook = InlineHook::empty();
+// ==================== Hooks & Trampolines (RAII HookGroup, ZERO static mut!) ====================
+static INSTALLED_HOOKS: Mutex<Vec<HookGroup>> = Mutex::new(Vec::new());
+
+static TRAMP_HOSTILITY: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_AUDIO_CULL_POS: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_BETTER_SOURCE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_SPRING_MAG: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_HEAL_NODE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_MEASURE_STEP_SHARED: AtomicUsize = AtomicUsize::new(0);
+static TARGET_MEASURE_STEP_SHARED: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_MEASURE_STEP_SPEC: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_AI_TASK_GROUP: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_FIND_PATH: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_FIREARM_SET_AIM: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_HEALTH_CTRL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_PHYSICAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_MALFUNCTION_SHALL_USE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_METAXR_ACOUSTIC_LATE: AtomicUsize = AtomicUsize::new(0);
+static FN_COMP_GET_TRANSFORM: AtomicUsize = AtomicUsize::new(0);
 
 // ==================== Fixed-Size Caches ====================
 const HOSTILITY_SLOTS: usize = 128;
@@ -119,9 +124,7 @@ impl HostilityCacheEntry {
         Self { ptr: 0, epoch: 0, next_qpc: 0 }
     }
 }
-static mut HOSTILITY_CACHE: [HostilityCacheEntry; HOSTILITY_SLOTS] =
-    [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
-static mut HOSTILITY_STAGGER: u32 = 0;
+
 
 const AUDIO_POS_SLOTS: usize = 2048;
 #[derive(Clone, Copy)]
@@ -145,9 +148,7 @@ impl AudioPosEntry {
         }
     }
 }
-static mut AUDIO_POS_CACHE: [AudioPosEntry; AUDIO_POS_SLOTS] =
-    [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
-static mut FN_COMP_GET_TRANSFORM: usize = 0;
+
 
 /// Verified directly from UnityPlayer.dll (`UP!0x1171BE0` -> `UP!0x1171C30 + 0x26`):
 /// `Transform::GetPosition` reads `access = *(Transform* + 0x50)`, `hierarchy = *(access)`,
@@ -181,8 +182,7 @@ impl BetterSrcEntry {
         Self { ptr: 0, last_qpc: 0 }
     }
 }
-static mut BETTER_SRC_CACHE: [BetterSrcEntry; BETTER_SRC_SLOTS] =
-    [BetterSrcEntry::empty(); BETTER_SRC_SLOTS];
+
 
 const SPRING_MAG_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
@@ -195,8 +195,7 @@ impl SpringMagEntry {
         Self { ptr: 0, last_qpc: 0 }
     }
 }
-static mut SPRING_MAG_CACHE: [SpringMagEntry; SPRING_MAG_SLOTS] =
-    [SpringMagEntry::empty(); SPRING_MAG_SLOTS];
+
 
 const HEAL_NODE_SLOTS: usize = 128;
 #[derive(Clone, Copy)]
@@ -209,8 +208,7 @@ impl HealNodeEntry {
         Self { node_ptr: 0, retry_qpc: 0 }
     }
 }
-static mut HEAL_NODE_CACHE: [HealNodeEntry; HEAL_NODE_SLOTS] =
-    [HealNodeEntry::empty(); HEAL_NODE_SLOTS];
+
 
 const SET_AIM_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
@@ -223,7 +221,7 @@ impl SetAimEntry {
         Self { fc_ptr: 0, last_false_qpc: 0 }
     }
 }
-static mut SET_AIM_CACHE: [SetAimEntry; SET_AIM_SLOTS] = [SetAimEntry::empty(); SET_AIM_SLOTS];
+
 
 const DT_ACCUM_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
@@ -237,8 +235,7 @@ impl DtAccumEntry {
         Self { ptr: 0, last_flush_qpc: 0, accum_dt: 0.0 }
     }
 }
-static mut HEALTH_ACCUM: [DtAccumEntry; DT_ACCUM_SLOTS] = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
-static mut PHYSICAL_ACCUM: [DtAccumEntry; DT_ACCUM_SLOTS] = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+
 
 const MALF_SLOTS: usize = 128;
 #[derive(Clone, Copy)]
@@ -251,7 +248,7 @@ impl MalfEntry {
         Self { layer_ptr: 0, last_false_qpc: 0 }
     }
 }
-static mut MALF_CACHE: [MalfEntry; MALF_SLOTS] = [MalfEntry::empty(); MALF_SLOTS];
+
 
 const METAXR_SLOTS: usize = 2048;
 #[derive(Clone, Copy)]
@@ -264,27 +261,105 @@ impl MetaXrEntry {
         Self { ptr: 0, last_qpc: 0 }
     }
 }
-static mut METAXR_CACHE: [MetaXrEntry; METAXR_SLOTS] = [MetaXrEntry::empty(); METAXR_SLOTS];
+struct AiAudioCaches {
+    hostility: [HostilityCacheEntry; HOSTILITY_SLOTS],
+    hostility_stagger: u32,
+    audio_pos: [AudioPosEntry; AUDIO_POS_SLOTS],
+    better_src: [BetterSrcEntry; BETTER_SRC_SLOTS],
+    spring_mag: [SpringMagEntry; SPRING_MAG_SLOTS],
+    heal_node: [HealNodeEntry; HEAL_NODE_SLOTS],
+    set_aim: [SetAimEntry; SET_AIM_SLOTS],
+    health_accum: [DtAccumEntry; DT_ACCUM_SLOTS],
+    physical_accum: [DtAccumEntry; DT_ACCUM_SLOTS],
+    malf: [MalfEntry; MALF_SLOTS],
+    metaxr: [MetaXrEntry; METAXR_SLOTS],
+}
+
+impl AiAudioCaches {
+    const fn new() -> Self {
+        Self {
+            hostility: [HostilityCacheEntry::empty(); HOSTILITY_SLOTS],
+            hostility_stagger: 0,
+            audio_pos: [AudioPosEntry::empty(); AUDIO_POS_SLOTS],
+            better_src: [BetterSrcEntry::empty(); BETTER_SRC_SLOTS],
+            spring_mag: [SpringMagEntry::empty(); SPRING_MAG_SLOTS],
+            heal_node: [HealNodeEntry::empty(); HEAL_NODE_SLOTS],
+            set_aim: [SetAimEntry::empty(); SET_AIM_SLOTS],
+            health_accum: [DtAccumEntry::empty(); DT_ACCUM_SLOTS],
+            physical_accum: [DtAccumEntry::empty(); DT_ACCUM_SLOTS],
+            malf: [MalfEntry::empty(); MALF_SLOTS],
+            metaxr: [MetaXrEntry::empty(); METAXR_SLOTS],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hostility = [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
+        self.hostility_stagger = 0;
+        self.audio_pos = [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
+        self.better_src = [BetterSrcEntry::empty(); BETTER_SRC_SLOTS];
+        self.spring_mag = [SpringMagEntry::empty(); SPRING_MAG_SLOTS];
+        self.heal_node = [HealNodeEntry::empty(); HEAL_NODE_SLOTS];
+        self.set_aim = [SetAimEntry::empty(); SET_AIM_SLOTS];
+        self.health_accum = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+        self.physical_accum = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
+        self.malf = [MalfEntry::empty(); MALF_SLOTS];
+        self.metaxr = [MetaXrEntry::empty(); METAXR_SLOTS];
+    }
+}
+
+static AI_AUDIO_CACHES: MainThreadCell<AiAudioCaches> = MainThreadCell::new(AiAudioCaches::new());
 
 // ==================== Install / Uninstall / Reset ====================
 
+unsafe fn install_single(
+    groups: &mut Vec<HookGroup>,
+    slab: &RelaySlab,
+    target: usize,
+    detour: usize,
+    sig: &[u8],
+    tramp_slot: &AtomicUsize,
+) -> bool {
+    let mut tx = HookTransaction::new();
+    match unsafe { tx.install_inline(slab, target, detour, sig) } {
+        Ok(tramp) => {
+            tramp_slot.store(tramp, Ordering::Release);
+            groups.push(tx.commit());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
     let mut mask: u64 = 0;
+    let mut groups: Vec<HookGroup> = Vec::new();
 
     // Bit 6: M4-G1c BotGroupHostility
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_HOSTILITY_UPDATE_ALL, detour_hostility_update as *const () as usize, &SIG_HOSTILITY_UPDATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_HOSTILITY_UPDATE_ALL,
+            detour_hostility_update as *const () as usize,
+            &SIG_HOSTILITY_UPDATE,
+            &TRAMP_HOSTILITY,
+        )
     } {
-        unsafe { HOOK_HOSTILITY = h };
         mask |= 1u64 << 6;
     }
 
     // Bit 9: V2 P1-03 AudioSourceCullingHandler.GetPosition
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_AUDIO_CULL_GET_POS, detour_audio_cull_get_pos as *const () as usize, &SIG_AUDIO_CULL_GET_POS)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_AUDIO_CULL_GET_POS,
+            detour_audio_cull_get_pos as *const () as usize,
+            &SIG_AUDIO_CULL_GET_POS,
+            &TRAMP_AUDIO_CULL_POS,
+        )
     } {
         unsafe {
-            HOOK_AUDIO_CULL_POS = h;
             // Dynamically resolve Component.get_transform after verifying full 6B pattern at GA!0x22328D0 + 0x16:
             // `33 D2 49 8B C8 E8` (`xor edx, edx; mov rcx, r8; call rel32`)
             const SIG_CALL_GET_TR: [u8; 6] = [0x33, 0xD2, 0x49, 0x8B, 0xC8, 0xE8];
@@ -292,7 +367,7 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
             if pat == SIG_CALL_GET_TR {
                 let rel = core::ptr::read_unaligned((ga_base + RVA_AUDIO_CULL_GET_POS + 0x1C) as *const i32) as isize;
                 let next_ip = (ga_base + RVA_AUDIO_CULL_GET_POS + 0x20) as isize;
-                FN_COMP_GET_TRANSFORM = next_ip.wrapping_add(rel) as usize;
+                FN_COMP_GET_TRANSFORM.store(next_ip.wrapping_add(rel) as usize, Ordering::Release);
             }
         }
         mask |= 1u64 << 9;
@@ -300,14 +375,20 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
 
     // Bit 15: V2 P2-02 HealNode + BotSurgicalKit mid-stub
     let mut p202_ok = false;
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_HEAL_NODE_UPDATE, detour_heal_node_update as *const () as usize, &SIG_HEAL_NODE_UPDATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_HEAL_NODE_UPDATE,
+            detour_heal_node_update as *const () as usize,
+            &SIG_HEAL_NODE_UPDATE,
+            &TRAMP_HEAL_NODE,
+        )
     } {
-        unsafe { HOOK_HEAL_NODE = h };
         p202_ok = true;
     }
-    if let Ok(h) = unsafe { install_surg_kit_mid_stub(ga_base, slab) } {
-        unsafe { HOOK_SURG_KIT_MID = h };
+    if let Ok(g) = unsafe { install_surg_kit_mid_stub(ga_base, slab) } {
+        groups.push(g);
         p202_ok = true;
     }
     if p202_ok {
@@ -315,84 +396,145 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
     }
 
     // Bit 21 (audio/mag parts): BetterSource + SpringMagazineVisual
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_BETTER_SOURCE_MANUAL, detour_better_source_manual as *const () as usize, &SIG_BETTER_SOURCE_MANUAL)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_BETTER_SOURCE_MANUAL,
+            detour_better_source_manual as *const () as usize,
+            &SIG_BETTER_SOURCE_MANUAL,
+            &TRAMP_BETTER_SOURCE,
+        )
     } {
-        unsafe { HOOK_BETTER_SOURCE = h };
         mask |= 1u64 << 21;
     }
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_SPRING_MAG_UPDATE, detour_spring_mag_update as *const () as usize, &SIG_SPRING_MAG_UPDATE)
-    } {
-        unsafe { HOOK_SPRING_MAG = h };
-    }
+    let _ = unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_SPRING_MAG_UPDATE,
+            detour_spring_mag_update as *const () as usize,
+            &SIG_SPRING_MAG_UPDATE,
+            &TRAMP_SPRING_MAG,
+        )
+    };
 
     // Bit 23: V2 P2-03a AICoreAgent`1.MeasureStep (shared generic; C# can also register value-type specialization!)
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_MEASURE_STEP_SHARED, detour_measure_step_shared as *const () as usize, &SIG_MEASURE_STEP_SHARED)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_MEASURE_STEP_SHARED,
+            detour_measure_step_shared as *const () as usize,
+            &SIG_MEASURE_STEP_SHARED,
+            &TRAMP_MEASURE_STEP_SHARED,
+        )
     } {
-        unsafe { HOOK_MEASURE_STEP_SHARED = h };
+        TARGET_MEASURE_STEP_SHARED.store(ga_base + RVA_MEASURE_STEP_SHARED, Ordering::Release);
         mask |= 1u64 << 23;
     }
 
     // Bit 24: V2 P2-04a AIRegularTaskGroup.UpdateGroup zero-closure rewrite
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_AI_TASK_UPDATE_GROUP, detour_ai_task_update_group as *const () as usize, &SIG_AI_TASK_UPDATE_GROUP)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_AI_TASK_UPDATE_GROUP,
+            detour_ai_task_update_group as *const () as usize,
+            &SIG_AI_TASK_UPDATE_GROUP,
+            &TRAMP_AI_TASK_GROUP,
+        )
     } {
-        unsafe { HOOK_AI_TASK_GROUP = h };
         mask |= 1u64 << 24;
     }
 
     // Bit 25: V2 P2-07a BotPathFinderCorePoints.FindPath static NavMeshPath reuse
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_FIND_PATH, detour_find_path as *const () as usize, &SIG_FIND_PATH)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_FIND_PATH,
+            detour_find_path as *const () as usize,
+            &SIG_FIND_PATH,
+            &TRAMP_FIND_PATH,
+        )
     } {
-        unsafe { HOOK_FIND_PATH = h };
         mask |= 1u64 << 25;
     }
 
     // Bit 27: v2.1 FirearmController.SetAim(false) AI dedup (GA!0x0782010)
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_FIREARM_SET_AIM, detour_firearm_set_aim as *const () as usize, &SIG_FIREARM_SET_AIM)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_FIREARM_SET_AIM,
+            detour_firearm_set_aim as *const () as usize,
+            &SIG_FIREARM_SET_AIM,
+            &TRAMP_FIREARM_SET_AIM,
+        )
     } {
-        unsafe { HOOK_FIREARM_SET_AIM = h };
         mask |= 1u64 << 27;
     }
 
-    // Bit 29: v2.1 Player.HealthControllerUpdate + Physical.Update T2/T3 4Hz delta-accumulated
-    let mut hs_ok = 0u32;
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_HEALTH_CTRL_UPDATE, detour_health_ctrl_update as *const () as usize, &SIG_HEALTH_CTRL_UPDATE)
-    } {
-        unsafe { HOOK_HEALTH_CTRL_UPDATE = h };
-        hs_ok |= 1;
-    }
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_PHYSICAL_UPDATE, detour_physical_update as *const () as usize, &SIG_PHYSICAL_UPDATE)
-    } {
-        unsafe { HOOK_PHYSICAL_UPDATE = h };
-        hs_ok |= 2;
-    }
-    if hs_ok == 3 {
+    // Bit 29: v2.1 Player.HealthControllerUpdate + Physical.Update T2/T3 4Hz delta-accumulated (transactional pair)
+    let hs_res = (|| -> Result<HookGroup, HookError> {
+        let mut tx = HookTransaction::new();
+        let t1 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_HEALTH_CTRL_UPDATE,
+                detour_health_ctrl_update as *const () as usize,
+                &SIG_HEALTH_CTRL_UPDATE,
+            )?
+        };
+        let t2 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_PHYSICAL_UPDATE,
+                detour_physical_update as *const () as usize,
+                &SIG_PHYSICAL_UPDATE,
+            )?
+        };
+        TRAMP_HEALTH_CTRL_UPDATE.store(t1, Ordering::Release);
+        TRAMP_PHYSICAL_UPDATE.store(t2, Ordering::Release);
+        Ok(tx.commit())
+    })();
+    if let Ok(g) = hs_res {
+        groups.push(g);
         mask |= 1u64 << 29;
     }
 
     // Bit 30: v2.1 MalfunctionLayer.ShallUseNow 150ms no-jam fast cache (GA!0x1577AD0)
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_MALFUNCTION_SHALL_USE, detour_malfunction_shall_use as *const () as usize, &SIG_MALFUNCTION_SHALL_USE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_MALFUNCTION_SHALL_USE,
+            detour_malfunction_shall_use as *const () as usize,
+            &SIG_MALFUNCTION_SHALL_USE,
+            &TRAMP_MALFUNCTION_SHALL_USE,
+        )
     } {
-        unsafe { HOOK_MALFUNCTION_SHALL_USE = h };
         mask |= 1u64 << 30;
     }
 
     // Bit 33: v2.5 MetaXRAcousticGeometry.LateUpdate static-building 4Hz throttle (GA!0x4447EA0)
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_METAXR_ACOUSTIC_LATE, detour_metaxr_acoustic_late as *const () as usize, &SIG_METAXR_ACOUSTIC_LATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_METAXR_ACOUSTIC_LATE,
+            detour_metaxr_acoustic_late as *const () as usize,
+            &SIG_METAXR_ACOUSTIC_LATE,
+            &TRAMP_METAXR_ACOUSTIC_LATE,
+        )
     } {
-        unsafe { HOOK_METAXR_ACOUSTIC_LATE = h };
         mask |= 1u64 << 33;
     }
 
+    if let Ok(mut guard) = INSTALLED_HOOKS.lock() {
+        *guard = groups;
+    }
     mask
 }
 
@@ -402,10 +544,12 @@ pub unsafe fn install_specialized_measure_step(fn_addr: usize, slab: &RelaySlab)
     if fn_addr < 0x10000 {
         return false;
     }
+    if TRAMP_MEASURE_STEP_SPEC.load(Ordering::Acquire) != 0
+        || fn_addr == TARGET_MEASURE_STEP_SHARED.load(Ordering::Acquire)
+    {
+        return true;
+    }
     unsafe {
-        if HOOK_MEASURE_STEP_SPEC.installed || fn_addr == HOOK_MEASURE_STEP_SHARED.target {
-            return true;
-        }
         let b = core::slice::from_raw_parts(fn_addr as *const u8, 12);
         // Check standard MSVC x64 IL2CPP prologues (zero RIP-relative bytes!)
         let stolen_len = if b[0] == 0x48 && b[1] == 0x8B && b[2] == 0xC4 && b[3] == 0x4C && b[4] == 0x89 {
@@ -420,13 +564,17 @@ pub unsafe fn install_specialized_measure_step(fn_addr: usize, slab: &RelaySlab)
             return false;
         };
 
-        if let Ok(h) = InlineHook::install(
+        let mut tx = HookTransaction::new();
+        if let Ok(tramp) = tx.install_inline(
             slab,
             fn_addr,
             detour_measure_step_spec as *const () as usize,
             &b[..stolen_len],
         ) {
-            HOOK_MEASURE_STEP_SPEC = h;
+            TRAMP_MEASURE_STEP_SPEC.store(tramp, Ordering::Release);
+            if let Ok(mut guard) = INSTALLED_HOOKS.lock() {
+                guard.push(tx.commit());
+            }
             return true;
         }
     }
@@ -445,38 +593,16 @@ pub unsafe fn uninstall_all() {
     ENABLE_V21_FAR_HEALTH_STAMINA.store(false, Ordering::SeqCst);
     ENABLE_V21_MALFUNCTION_CACHE.store(false, Ordering::SeqCst);
     ENABLE_V25_METAXR_STATIC.store(false, Ordering::SeqCst);
-    unsafe {
-        HOOK_HOSTILITY.uninstall();
-        HOOK_AUDIO_CULL_POS.uninstall();
-        HOOK_BETTER_SOURCE.uninstall();
-        HOOK_SPRING_MAG.uninstall();
-        HOOK_HEAL_NODE.uninstall();
-        HOOK_SURG_KIT_MID.uninstall();
-        HOOK_MEASURE_STEP_SHARED.uninstall();
-        HOOK_MEASURE_STEP_SPEC.uninstall();
-        HOOK_AI_TASK_GROUP.uninstall();
-        HOOK_FIND_PATH.uninstall();
-        HOOK_FIREARM_SET_AIM.uninstall();
-        HOOK_HEALTH_CTRL_UPDATE.uninstall();
-        HOOK_PHYSICAL_UPDATE.uninstall();
-        HOOK_MALFUNCTION_SHALL_USE.uninstall();
-        HOOK_METAXR_ACOUSTIC_LATE.uninstall();
+    TRAMP_MEASURE_STEP_SPEC.store(0, Ordering::Release);
+    TARGET_MEASURE_STEP_SHARED.store(0, Ordering::Release);
+    if let Ok(mut guard) = INSTALLED_HOOKS.lock() {
+        guard.clear();
     }
 }
 
 pub unsafe fn reset_caches() {
     unsafe {
-        HOSTILITY_CACHE = [HostilityCacheEntry::empty(); HOSTILITY_SLOTS];
-        HOSTILITY_STAGGER = 0;
-        AUDIO_POS_CACHE = [AudioPosEntry::empty(); AUDIO_POS_SLOTS];
-        BETTER_SRC_CACHE = [BetterSrcEntry::empty(); BETTER_SRC_SLOTS];
-        SPRING_MAG_CACHE = [SpringMagEntry::empty(); SPRING_MAG_SLOTS];
-        HEAL_NODE_CACHE = [HealNodeEntry::empty(); HEAL_NODE_SLOTS];
-        SET_AIM_CACHE = [SetAimEntry::empty(); SET_AIM_SLOTS];
-        HEALTH_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
-        PHYSICAL_ACCUM = [DtAccumEntry::empty(); DT_ACCUM_SLOTS];
-        MALF_CACHE = [MalfEntry::empty(); MALF_SLOTS];
-        METAXR_CACHE = [MetaXrEntry::empty(); METAXR_SLOTS];
+        AI_AUDIO_CACHES.with_mut(|c| c.reset());
     }
     HOSTILITY_DIRTY_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
@@ -490,7 +616,7 @@ pub fn mark_hostility_dirty() {
 // Note: `rcx` was zeroed at +0x0213 (`xor ecx, ecx`) and MUST be preserved for AILogger.get_Instance!
 // If ENABLE_P202_HEAL_LOG_FIX != 0 && canApply (al/bpl) == 0 -> jump straight to +0x032F (GA!0x1ABC9EF),
 // skipping Enum.ToString + String.Format + AILogger.Log entirely!
-unsafe fn install_surg_kit_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<MidStubHook, &'static str> {
+unsafe fn install_surg_kit_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<HookGroup, HookError> {
     let target = ga_base + RVA_SURG_KIT_MID;
     let resume_orig = (target + SIG_SURG_KIT_MID.len()) as u64; // GA!0x1ABC8DD (+0x021D)
     let fail_ret = (ga_base + RVA_SURG_KIT_RET) as u64;         // GA!0x1ABC9EF (+0x032F)
@@ -521,7 +647,9 @@ unsafe fn install_surg_kit_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<
     sb.push(&[0xFF, 0xD0]); // call rax
     sb.emit_abs_jmp(resume_orig);
 
-    unsafe { MidStubHook::install(slab, target, &SIG_SURG_KIT_MID, sb.as_slice()) }
+    let mut tx = HookTransaction::new();
+    unsafe { tx.install_mid_stub(slab, target, &SIG_SURG_KIT_MID, sb.as_slice())? };
+    Ok(tx.commit())
 }
 
 // ==================== M4-G1c: GA!0x1BA5A40 BotGroupHostility ====================
@@ -529,7 +657,7 @@ unsafe fn install_surg_kit_mid_stub(ga_base: usize, slab: &RelaySlab) -> Result<
 type VoidThisFn = unsafe extern "C" fn(*mut u8, *const u8);
 
 unsafe extern "C" fn detour_hostility_update(hostility: *mut u8, method_info: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_HOSTILITY.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_HOSTILITY.load(Ordering::Acquire)) };
     if !ENABLE_G1C_HOSTILITY_RUST.load(Ordering::Relaxed) || hostility.is_null() {
         unsafe { orig(hostility, method_info) };
         return;
@@ -547,24 +675,28 @@ unsafe extern "C" fn detour_hostility_update(hostility: *mut u8, method_info: *c
         let interval_ticks = (interval_ms as i64) * qpc_ticks_per_ms();
         let epoch = HOSTILITY_DIRTY_EPOCH.load(Ordering::Acquire);
         let slot = ptr_slot(hostility as usize, HOSTILITY_SLOTS - 1);
-        let entry = &mut HOSTILITY_CACHE[slot];
 
-        if entry.ptr == hostility as usize && entry.epoch == epoch && now < entry.next_qpc {
+        let should_skip = AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.hostility[slot];
+            if entry.ptr == hostility as usize && entry.epoch == epoch && now < entry.next_qpc {
+                return true;
+            }
+            let stagger = if entry.ptr != hostility as usize {
+                let s = c.hostility_stagger & 7;
+                c.hostility_stagger = c.hostility_stagger.wrapping_add(1);
+                (s as i64) * (interval_ticks / 8)
+            } else {
+                0
+            };
+            entry.ptr = hostility as usize;
+            entry.epoch = epoch;
+            entry.next_qpc = now + interval_ticks + stagger;
+            false
+        });
+        if should_skip {
             STAT_G1C_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-
-        let stagger = if entry.ptr != hostility as usize {
-            let s = HOSTILITY_STAGGER & 7;
-            HOSTILITY_STAGGER = HOSTILITY_STAGGER.wrapping_add(1);
-            (s as i64) * (interval_ticks / 8)
-        } else {
-            0
-        };
-
-        entry.ptr = hostility as usize;
-        entry.epoch = epoch;
-        entry.next_qpc = now + interval_ticks + stagger;
         orig(hostility, method_info);
     }
 }
@@ -581,7 +713,7 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
     src: *mut u8,
     method: *const u8,
 ) -> *mut Vec3 {
-    let orig: AudioGetPosFn = unsafe { core::mem::transmute(HOOK_AUDIO_CULL_POS.trampoline) };
+    let orig: AudioGetPosFn = unsafe { core::mem::transmute(TRAMP_AUDIO_CULL_POS.load(Ordering::Acquire)) };
     if !ENABLE_P103_AUDIO_CULL_POS.load(Ordering::Relaxed) || ret_out.is_null() || src.is_null() {
         return unsafe { orig(ret_out, this, src, method) };
     }
@@ -595,29 +727,44 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
         let now = now_qpc();
         let ticks_ms = qpc_ticks_per_ms();
         let slot = ptr_slot(src as usize, AUDIO_POS_SLOTS - 1);
-        let entry = &mut AUDIO_POS_CACHE[slot];
-        let same_obj = entry.src_ptr == src as usize && entry.native_ptr == native_ptr;
-        if same_obj {
-            let age = now.saturating_sub(entry.last_qpc);
-            // Require >= 3 consecutive stationary refreshes (>=750ms) before extending TTL to 1000ms
-            // so momentarily paused bots don't get frozen for 1.0-1.5s when resuming sprint!
-            let ttl_ms: i64 = if entry.still_streak >= 3 { 1000 } else { 250 };
-            if age < ttl_ms * ticks_ms {
-                *ret_out = entry.pos;
-                STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
-                return ret_out;
-            }
-            // V3.1 Transform::SyncJobFence avoidance: if the TransformHierarchy JobFence (+0x68)
-            // is actively busy on a JobWorker, defer refresh up to 1500ms to avoid stalling Main Thread!
-            if age < 1500 * ticks_ms && is_transform_job_fence_busy(entry.native_tr) {
-                *ret_out = entry.pos;
-                STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
-                return ret_out;
-            }
-        }
 
-        let prev_pos = entry.pos;
-        let prev_streak = if same_obj { entry.still_streak } else { 0 };
+        enum AudioProbe {
+            Hit(Vec3),
+            Miss { same_obj: bool, prev_pos: Vec3, prev_streak: u8 },
+        }
+        let probe = AI_AUDIO_CACHES.with_ref(|c| {
+            let entry = &c.audio_pos[slot];
+            let same_obj = entry.src_ptr == src as usize && entry.native_ptr == native_ptr;
+            if same_obj {
+                let age = now.saturating_sub(entry.last_qpc);
+                // Require >= 3 consecutive stationary refreshes (>=750ms) before extending TTL to 1000ms
+                // so momentarily paused bots don't get frozen for 1.0-1.5s when resuming sprint!
+                let ttl_ms: i64 = if entry.still_streak >= 3 { 1000 } else { 250 };
+                if age < ttl_ms * ticks_ms {
+                    return AudioProbe::Hit(entry.pos);
+                }
+                // V3.1 Transform::SyncJobFence avoidance: if the TransformHierarchy JobFence (+0x68)
+                // is actively busy on a JobWorker, defer refresh up to 1500ms to avoid stalling Main Thread!
+                if age < 1500 * ticks_ms && is_transform_job_fence_busy(entry.native_tr) {
+                    return AudioProbe::Hit(entry.pos);
+                }
+            }
+            AudioProbe::Miss {
+                same_obj,
+                prev_pos: entry.pos,
+                prev_streak: if same_obj { entry.still_streak } else { 0 },
+            }
+        });
+
+        let (same_obj, prev_pos, prev_streak) = match probe {
+            AudioProbe::Hit(pos) => {
+                *ret_out = pos;
+                STAT_P103_AUDIO_HITS.fetch_add(1, Ordering::Relaxed);
+                return ret_out;
+            }
+            AudioProbe::Miss { same_obj, prev_pos, prev_streak } => (same_obj, prev_pos, prev_streak),
+        };
+
         let out = orig(ret_out, this, src, method);
         let new_pos = *out;
         let still_streak = if same_obj && new_pos.dist_sq(prev_pos) < 0.0004 {
@@ -628,8 +775,9 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
 
         // Re-resolve native Transform* on every miss refresh to stay immune even to double-ABA pointer reuse.
         let mut native_tr = 0usize;
-        if FN_COMP_GET_TRANSFORM >= 0x10000 {
-            let get_tr: CompGetTransformFn = core::mem::transmute(FN_COMP_GET_TRANSFORM);
+        let fn_get_tr = FN_COMP_GET_TRANSFORM.load(Ordering::Acquire);
+        if fn_get_tr >= 0x10000 {
+            let get_tr: CompGetTransformFn = core::mem::transmute(fn_get_tr);
             let managed_tr = get_tr(src, core::ptr::null());
             if (managed_tr as usize) >= 0x10000 {
                 let tr_native = *(managed_tr.add(0x10) as *const usize);
@@ -639,14 +787,16 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
             }
         }
 
-        *entry = AudioPosEntry {
-            src_ptr: src as usize,
-            native_ptr,
-            native_tr,
-            pos: new_pos,
-            last_qpc: now,
-            still_streak,
-        };
+        AI_AUDIO_CACHES.with_mut(|c| {
+            c.audio_pos[slot] = AudioPosEntry {
+                src_ptr: src as usize,
+                native_ptr,
+                native_tr,
+                pos: new_pos,
+                last_qpc: now,
+                still_streak,
+            };
+        });
         out
     }
 }
@@ -654,7 +804,7 @@ unsafe extern "C" fn detour_audio_cull_get_pos(
 // ==================== V2 P1-08a: GA!0x1E390A0 BetterSource.ManualUpdate ====================
 
 unsafe extern "C" fn detour_better_source_manual(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_BETTER_SOURCE.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_BETTER_SOURCE.load(Ordering::Acquire)) };
     if !ENABLE_P108_AUDIO_MAG_CLEANUP.load(Ordering::Relaxed) || this.is_null() {
         unsafe { orig(this, method) };
         return;
@@ -672,13 +822,19 @@ unsafe extern "C" fn detour_better_source_manual(this: *mut u8, method: *const u
         if is_culled && !has_fade_or_stop {
             let now = now_qpc();
             let slot = ptr_slot(this as usize, BETTER_SRC_SLOTS - 1);
-            let entry = &mut BETTER_SRC_CACHE[slot];
-            if entry.ptr == this as usize && (now - entry.last_qpc) < 50 * qpc_ticks_per_ms() {
+            let should_skip = AI_AUDIO_CACHES.with_mut(|c| {
+                let entry = &mut c.better_src[slot];
+                if entry.ptr == this as usize && (now - entry.last_qpc) < 50 * qpc_ticks_per_ms() {
+                    return true;
+                }
+                entry.ptr = this as usize;
+                entry.last_qpc = now;
+                false
+            });
+            if should_skip {
                 STAT_P108_BETTER_SRC_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            entry.ptr = this as usize;
-            entry.last_qpc = now;
         }
         orig(this, method);
     }
@@ -687,7 +843,7 @@ unsafe extern "C" fn detour_better_source_manual(this: *mut u8, method: *const u
 // ==================== V2 P1-08c: GA!0x08659C0 SpringMagazineVisual.Update/CheckDiff (ICF=2) ====================
 
 unsafe extern "C" fn detour_spring_mag_update(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_SPRING_MAG.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_SPRING_MAG.load(Ordering::Acquire)) };
     if !ENABLE_P108_AUDIO_MAG_CLEANUP.load(Ordering::Relaxed)
         || !IN_RAID.load(Ordering::Relaxed)
         || this.is_null()
@@ -699,14 +855,20 @@ unsafe extern "C" fn detour_spring_mag_update(this: *mut u8, method: *const u8) 
     unsafe {
         let now = now_qpc();
         let slot = ptr_slot(this as usize, SPRING_MAG_SLOTS - 1);
-        let entry = &mut SPRING_MAG_CACHE[slot];
-        // Safe ~8Hz (120ms) rate limit: respects ICF=2 shared with CheckDiff() while cutting 90% StackSlot.get_Count!
-        if entry.ptr == this as usize && (now - entry.last_qpc) < 120 * qpc_ticks_per_ms() {
+        let should_skip = AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.spring_mag[slot];
+            // Safe ~8Hz (120ms) rate limit: respects ICF=2 shared with CheckDiff() while cutting 90% StackSlot.get_Count!
+            if entry.ptr == this as usize && (now - entry.last_qpc) < 120 * qpc_ticks_per_ms() {
+                return true;
+            }
+            entry.ptr = this as usize;
+            entry.last_qpc = now;
+            false
+        });
+        if should_skip {
             STAT_P108_SPRING_MAG_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        entry.ptr = this as usize;
-        entry.last_qpc = now;
         orig(this, method);
     }
 }
@@ -716,7 +878,7 @@ unsafe extern "C" fn detour_spring_mag_update(this: *mut u8, method: *const u8) 
 type HealNodeFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8);
 
 unsafe extern "C" fn detour_heal_node_update(node: *mut u8, data: *mut u8, method: *const u8) {
-    let orig: HealNodeFn = unsafe { core::mem::transmute(HOOK_HEAL_NODE.trampoline) };
+    let orig: HealNodeFn = unsafe { core::mem::transmute(TRAMP_HEAL_NODE.load(Ordering::Acquire)) };
     if !ENABLE_P202_HEAL_LOG_FIX.load(Ordering::Relaxed) || node.is_null() {
         unsafe { orig(node, data, method) };
         return;
@@ -742,8 +904,11 @@ unsafe extern "C" fn detour_heal_node_update(node: *mut u8, data: *mut u8, metho
 
         let now = now_qpc();
         let slot = ptr_slot(node as usize, HEAL_NODE_SLOTS - 1);
-        let entry = &mut HEAL_NODE_CACHE[slot];
-        if entry.node_ptr == node as usize && now < entry.retry_qpc {
+        let should_skip = AI_AUDIO_CACHES.with_ref(|c| {
+            let entry = &c.heal_node[slot];
+            entry.node_ptr == node as usize && now < entry.retry_qpc
+        });
+        if should_skip {
             STAT_P202_HEAL_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -751,12 +916,16 @@ unsafe extern "C" fn detour_heal_node_update(node: *mut u8, data: *mut u8, metho
         orig(node, data, method);
 
         // If after attempting HealNode the bot is STILL not using medicine, back off 100ms (85Hz -> 10Hz)
-        if *med.add(0x34) == 0 {
-            entry.node_ptr = node as usize;
-            entry.retry_qpc = now + 100 * qpc_ticks_per_ms();
-        } else {
-            entry.retry_qpc = 0;
-        }
+        let still_not_using = *med.add(0x34) == 0;
+        AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.heal_node[slot];
+            if still_not_using {
+                entry.node_ptr = node as usize;
+                entry.retry_qpc = now + 100 * qpc_ticks_per_ms();
+            } else {
+                entry.retry_qpc = 0;
+            }
+        });
     }
 }
 
@@ -797,7 +966,7 @@ unsafe extern "C" fn detour_measure_step_shared(
         STAT_P203A_MEASURE_BYPASSED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let orig: MeasureStepFn = unsafe { core::mem::transmute(HOOK_MEASURE_STEP_SHARED.trampoline) };
+    let orig: MeasureStepFn = unsafe { core::mem::transmute(TRAMP_MEASURE_STEP_SHARED.load(Ordering::Acquire)) };
     unsafe { orig(this, step_name, action, method) };
 }
 
@@ -811,7 +980,7 @@ unsafe extern "C" fn detour_measure_step_spec(
         STAT_P203A_MEASURE_BYPASSED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let orig: MeasureStepFn = unsafe { core::mem::transmute(HOOK_MEASURE_STEP_SPEC.trampoline) };
+    let orig: MeasureStepFn = unsafe { core::mem::transmute(TRAMP_MEASURE_STEP_SPEC.load(Ordering::Acquire)) };
     unsafe { orig(this, step_name, action, method) };
 }
 
@@ -824,7 +993,7 @@ type CeilToIntFn = unsafe extern "C" fn(f32) -> i32;
 type InterfaceFloatCallFn = unsafe extern "C" fn(i32, *const u8, *mut u8, f32);
 
 unsafe extern "C" fn detour_ai_task_update_group(group: *mut u8, group_type: i32, method: *const u8) {
-    let orig: UpdateGroupFn = unsafe { core::mem::transmute(HOOK_AI_TASK_GROUP.trampoline) };
+    let orig: UpdateGroupFn = unsafe { core::mem::transmute(TRAMP_AI_TASK_GROUP.load(Ordering::Acquire)) };
     let ga = GA_BASE.load(Ordering::Relaxed);
     if !ENABLE_P204A_AI_TASK_NOALLOC.load(Ordering::Relaxed) || group.is_null() || ga == 0 {
         unsafe { orig(group, group_type, method) };
@@ -943,7 +1112,7 @@ unsafe extern "C" fn detour_find_path(
     out_corners: *mut *mut u8,
     method: *const u8,
 ) -> u8 {
-    let orig: FindPathFn = unsafe { core::mem::transmute(HOOK_FIND_PATH.trampoline) };
+    let orig: FindPathFn = unsafe { core::mem::transmute(TRAMP_FIND_PATH.load(Ordering::Acquire)) };
     let ga = GA_BASE.load(Ordering::Relaxed);
     let shared_path = SHARED_NAVMESH_PATH_PTR.load(Ordering::Acquire);
     if !ENABLE_P207A_NAVMESH_REUSE.load(Ordering::Relaxed)
@@ -1003,7 +1172,7 @@ unsafe extern "C" fn detour_find_path(
 type SetAimFn = unsafe extern "C" fn(*mut u8, u8, *const u8);
 
 unsafe extern "C" fn detour_firearm_set_aim(fc: *mut u8, value: u8, method: *const u8) {
-    let orig: SetAimFn = unsafe { core::mem::transmute(HOOK_FIREARM_SET_AIM.trampoline) };
+    let orig: SetAimFn = unsafe { core::mem::transmute(TRAMP_FIREARM_SET_AIM.load(Ordering::Acquire)) };
     if !ENABLE_V21_SET_AIM_DEDUP.load(Ordering::Relaxed) || fc.is_null() {
         unsafe { orig(fc, value, method) };
         return;
@@ -1017,12 +1186,13 @@ unsafe extern "C" fn detour_firearm_set_aim(fc: *mut u8, value: u8, method: *con
         }
 
         let slot = ptr_slot(fc as usize, SET_AIM_SLOTS - 1);
-        let entry = &mut SET_AIM_CACHE[slot];
-
         if value != 0 {
-            if entry.fc_ptr == fc as usize {
-                entry.last_false_qpc = 0;
-            }
+            AI_AUDIO_CACHES.with_mut(|c| {
+                let entry = &mut c.set_aim[slot];
+                if entry.fc_ptr == fc as usize {
+                    entry.last_false_qpc = 0;
+                }
+            });
             orig(fc, value, method);
             return;
         }
@@ -1035,22 +1205,29 @@ unsafe extern "C" fn detour_firearm_set_aim(fc: *mut u8, value: u8, method: *con
             && *fc.add(0x170) == 0;
         let now = now_qpc();
 
-        if already_idle
-            && entry.fc_ptr == fc as usize
-            && entry.last_false_qpc != 0
-            && (now - entry.last_false_qpc) < 500 * qpc_ticks_per_ms()
-        {
+        let should_skip = already_idle
+            && AI_AUDIO_CACHES.with_ref(|c| {
+                let entry = &c.set_aim[slot];
+                entry.fc_ptr == fc as usize
+                    && entry.last_false_qpc != 0
+                    && (now - entry.last_false_qpc) < 500 * qpc_ticks_per_ms()
+            });
+        if should_skip {
             STAT_V21_SET_AIM_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
         orig(fc, value, method);
-        if *fc.add(0x114) == 0 && *fc.add(0x115) == 0 && *fc.add(0x116) == 0 {
-            entry.fc_ptr = fc as usize;
-            entry.last_false_qpc = now;
-        } else if entry.fc_ptr == fc as usize {
-            entry.last_false_qpc = 0;
-        }
+        let idle_after = *fc.add(0x114) == 0 && *fc.add(0x115) == 0 && *fc.add(0x116) == 0;
+        AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.set_aim[slot];
+            if idle_after {
+                entry.fc_ptr = fc as usize;
+                entry.last_false_qpc = now;
+            } else if entry.fc_ptr == fc as usize {
+                entry.last_false_qpc = 0;
+            }
+        });
     }
 }
 
@@ -1059,99 +1236,76 @@ unsafe extern "C" fn detour_firearm_set_aim(fc: *mut u8, value: u8, method: *con
 
 type FloatThisFn = unsafe extern "C" fn(*mut u8, f32, *const u8);
 
+#[inline]
+fn step_dt_accum(entry: &mut DtAccumEntry, ptr: usize, dt: f32, active: bool) -> Option<f32> {
+    if !active {
+        let flush = if entry.ptr == ptr && entry.accum_dt > 0.0 {
+            let acc = entry.accum_dt;
+            entry.accum_dt = 0.0;
+            entry.last_flush_qpc = 0;
+            (dt + acc).min(0.35)
+        } else {
+            dt
+        };
+        return Some(flush);
+    }
+    let now = now_qpc();
+    if entry.ptr == ptr
+        && entry.last_flush_qpc != 0
+        && (now - entry.last_flush_qpc) < 250 * qpc_ticks_per_ms()
+        && entry.accum_dt < 0.28
+    {
+        entry.accum_dt += dt;
+        return None;
+    }
+    let total_dt = if entry.ptr == ptr {
+        (dt + entry.accum_dt).min(0.35)
+    } else {
+        dt
+    };
+    entry.ptr = ptr;
+    entry.accum_dt = 0.0;
+    entry.last_flush_qpc = now;
+    Some(total_dt)
+}
+
 unsafe extern "C" fn detour_health_ctrl_update(player: *mut u8, dt: f32, method: *const u8) {
-    let orig: FloatThisFn = unsafe { core::mem::transmute(HOOK_HEALTH_CTRL_UPDATE.trampoline) };
+    let orig: FloatThisFn = unsafe { core::mem::transmute(TRAMP_HEALTH_CTRL_UPDATE.load(Ordering::Acquire)) };
     if player.is_null() {
         unsafe { orig(player, dt, method) };
         return;
     }
 
-    unsafe {
-        let slot = ptr_slot(player as usize, DT_ACCUM_SLOTS - 1);
-        let entry = &mut HEALTH_ACCUM[slot];
-        let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_player_t23(player as usize);
-
-        if !active {
-            let flush = if entry.ptr == player as usize && entry.accum_dt > 0.0 {
-                let acc = entry.accum_dt;
-                entry.accum_dt = 0.0;
-                entry.last_flush_qpc = 0;
-                (dt + acc).min(0.35)
-            } else {
-                dt
-            };
-            orig(player, flush, method);
-            return;
-        }
-
-        let now = now_qpc();
-        if entry.ptr == player as usize
-            && entry.last_flush_qpc != 0
-            && (now - entry.last_flush_qpc) < 250 * qpc_ticks_per_ms()
-            && entry.accum_dt < 0.28
-        {
-            entry.accum_dt += dt;
+    let slot = ptr_slot(player as usize, DT_ACCUM_SLOTS - 1);
+    let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_player_t23(player as usize);
+    let dt_opt = unsafe {
+        AI_AUDIO_CACHES.with_mut(|c| step_dt_accum(&mut c.health_accum[slot], player as usize, dt, active))
+    };
+    match dt_opt {
+        Some(total_dt) => unsafe { orig(player, total_dt, method) },
+        None => {
             STAT_V21_HEALTH_STAMINA_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-
-        let total_dt = if entry.ptr == player as usize {
-            (dt + entry.accum_dt).min(0.35)
-        } else {
-            dt
-        };
-        entry.ptr = player as usize;
-        entry.accum_dt = 0.0;
-        entry.last_flush_qpc = now;
-        orig(player, total_dt, method);
     }
 }
 
 unsafe extern "C" fn detour_physical_update(phys: *mut u8, dt: f32, method: *const u8) {
-    let orig: FloatThisFn = unsafe { core::mem::transmute(HOOK_PHYSICAL_UPDATE.trampoline) };
+    let orig: FloatThisFn = unsafe { core::mem::transmute(TRAMP_PHYSICAL_UPDATE.load(Ordering::Acquire)) };
     if phys.is_null() {
         unsafe { orig(phys, dt, method) };
         return;
     }
 
-    unsafe {
-        let slot = ptr_slot(phys as usize, DT_ACCUM_SLOTS - 1);
-        let entry = &mut PHYSICAL_ACCUM[slot];
-        let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_physical_t23(phys as usize);
-
-        if !active {
-            let flush = if entry.ptr == phys as usize && entry.accum_dt > 0.0 {
-                let acc = entry.accum_dt;
-                entry.accum_dt = 0.0;
-                entry.last_flush_qpc = 0;
-                (dt + acc).min(0.35)
-            } else {
-                dt
-            };
-            orig(phys, flush, method);
-            return;
-        }
-
-        let now = now_qpc();
-        if entry.ptr == phys as usize
-            && entry.last_flush_qpc != 0
-            && (now - entry.last_flush_qpc) < 250 * qpc_ticks_per_ms()
-            && entry.accum_dt < 0.28
-        {
-            entry.accum_dt += dt;
+    let slot = ptr_slot(phys as usize, DT_ACCUM_SLOTS - 1);
+    let active = ENABLE_V21_FAR_HEALTH_STAMINA.load(Ordering::Relaxed) && is_physical_t23(phys as usize);
+    let dt_opt = unsafe {
+        AI_AUDIO_CACHES.with_mut(|c| step_dt_accum(&mut c.physical_accum[slot], phys as usize, dt, active))
+    };
+    match dt_opt {
+        Some(total_dt) => unsafe { orig(phys, total_dt, method) },
+        None => {
             STAT_V21_HEALTH_STAMINA_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-
-        let total_dt = if entry.ptr == phys as usize {
-            (dt + entry.accum_dt).min(0.35)
-        } else {
-            dt
-        };
-        entry.ptr = phys as usize;
-        entry.accum_dt = 0.0;
-        entry.last_flush_qpc = now;
-        orig(phys, total_dt, method);
     }
 }
 
@@ -1162,7 +1316,7 @@ unsafe extern "C" fn detour_physical_update(phys: *mut u8, dt: f32, method: *con
 type BoolThisFn = unsafe extern "C" fn(*mut u8, *const u8) -> u8;
 
 unsafe extern "C" fn detour_malfunction_shall_use(layer: *mut u8, method: *const u8) -> u8 {
-    let orig: BoolThisFn = unsafe { core::mem::transmute(HOOK_MALFUNCTION_SHALL_USE.trampoline) };
+    let orig: BoolThisFn = unsafe { core::mem::transmute(TRAMP_MALFUNCTION_SHALL_USE.load(Ordering::Acquire)) };
     if !ENABLE_V21_MALFUNCTION_CACHE.load(Ordering::Relaxed) || layer.is_null() {
         return unsafe { orig(layer, method) };
     }
@@ -1182,22 +1336,27 @@ unsafe extern "C" fn detour_malfunction_shall_use(layer: *mut u8, method: *const
 
         let now = now_qpc();
         let slot = ptr_slot(layer as usize, MALF_SLOTS - 1);
-        let entry = &mut MALF_CACHE[slot];
-        if entry.layer_ptr == layer as usize
-            && entry.last_false_qpc != 0
-            && (now - entry.last_false_qpc) < 150 * qpc_ticks_per_ms()
-        {
+        let should_skip = AI_AUDIO_CACHES.with_ref(|c| {
+            let entry = &c.malf[slot];
+            entry.layer_ptr == layer as usize
+                && entry.last_false_qpc != 0
+                && (now - entry.last_false_qpc) < 150 * qpc_ticks_per_ms()
+        });
+        if should_skip {
             STAT_V21_MALFUNCTION_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
 
         let res = orig(layer, method);
-        if res == 0 {
-            entry.layer_ptr = layer as usize;
-            entry.last_false_qpc = now;
-        } else if entry.layer_ptr == layer as usize {
-            entry.last_false_qpc = 0;
-        }
+        AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.malf[slot];
+            if res == 0 {
+                entry.layer_ptr = layer as usize;
+                entry.last_false_qpc = now;
+            } else if entry.layer_ptr == layer as usize {
+                entry.last_false_qpc = 0;
+            }
+        });
         res
     }
 }
@@ -1210,7 +1369,7 @@ unsafe extern "C" fn detour_malfunction_shall_use(layer: *mut u8, method: *const
 // acoustic meshes (doors/BTR) responsive within 250ms with zero acoustic quality loss.
 
 unsafe extern "C" fn detour_metaxr_acoustic_late(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_METAXR_ACOUSTIC_LATE.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_METAXR_ACOUSTIC_LATE.load(Ordering::Acquire)) };
     if !ENABLE_V25_METAXR_STATIC.load(Ordering::Relaxed)
         || !IN_RAID.load(Ordering::Relaxed)
         || this.is_null()
@@ -1228,14 +1387,19 @@ unsafe extern "C" fn detour_metaxr_acoustic_late(this: *mut u8, method: *const u
 
         let now = now_qpc();
         let slot = ptr_slot(this as usize, METAXR_SLOTS - 1);
-        let entry = &mut METAXR_CACHE[slot];
-        if entry.ptr == this as usize && (now - entry.last_qpc) < 250 * qpc_ticks_per_ms() {
+        let should_skip = AI_AUDIO_CACHES.with_mut(|c| {
+            let entry = &mut c.metaxr[slot];
+            if entry.ptr == this as usize && (now - entry.last_qpc) < 250 * qpc_ticks_per_ms() {
+                return true;
+            }
+            entry.ptr = this as usize;
+            entry.last_qpc = now;
+            false
+        });
+        if should_skip {
             STAT_V25_METAXR_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-
-        entry.ptr = this as usize;
-        entry.last_qpc = now;
         orig(this, method);
     }
 }

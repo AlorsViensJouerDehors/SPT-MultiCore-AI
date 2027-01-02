@@ -1,5 +1,6 @@
 use core::arch::asm;
 use core::ffi::c_void;
+use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,6 +9,56 @@ use crate::win32::{
     MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
     VirtualQuery,
 };
+
+// ==================== Typed Hook Error ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookError {
+    NearAllocFailed,
+    InvalidModuleBase,
+    MissingMzHeader,
+    InvalidPeHeaderOffset,
+    MissingPeSignature,
+    NoPeCaveFound,
+    PeCaveProtectFailed,
+    SplitTrampAllocFailed,
+    RelaySlabExhausted,
+    TrampSlabExhausted,
+    InvalidStolenLength,
+    SignatureMismatch,
+    Rel32OutOfRange,
+    InvalidMidStubParams,
+    InvalidAtomicPatchLength,
+    VirtualProtectFailed,
+}
+
+impl fmt::Display for HookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::NearAllocFailed => "failed to allocate executable relay page within +/-1.8GB of target",
+            Self::InvalidModuleBase => "invalid module base for PE cave",
+            Self::MissingMzHeader => "missing MZ header",
+            Self::InvalidPeHeaderOffset => "invalid PE header offset",
+            Self::MissingPeSignature => "missing PE signature",
+            Self::NoPeCaveFound => "no verified executable PE slack cave found",
+            Self::PeCaveProtectFailed => "VirtualProtect failed on PE slack cave",
+            Self::SplitTrampAllocFailed => "VirtualAlloc failed for split trampoline slab",
+            Self::RelaySlabExhausted => "relay slab exhausted",
+            Self::TrampSlabExhausted => "trampoline slab exhausted",
+            Self::InvalidStolenLength => "invalid stolen prologue length",
+            Self::SignatureMismatch => "byte signature mismatch",
+            Self::Rel32OutOfRange => "relay slab out of rel32 range",
+            Self::InvalidMidStubParams => "invalid mid-stub parameters",
+            Self::InvalidAtomicPatchLength => "invalid atomic patch length",
+            Self::VirtualProtectFailed => "VirtualProtect(RWX) failed",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for HookError {}
+
+// ==================== Executable Relay / Trampoline Slab ====================
 
 /// Executable relay/trampoline slab for hooking a target module via 5-byte `E9 rel32` jumps.
 ///
@@ -40,14 +91,14 @@ impl RelaySlab {
         module_base: usize,
         target_addr: usize,
         slab_size: usize,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, HookError> {
         if let Ok(near) = Self::allocate_near(target_addr, slab_size) {
             return Ok(near);
         }
         unsafe { Self::allocate_split_pe_cave(module_base, slab_size) }
     }
 
-    pub fn allocate_near(target_addr: usize, slab_size: usize) -> Result<Self, &'static str> {
+    pub fn allocate_near(target_addr: usize, slab_size: usize) -> Result<Self, HookError> {
         // Keep every point in a <=180 MB module safely within +/-2 GB (0x7FFF_FFFF) signed rel32 range.
         const MAX_DELTA: usize = 0x7400_0000; // ~1.81 GB from anchor
         const MAX_VERIFY_DELTA: usize = 0x7600_0000;
@@ -58,7 +109,15 @@ impl RelaySlab {
 
         // Scan ALL MEM_FREE regions ascending then descending, attempting VirtualAlloc directly
         // inside the loop so a single TOCTOU race with IL2CPP/GC/Unity threads never aborts init.
-        if let Some(base) = try_alloc_in_range(target_addr, max_addr, target_addr, slab_size, GRANULARITY, MAX_VERIFY_DELTA, true) {
+        if let Some(base) = try_alloc_in_range(
+            target_addr,
+            max_addr,
+            target_addr,
+            slab_size,
+            GRANULARITY,
+            MAX_VERIFY_DELTA,
+            true,
+        ) {
             return Ok(Self {
                 relay_base: base,
                 relay_size: slab_size,
@@ -70,7 +129,15 @@ impl RelaySlab {
                 tramp_owned: false, // shared with relay_base
             });
         }
-        if let Some(base) = try_alloc_in_range(min_addr, target_addr, target_addr, slab_size, GRANULARITY, MAX_VERIFY_DELTA, false) {
+        if let Some(base) = try_alloc_in_range(
+            min_addr,
+            target_addr,
+            target_addr,
+            slab_size,
+            GRANULARITY,
+            MAX_VERIFY_DELTA,
+            false,
+        ) {
             return Ok(Self {
                 relay_base: base,
                 relay_size: slab_size,
@@ -83,32 +150,32 @@ impl RelaySlab {
             });
         }
 
-        Err("failed to allocate executable relay page within +/-1.8GB of target")
+        Err(HookError::NearAllocFailed)
     }
 
     /// Fallback allocator when +/-1.8 GB around `module_base` has no `MEM_FREE` holes:
     /// locates >=1024B of verified zero/0xCC page-alignment slack at the end of an executable PE
     /// section inside `module_base` for 16B `FF 25` relays, and allocates `tramp_size` anywhere in 64-bit RAM.
-    unsafe fn allocate_split_pe_cave(module_base: usize, tramp_size: usize) -> Result<Self, &'static str> {
+    unsafe fn allocate_split_pe_cave(module_base: usize, tramp_size: usize) -> Result<Self, HookError> {
         const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
         const MIN_CAVE_BYTES: usize = 1024; // holds >= 64 x 16B relays
 
         if module_base < 0x10000 {
-            return Err("invalid module base for PE cave");
+            return Err(HookError::InvalidModuleBase);
         }
 
         let (cave_addr, cave_len) = unsafe {
             let dos_sig = *(module_base as *const u16);
             if dos_sig != 0x5A4D {
-                return Err("missing MZ header");
+                return Err(HookError::MissingMzHeader);
             }
             let pe_off = *((module_base + 0x3C) as *const u32) as usize;
             if pe_off == 0 || pe_off > 0x4000 {
-                return Err("invalid PE header offset");
+                return Err(HookError::InvalidPeHeaderOffset);
             }
             let pe_sig = *((module_base + pe_off) as *const u32);
             if pe_sig != 0x0000_4550 {
-                return Err("missing PE signature");
+                return Err(HookError::MissingPeSignature);
             }
             let num_sections = *((module_base + pe_off + 6) as *const u16) as usize;
             let opt_hdr_size = *((module_base + pe_off + 20) as *const u16) as usize;
@@ -141,7 +208,7 @@ impl RelaySlab {
                     }
                 }
             }
-            best.ok_or("no verified executable PE slack cave found")?
+            best.ok_or(HookError::NoPeCaveFound)?
         };
 
         let mut old_prot: u32 = 0;
@@ -154,7 +221,7 @@ impl RelaySlab {
             )
         };
         if prot_ok == 0 {
-            return Err("VirtualProtect failed on PE slack cave");
+            return Err(HookError::PeCaveProtectFailed);
         }
         unsafe {
             ptr::write_bytes(cave_addr as *mut u8, 0xCC, cave_len);
@@ -169,7 +236,7 @@ impl RelaySlab {
             )
         };
         if tramp_ptr.is_null() {
-            return Err("VirtualAlloc failed for split trampoline slab");
+            return Err(HookError::SplitTrampAllocFailed);
         }
         unsafe {
             ptr::write_bytes(tramp_ptr as *mut u8, 0xCC, tramp_size);
@@ -193,24 +260,24 @@ impl RelaySlab {
     }
 
     /// Allocates from the near relay slab (guaranteed within +/-2 GB of target module).
-    pub fn alloc_chunk(&self, bytes: usize) -> Result<*mut u8, &'static str> {
+    pub fn alloc_chunk(&self, bytes: usize) -> Result<*mut u8, HookError> {
         let aligned = (bytes + 15) & !15;
         let off = self.relay_cursor.fetch_add(aligned, Ordering::SeqCst);
         if off + aligned > self.relay_size {
-            return Err("relay slab exhausted");
+            return Err(HookError::RelaySlabExhausted);
         }
         Ok((self.relay_base + off) as *mut u8)
     }
 
     /// Allocates from the trampoline/mid-stub slab (shared with relay when near, or 64-bit heap when split).
-    pub fn alloc_tramp(&self, bytes: usize) -> Result<*mut u8, &'static str> {
+    pub fn alloc_tramp(&self, bytes: usize) -> Result<*mut u8, HookError> {
         if !self.is_split() {
             return self.alloc_chunk(bytes);
         }
         let aligned = (bytes + 15) & !15;
         let off = self.tramp_cursor.fetch_add(aligned, Ordering::SeqCst);
         if off + aligned > self.tramp_size {
-            return Err("trampoline slab exhausted");
+            return Err(HookError::TrampSlabExhausted);
         }
         Ok((self.tramp_base + off) as *mut u8)
     }
@@ -358,6 +425,8 @@ fn try_alloc_in_range(
     None
 }
 
+// ==================== Low-Level Hook Primitives ====================
+
 #[derive(Clone, Copy)]
 pub struct InlineHook {
     pub target: usize,
@@ -386,15 +455,15 @@ impl InlineHook {
         target: usize,
         detour: usize,
         expected_prefix: &[u8],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, HookError> {
         let len = expected_prefix.len();
         if !(5..=12).contains(&len) {
-            return Err("invalid stolen prologue length");
+            return Err(HookError::InvalidStolenLength);
         }
 
         let live = unsafe { core::slice::from_raw_parts(target as *const u8, len) };
         if live != expected_prefix {
-            return Err("prologue byte signature mismatch");
+            return Err(HookError::SignatureMismatch);
         }
 
         let relay_ptr = slab.alloc_chunk(16)?;
@@ -404,7 +473,7 @@ impl InlineHook {
 
         let rel_delta = (relay_addr as isize) - ((target + 5) as isize);
         if rel_delta < i32::MIN as isize || rel_delta > i32::MAX as isize {
-            return Err("relay slab out of rel32 range");
+            return Err(HookError::Rel32OutOfRange);
         }
 
         unsafe {
@@ -443,22 +512,22 @@ impl InlineHook {
         target: usize,
         detour: usize,
         expected_prefix: &[u8],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, HookError> {
         let len = expected_prefix.len();
         if !(5..=14).contains(&len) {
-            return Err("invalid replace prefix length");
+            return Err(HookError::InvalidStolenLength);
         }
 
         let live = unsafe { core::slice::from_raw_parts(target as *const u8, len) };
         if live != expected_prefix {
-            return Err("replace byte signature mismatch");
+            return Err(HookError::SignatureMismatch);
         }
 
         let chunk = slab.alloc_chunk(16)?;
         let relay_addr = chunk as usize;
         let rel_delta = (relay_addr as isize) - ((target + 5) as isize);
         if rel_delta < i32::MIN as isize || rel_delta > i32::MAX as isize {
-            return Err("relay slab out of rel32 range");
+            return Err(HookError::Rel32OutOfRange);
         }
 
         unsafe {
@@ -524,15 +593,15 @@ impl MidStubHook {
         target: usize,
         expected_bytes: &[u8],
         stub_code: &[u8],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, HookError> {
         let len = expected_bytes.len();
         if !(5..=14).contains(&len) || stub_code.is_empty() || stub_code.len() > 256 {
-            return Err("invalid mid-stub parameters");
+            return Err(HookError::InvalidMidStubParams);
         }
 
         let live = unsafe { core::slice::from_raw_parts(target as *const u8, len) };
         if live != expected_bytes {
-            return Err("mid-stub byte signature mismatch");
+            return Err(HookError::SignatureMismatch);
         }
 
         let chunk_sz = (stub_code.len() + 15) & !15;
@@ -557,7 +626,7 @@ impl MidStubHook {
             let relay_addr = relay_ptr as usize;
             let rdelta = (relay_addr as isize) - ((target + 5) as isize);
             if rdelta < i32::MIN as isize || rdelta > i32::MAX as isize {
-                return Err("mid-stub relay out of rel32 range");
+                return Err(HookError::Rel32OutOfRange);
             }
             unsafe {
                 write_abs_jmp(relay_ptr, stub_addr as u64);
@@ -618,14 +687,18 @@ impl AtomicCodePatch {
         }
     }
 
-    pub unsafe fn verify(target: usize, expected: &[u8], replacement: &[u8]) -> Result<Self, &'static str> {
+    pub unsafe fn verify(
+        target: usize,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<Self, HookError> {
         let len = expected.len();
         if len == 0 || len > 16 || replacement.len() != len {
-            return Err("invalid atomic patch length");
+            return Err(HookError::InvalidAtomicPatchLength);
         }
         let live = unsafe { core::slice::from_raw_parts(target as *const u8, len) };
         if live != expected {
-            return Err("atomic patch signature mismatch");
+            return Err(HookError::SignatureMismatch);
         }
         let mut orig = [0u8; 16];
         let mut repl = [0u8; 16];
@@ -648,8 +721,16 @@ impl AtomicCodePatch {
         if enable == self.active {
             return true;
         }
-        let expect = if enable { &self.orig_bytes[..self.len] } else { &self.patched_bytes[..self.len] };
-        let desired = if enable { &self.patched_bytes[..self.len] } else { &self.orig_bytes[..self.len] };
+        let expect = if enable {
+            &self.orig_bytes[..self.len]
+        } else {
+            &self.patched_bytes[..self.len]
+        };
+        let desired = if enable {
+            &self.patched_bytes[..self.len]
+        } else {
+            &self.orig_bytes[..self.len]
+        };
         let live = unsafe { core::slice::from_raw_parts(self.target as *const u8, self.len) };
         if live != expect {
             return false;
@@ -661,6 +742,123 @@ impl AtomicCodePatch {
         true
     }
 }
+
+// ==================== RAII Hook Guards & Transactional Installer ====================
+
+/// Owned RAII guard for any live code patch. Dropping an `ActiveHook` atomically restores
+/// the exact original machine-code bytes so partial installations can never leak.
+pub enum ActiveHook {
+    Inline(InlineHook),
+    MidStub(MidStubHook),
+    AtomicPatch(AtomicCodePatch),
+}
+
+impl Drop for ActiveHook {
+    fn drop(&mut self) {
+        match self {
+            Self::Inline(h) => unsafe { h.uninstall() },
+            Self::MidStub(h) => unsafe { h.uninstall() },
+            Self::AtomicPatch(p) => {
+                let _ = unsafe { p.set_active(false) };
+            }
+        }
+    }
+}
+
+/// Owned set of committed hooks. Dropping a `HookGroup` uninstalls every hook in reverse (LIFO)
+/// order, restoring all patched sites cleanly.
+pub struct HookGroup {
+    hooks: Vec<ActiveHook>,
+}
+
+impl HookGroup {
+    pub fn len(&self) -> usize {
+        self.hooks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+}
+
+impl Drop for HookGroup {
+    fn drop(&mut self) {
+        while let Some(hook) = self.hooks.pop() {
+            drop(hook);
+        }
+    }
+}
+
+/// Transactional builder for compound hook installations.
+///
+/// If any step returns `Err(HookError)` and the caller propagates via `?`, `HookTransaction`
+/// is dropped automatically and rolls back all previously installed hooks in LIFO order.
+pub struct HookTransaction {
+    hooks: Vec<ActiveHook>,
+}
+
+impl HookTransaction {
+    pub fn new() -> Self {
+        Self { hooks: Vec::new() }
+    }
+
+    /// Installs an `InlineHook`, records it in the transaction, and returns its trampoline address.
+    pub unsafe fn install_inline(
+        &mut self,
+        slab: &RelaySlab,
+        target: usize,
+        detour: usize,
+        expected_prefix: &[u8],
+    ) -> Result<usize, HookError> {
+        let h = unsafe { InlineHook::install(slab, target, detour, expected_prefix)? };
+        let tramp = h.trampoline;
+        self.hooks.push(ActiveHook::Inline(h));
+        Ok(tramp)
+    }
+
+    /// Installs a trampoline-free replacement `InlineHook` and records it in the transaction.
+    pub unsafe fn install_replace(
+        &mut self,
+        slab: &RelaySlab,
+        target: usize,
+        detour: usize,
+        expected_prefix: &[u8],
+    ) -> Result<(), HookError> {
+        let h = unsafe { InlineHook::install_replace(slab, target, detour, expected_prefix)? };
+        self.hooks.push(ActiveHook::Inline(h));
+        Ok(())
+    }
+
+    /// Installs a `MidStubHook` and records it in the transaction.
+    pub unsafe fn install_mid_stub(
+        &mut self,
+        slab: &RelaySlab,
+        target: usize,
+        expected_bytes: &[u8],
+        stub_code: &[u8],
+    ) -> Result<(), HookError> {
+        let h = unsafe { MidStubHook::install(slab, target, expected_bytes, stub_code)? };
+        self.hooks.push(ActiveHook::MidStub(h));
+        Ok(())
+    }
+
+    /// Transfers ownership of all installed hooks into a committed `HookGroup` (preventing rollback).
+    pub fn commit(mut self) -> HookGroup {
+        HookGroup {
+            hooks: core::mem::take(&mut self.hooks),
+        }
+    }
+}
+
+impl Drop for HookTransaction {
+    fn drop(&mut self) {
+        while let Some(hook) = self.hooks.pop() {
+            drop(hook);
+        }
+    }
+}
+
+// ==================== Machine-Code Stub Builder & Atomic Patcher ====================
 
 /// Tiny stack-allocated x86-64 machine-code builder for zero-allocation mid-function stubs.
 pub struct StubBuilder {
@@ -721,7 +919,7 @@ unsafe fn write_abs_jmp(dst: *mut u8, addr: u64) {
 
 /// Writes `new_bytes` into executable memory with `VirtualProtect` + `FlushInstructionCache`.
 /// Uses hardware-atomic `lock cmpxchg16b` whenever `new_bytes` falls within one 16-byte aligned block.
-pub unsafe fn patch_code_bytes_atomic(addr: usize, new_bytes: &[u8]) -> Result<(), &'static str> {
+pub unsafe fn patch_code_bytes_atomic(addr: usize, new_bytes: &[u8]) -> Result<(), HookError> {
     if new_bytes.is_empty() {
         return Ok(());
     }
@@ -739,7 +937,7 @@ pub unsafe fn patch_code_bytes_atomic(addr: usize, new_bytes: &[u8]) -> Result<(
         )
     };
     if ok == 0 {
-        return Err("VirtualProtect(RWX) failed");
+        return Err(HookError::VirtualProtectFailed);
     }
 
     if aligned_end - aligned_start == 16 {
@@ -800,10 +998,11 @@ mod tests {
         y.wrapping_add(7)
     }
 
-    static mut SAMPLE_ORIG: usize = 0;
+    static SAMPLE_ORIG: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn sample_detour(a: i32, b: i32) -> i32 {
-        let orig: extern "C" fn(i32, i32) -> i32 = unsafe { core::mem::transmute(SAMPLE_ORIG) };
+        let orig: extern "C" fn(i32, i32) -> i32 =
+            unsafe { core::mem::transmute(SAMPLE_ORIG.load(Ordering::Acquire)) };
         orig(a, b).wrapping_add(1000)
     }
 
@@ -836,12 +1035,54 @@ mod tests {
             InlineHook::install(&slab, code as usize, sample_detour as *const () as usize, &func_bytes[..5])
                 .expect("install hook")
         };
-        unsafe { SAMPLE_ORIG = hook.trampoline };
+        SAMPLE_ORIG.store(hook.trampoline, Ordering::Release);
         assert_eq!(fn_ptr(17, 25), 1042);
 
         unsafe { hook.uninstall() };
         assert_eq!(fn_ptr(17, 25), 42);
         assert_eq!(orig_val, sample_target(10, 20));
+        slab.free();
+    }
+
+    #[test]
+    fn test_hook_transaction_auto_rollback_on_failure() {
+        let anchor = sample_target as *const () as usize;
+        let slab = RelaySlab::allocate_near(anchor, 16384).expect("allocate_near");
+
+        let code1 = slab.alloc_chunk(32).expect("alloc func1");
+        let code2 = slab.alloc_chunk(32).expect("alloc func2");
+        let func_bytes: [u8; 9] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x8D, 0x04, 0x11, 0xC3];
+        unsafe {
+            ptr::copy_nonoverlapping(func_bytes.as_ptr(), code1, func_bytes.len());
+            ptr::copy_nonoverlapping(func_bytes.as_ptr(), code2, func_bytes.len());
+            FlushInstructionCache(GetCurrentProcess(), code1 as *const c_void, 32);
+            FlushInstructionCache(GetCurrentProcess(), code2 as *const c_void, 32);
+        }
+        let f1: extern "C" fn(i32, i32) -> i32 = unsafe { core::mem::transmute(code1) };
+        assert_eq!(f1(10, 5), 15);
+
+        // Compound install: hook #1 succeeds, hook #2 intentionally fails signature check ->
+        // HookTransaction drops and MUST roll back hook #1 automatically!
+        let bad_sig = [0x90u8, 0x90, 0x90, 0x90, 0x90];
+        let install_res: Result<HookGroup, HookError> = (|| {
+            let mut tx = HookTransaction::new();
+            let tramp1 = unsafe {
+                tx.install_inline(&slab, code1 as usize, sample_detour as *const () as usize, &func_bytes[..5])?
+            };
+            SAMPLE_ORIG.store(tramp1, Ordering::Release);
+            assert_eq!(f1(10, 5), 1015); // live before rollback
+            unsafe {
+                tx.install_inline(&slab, code2 as usize, sample_detour as *const () as usize, &bad_sig)?;
+            }
+            Ok(tx.commit())
+        })();
+
+        assert_eq!(install_res.err(), Some(HookError::SignatureMismatch));
+        // Hook #1 MUST have been rolled back to exact original bytes!
+        assert_eq!(f1(10, 5), 15);
+        let live1 = unsafe { core::slice::from_raw_parts(code1 as *const u8, func_bytes.len()) };
+        assert_eq!(live1, &func_bytes);
+
         slab.free();
     }
 

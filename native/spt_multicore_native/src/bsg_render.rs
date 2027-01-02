@@ -1,9 +1,11 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::bsg_common::{
     Bounds, GA_BASE, IN_RAID, Plane, is_ai_player, now_qpc, ptr_slot, qpc_ticks_per_ms,
 };
-use crate::hook::{AtomicCodePatch, InlineHook, RelaySlab};
+use crate::hook::{AtomicCodePatch, HookGroup, HookTransaction, RelaySlab};
+use crate::sync_primitives::MainThreadCell;
 
 // ==================== Verified GameAssembly.dll Render / FX / UI RVAs (ALL ICF=1!) ====================
 const RVA_CLOUDS_LATE_UPDATE: usize = 0x4A4D790;       // Clouds.LateUpdate
@@ -81,23 +83,25 @@ pub static STAT_P108_HIDEOUT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_P402_FLARES_PARALLEL: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V25_SCENEIK_DIRECT: AtomicU64 = AtomicU64::new(0);
 
-// ==================== Hooks ====================
-static mut HOOK_CLOUDS_LATE: InlineHook = InlineHook::empty();
-static mut HOOK_SCOPE_RECORD: InlineHook = InlineHook::empty();
-static mut HOOK_SCOPE_FRUSTUM: InlineHook = InlineHook::empty();
-static mut HOOK_FBBIK_UPDATE: InlineHook = InlineHook::empty();
-static mut HOOK_MUZZLE_UPD: InlineHook = InlineHook::empty();
-static mut HOOK_OVERHEAT_LATE: InlineHook = InlineHook::empty();
-static mut HOOK_IS_BLITTABLE: InlineHook = InlineHook::empty();
-static mut HOOK_WEATHER_CTRL: InlineHook = InlineHook::empty();
-static mut HOOK_SOFTMASK_CHK: InlineHook = InlineHook::empty();
-static mut HOOK_HIDEOUT_UPD: InlineHook = InlineHook::empty();
-static mut HOOK_FLARES_CALC: InlineHook = InlineHook::empty();
-static mut HOOK_FBBIK_APPLY: InlineHook = InlineHook::empty();
-static mut HOOK_LIMB_APPLY: InlineHook = InlineHook::empty();
-static mut PATCH_LOOT_LOG_SKIP: AtomicCodePatch = AtomicCodePatch::empty();
+// ==================== Hooks & Trampolines (RAII HookGroup, ZERO static mut!) ====================
+static INSTALLED_HOOKS: Mutex<Vec<HookGroup>> = Mutex::new(Vec::new());
+static PATCH_LOOT_LOG_SKIP: Mutex<AtomicCodePatch> = Mutex::new(AtomicCodePatch::empty());
 
-// ==================== Fixed-Size Caches ====================
+static TRAMP_CLOUDS_LATE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_SCOPE_RECORD: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_SCOPE_FRUSTUM: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_FBBIK_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_MUZZLE_UPD: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_OVERHEAT_LATE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_IS_BLITTABLE: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_WEATHER_CTRL: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_SOFTMASK_CHK: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_HIDEOUT_UPD: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_FLARES_CALC: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_FBBIK_APPLY: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_LIMB_APPLY: AtomicUsize = AtomicUsize::new(0);
+
+// ==================== Fixed-Size Caches (ZERO static mut!) ====================
 static LAST_CLOUDS_PTR: AtomicUsize = AtomicUsize::new(0);
 static LAST_CLOUDS_QPC: AtomicI64 = AtomicI64::new(0);
 
@@ -116,7 +120,6 @@ impl ScopeEntry {
         Self { renderer: 0, pass_epoch: 0, far_qpc: 0, pass_result: 0, is_far: false }
     }
 }
-static mut SCOPE_CACHE: [ScopeEntry; SCOPE_SLOTS] = [ScopeEntry::empty(); SCOPE_SLOTS];
 
 const MUZZLE_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
@@ -129,7 +132,6 @@ impl MuzzleEntry {
         Self { ptr: 0, cool_since_qpc: 0 }
     }
 }
-static mut MUZZLE_CACHE: [MuzzleEntry; MUZZLE_SLOTS] = [MuzzleEntry::empty(); MUZZLE_SLOTS];
 
 // Lock-free 64-slot cache for UnsafeUtility.IsArrayBlittable (packed: (klass & !3) | 2 | result)
 const BLIT_SLOTS: usize = 64;
@@ -149,126 +151,255 @@ impl SoftMaskEntry {
         Self { ptr: 0, last_qpc: 0 }
     }
 }
-static mut SOFTMASK_CACHE: [SoftMaskEntry; SOFTMASK_SLOTS] = [SoftMaskEntry::empty(); SOFTMASK_SLOTS];
 
-static mut HIDEOUT_ACCUM_DT: f32 = 0.0;
-static mut HIDEOUT_LAST_QPC: i64 = 0;
+struct RenderCaches {
+    scope: [ScopeEntry; SCOPE_SLOTS],
+    muzzle: [MuzzleEntry; MUZZLE_SLOTS],
+    softmask: [SoftMaskEntry; SOFTMASK_SLOTS],
+    hideout_accum_dt: f32,
+    hideout_last_qpc: i64,
+}
+
+impl RenderCaches {
+    const fn new() -> Self {
+        Self {
+            scope: [ScopeEntry::empty(); SCOPE_SLOTS],
+            muzzle: [MuzzleEntry::empty(); MUZZLE_SLOTS],
+            softmask: [SoftMaskEntry::empty(); SOFTMASK_SLOTS],
+            hideout_accum_dt: 0.0,
+            hideout_last_qpc: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.scope = [ScopeEntry::empty(); SCOPE_SLOTS];
+        self.muzzle = [MuzzleEntry::empty(); MUZZLE_SLOTS];
+        self.softmask = [SoftMaskEntry::empty(); SOFTMASK_SLOTS];
+        self.hideout_accum_dt = 0.0;
+        self.hideout_last_qpc = 0;
+    }
+}
+
+static RENDER_CACHES: MainThreadCell<RenderCaches> = MainThreadCell::new(RenderCaches::new());
 
 // ==================== Install / Uninstall / Reset ====================
 
+unsafe fn install_single(
+    groups: &mut Vec<HookGroup>,
+    slab: &RelaySlab,
+    target: usize,
+    detour: usize,
+    sig: &[u8],
+    tramp_slot: &AtomicUsize,
+) -> bool {
+    let mut tx = HookTransaction::new();
+    match unsafe { tx.install_inline(slab, target, detour, sig) } {
+        Ok(tramp) => {
+            tramp_slot.store(tramp, Ordering::Release);
+            groups.push(tx.commit());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
     let mut mask: u64 = 0;
+    let mut groups: Vec<HookGroup> = Vec::new();
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_CLOUDS_LATE_UPDATE, detour_clouds_late as *const () as usize, &SIG_CLOUDS_LATE_UPDATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_CLOUDS_LATE_UPDATE,
+            detour_clouds_late as *const () as usize,
+            &SIG_CLOUDS_LATE_UPDATE,
+            &TRAMP_CLOUDS_LATE,
+        )
     } {
-        unsafe { HOOK_CLOUDS_LATE = h };
         mask |= 1u64 << 8;
     }
 
-    let mut scope_ok = 0u32;
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_SCOPE_RECORD_MASK, detour_scope_record_mask as *const () as usize, &SIG_SCOPE_RECORD_MASK)
-    } {
-        unsafe { HOOK_SCOPE_RECORD = h };
-        scope_ok |= 1;
-    }
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_SCOPE_IS_IN_FRUSTUM, detour_scope_is_in_frustum as *const () as usize, &SIG_SCOPE_IS_IN_FRUSTUM)
-    } {
-        unsafe { HOOK_SCOPE_FRUSTUM = h };
-        scope_ok |= 2;
-    }
-    if scope_ok == 3 {
+    // Bit 10: Scope pair (transactional: rolls back hook 1 if hook 2 fails)
+    let scope_res = (|| -> Result<HookGroup, crate::hook::HookError> {
+        let mut tx = HookTransaction::new();
+        let t1 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_SCOPE_RECORD_MASK,
+                detour_scope_record_mask as *const () as usize,
+                &SIG_SCOPE_RECORD_MASK,
+            )?
+        };
+        let t2 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_SCOPE_IS_IN_FRUSTUM,
+                detour_scope_is_in_frustum as *const () as usize,
+                &SIG_SCOPE_IS_IN_FRUSTUM,
+            )?
+        };
+        TRAMP_SCOPE_RECORD.store(t1, Ordering::Release);
+        TRAMP_SCOPE_FRUSTUM.store(t2, Ordering::Release);
+        Ok(tx.commit())
+    })();
+    if let Ok(g) = scope_res {
+        groups.push(g);
         mask |= 1u64 << 10;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_PLAYER_FBBIK_UPDATE, detour_fbbik_update as *const () as usize, &SIG_PLAYER_FBBIK_UPDATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_PLAYER_FBBIK_UPDATE,
+            detour_fbbik_update as *const () as usize,
+            &SIG_PLAYER_FBBIK_UPDATE,
+            &TRAMP_FBBIK_UPDATE,
+        )
     } {
-        unsafe { HOOK_FBBIK_UPDATE = h };
         mask |= 1u64 << 14;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_MUZZLE_UPD_EFFECTS, detour_muzzle_update_effects as *const () as usize, &SIG_MUZZLE_UPD_EFFECTS)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_MUZZLE_UPD_EFFECTS,
+            detour_muzzle_update_effects as *const () as usize,
+            &SIG_MUZZLE_UPD_EFFECTS,
+            &TRAMP_MUZZLE_UPD,
+        )
     } {
-        unsafe { HOOK_MUZZLE_UPD = h };
         mask |= 1u64 << 16;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_WEAPON_OVERHEAT_LATE, detour_weapon_overheat_late as *const () as usize, &SIG_WEAPON_OVERHEAT_LATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_WEAPON_OVERHEAT_LATE,
+            detour_weapon_overheat_late as *const () as usize,
+            &SIG_WEAPON_OVERHEAT_LATE,
+            &TRAMP_OVERHEAT_LATE,
+        )
     } {
-        unsafe { HOOK_OVERHEAT_LATE = h };
         mask |= 1u64 << 17;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_IS_ARRAY_BLITTABLE, detour_is_array_blittable as *const () as usize, &SIG_IS_ARRAY_BLITTABLE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_IS_ARRAY_BLITTABLE,
+            detour_is_array_blittable as *const () as usize,
+            &SIG_IS_ARRAY_BLITTABLE,
+            &TRAMP_IS_BLITTABLE,
+        )
     } {
-        unsafe { HOOK_IS_BLITTABLE = h };
         mask |= 1u64 << 18;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_WEATHER_CONTROL, detour_weather_control as *const () as usize, &SIG_WEATHER_CONTROL)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_WEATHER_CONTROL,
+            detour_weather_control as *const () as usize,
+            &SIG_WEATHER_CONTROL,
+            &TRAMP_WEATHER_CTRL,
+        )
     } {
-        unsafe { HOOK_WEATHER_CTRL = h };
         mask |= 1u64 << 19;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_SOFTMASK_CHECK, detour_softmask_check as *const () as usize, &SIG_SOFTMASK_CHECK)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_SOFTMASK_CHECK,
+            detour_softmask_check as *const () as usize,
+            &SIG_SOFTMASK_CHECK,
+            &TRAMP_SOFTMASK_CHK,
+        )
     } {
-        unsafe { HOOK_SOFTMASK_CHK = h };
         mask |= 1u64 << 20;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_HIDEOUT_UPDATE, detour_hideout_update as *const () as usize, &SIG_HIDEOUT_UPDATE)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_HIDEOUT_UPDATE,
+            detour_hideout_update as *const () as usize,
+            &SIG_HIDEOUT_UPDATE,
+            &TRAMP_HIDEOUT_UPD,
+        )
     } {
-        unsafe { HOOK_HIDEOUT_UPD = h };
         mask |= 1u64 << 21;
     }
 
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_FLARES_CALC_INSTANT, detour_flares_calc_instant as *const () as usize, &SIG_FLARES_CALC_INSTANT)
+    if unsafe {
+        install_single(
+            &mut groups,
+            slab,
+            ga_base + RVA_FLARES_CALC_INSTANT,
+            detour_flares_calc_instant as *const () as usize,
+            &SIG_FLARES_CALC_INSTANT,
+            &TRAMP_FLARES_CALC,
+        )
     } {
-        unsafe { HOOK_FLARES_CALC = h };
         mask |= 1u64 << 22;
     }
 
     if let Ok(p) = unsafe {
         AtomicCodePatch::verify(ga_base + RVA_LOOT_REGCULL_LOG, &SIG_LOOT_REGCULL_LOG, &PATCH_LOOT_REGCULL_SKIP)
     } {
-        unsafe { PATCH_LOOT_LOG_SKIP = p };
+        if let Ok(mut guard) = PATCH_LOOT_LOG_SKIP.lock() {
+            *guard = p;
+        }
         mask |= 1u64 << 26;
     }
 
-    // Bit 34: v2.5 P4-01b SceneIk direct native Transform writeback (both hooks required)
-    let mut ik_ok = 0u32;
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_FBBIK_APPLY_RESULTS, detour_fbbik_apply_results as *const () as usize, &SIG_FBBIK_APPLY_RESULTS)
-    } {
-        unsafe { HOOK_FBBIK_APPLY = h };
-        ik_ok |= 1;
-    }
-    if let Ok(h) = unsafe {
-        InlineHook::install(slab, ga_base + RVA_LIMB_APPLY_ROTATIONS, detour_limb_apply_rotations as *const () as usize, &SIG_LIMB_APPLY_ROTATIONS)
-    } {
-        unsafe { HOOK_LIMB_APPLY = h };
-        ik_ok |= 2;
-    }
-    if ik_ok == 3 {
+    // Bit 34: v2.5 P4-01b SceneIk direct native Transform writeback (transactional pair)
+    let ik_res = (|| -> Result<HookGroup, crate::hook::HookError> {
+        let mut tx = HookTransaction::new();
+        let t1 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_FBBIK_APPLY_RESULTS,
+                detour_fbbik_apply_results as *const () as usize,
+                &SIG_FBBIK_APPLY_RESULTS,
+            )?
+        };
+        let t2 = unsafe {
+            tx.install_inline(
+                slab,
+                ga_base + RVA_LIMB_APPLY_ROTATIONS,
+                detour_limb_apply_rotations as *const () as usize,
+                &SIG_LIMB_APPLY_ROTATIONS,
+            )?
+        };
+        TRAMP_FBBIK_APPLY.store(t1, Ordering::Release);
+        TRAMP_LIMB_APPLY.store(t2, Ordering::Release);
+        Ok(tx.commit())
+    })();
+    if let Ok(g) = ik_res {
+        groups.push(g);
         mask |= 1u64 << 34;
     }
 
+    if let Ok(mut guard) = INSTALLED_HOOKS.lock() {
+        *guard = groups;
+    }
     mask
 }
 
 pub unsafe fn set_loot_log_skip(enable: bool) -> bool {
-    unsafe { PATCH_LOOT_LOG_SKIP.set_active(enable) }
+    match PATCH_LOOT_LOG_SKIP.lock() {
+        Ok(mut guard) => unsafe { guard.set_active(enable) },
+        Err(_) => false,
+    }
 }
 
 pub unsafe fn uninstall_all() {
@@ -283,21 +414,12 @@ pub unsafe fn uninstall_all() {
     ENABLE_P108_HIDEOUT_1HZ.store(false, Ordering::SeqCst);
     ENABLE_P402_FLARES_BATCH.store(false, Ordering::SeqCst);
     ENABLE_V25_SCENEIK_DIRECT.store(false, Ordering::SeqCst);
-    unsafe {
-        let _ = PATCH_LOOT_LOG_SKIP.set_active(false);
-        HOOK_CLOUDS_LATE.uninstall();
-        HOOK_SCOPE_RECORD.uninstall();
-        HOOK_SCOPE_FRUSTUM.uninstall();
-        HOOK_FBBIK_UPDATE.uninstall();
-        HOOK_MUZZLE_UPD.uninstall();
-        HOOK_OVERHEAT_LATE.uninstall();
-        HOOK_IS_BLITTABLE.uninstall();
-        HOOK_WEATHER_CTRL.uninstall();
-        HOOK_SOFTMASK_CHK.uninstall();
-        HOOK_HIDEOUT_UPD.uninstall();
-        HOOK_FLARES_CALC.uninstall();
-        HOOK_FBBIK_APPLY.uninstall();
-        HOOK_LIMB_APPLY.uninstall();
+    if let Ok(mut guard) = PATCH_LOOT_LOG_SKIP.lock() {
+        let _ = unsafe { guard.set_active(false) };
+    }
+    // Dropping all HookGroups uninstalls every hook in LIFO order automatically!
+    if let Ok(mut guard) = INSTALLED_HOOKS.lock() {
+        guard.clear();
     }
 }
 
@@ -308,11 +430,7 @@ pub unsafe fn reset_caches() {
     LAST_WEATHER_QPC.store(0, Ordering::Relaxed);
     SCOPE_PASS_EPOCH.fetch_add(1, Ordering::Relaxed);
     unsafe {
-        SCOPE_CACHE = [ScopeEntry::empty(); SCOPE_SLOTS];
-        MUZZLE_CACHE = [MuzzleEntry::empty(); MUZZLE_SLOTS];
-        SOFTMASK_CACHE = [SoftMaskEntry::empty(); SOFTMASK_SLOTS];
-        HIDEOUT_ACCUM_DT = 0.0;
-        HIDEOUT_LAST_QPC = 0;
+        RENDER_CACHES.with_mut(|c| c.reset());
     }
 }
 
@@ -321,7 +439,7 @@ pub unsafe fn reset_caches() {
 type VoidThisFn = unsafe extern "C" fn(*mut u8, *const u8);
 
 unsafe extern "C" fn detour_clouds_late(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_CLOUDS_LATE.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_CLOUDS_LATE.load(Ordering::Acquire)) };
     if !ENABLE_P301_CLOUDS_10HZ.load(Ordering::Relaxed) || this.is_null() {
         unsafe { orig(this, method) };
         return;
@@ -353,7 +471,7 @@ unsafe extern "C" fn detour_clouds_late(this: *mut u8, method: *const u8) {
 
 unsafe extern "C" fn detour_scope_record_mask(this: *mut u8, method: *const u8) {
     SCOPE_PASS_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_SCOPE_RECORD.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_SCOPE_RECORD.load(Ordering::Acquire)) };
     unsafe { orig(this, method) };
 }
 
@@ -361,7 +479,7 @@ type IsInFrustumFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> u8;
 type GetBoundsInjectedFn = unsafe extern "C" fn(usize, *mut Bounds);
 
 unsafe extern "C" fn detour_scope_is_in_frustum(this: *mut u8, renderer: *mut u8, method: *const u8) -> u8 {
-    let orig: IsInFrustumFn = unsafe { core::mem::transmute(HOOK_SCOPE_FRUSTUM.trampoline) };
+    let orig: IsInFrustumFn = unsafe { core::mem::transmute(TRAMP_SCOPE_FRUSTUM.load(Ordering::Acquire)) };
     if !ENABLE_P303_SCOPE_6M_CULL.load(Ordering::Relaxed) || this.is_null() || renderer.is_null() {
         return unsafe { orig(this, renderer, method) };
     }
@@ -370,23 +488,26 @@ unsafe extern "C" fn detour_scope_is_in_frustum(this: *mut u8, renderer: *mut u8
         let epoch = SCOPE_PASS_EPOCH.load(Ordering::Relaxed);
         let now = now_qpc();
         let slot = ptr_slot(renderer as usize, SCOPE_SLOTS - 1);
-        let entry = &mut SCOPE_CACHE[slot];
-
-        // 1) Same RecordScopeMask pass dedup (DrawCollimatorCrosshair reuses DrawCollimatorMask result!)
-        if entry.renderer == renderer as usize && entry.pass_epoch == epoch {
+        let cached = RENDER_CACHES.with_mut(|c| {
+            let entry = &mut c.scope[slot];
+            // 1) Same RecordScopeMask pass dedup (DrawCollimatorCrosshair reuses DrawCollimatorMask result!)
+            if entry.renderer == renderer as usize && entry.pass_epoch == epoch {
+                return Some(entry.pass_result);
+            }
+            // 2) Far-collimator short cooldown (>10m behind walls cannot teleport to face in <80ms)
+            if entry.renderer == renderer as usize
+                && entry.is_far
+                && (now - entry.far_qpc) < 80 * qpc_ticks_per_ms()
+            {
+                entry.pass_epoch = epoch;
+                entry.pass_result = 0;
+                return Some(0);
+            }
+            None
+        });
+        if let Some(res) = cached {
             STAT_P303_SCOPE_CULLED.fetch_add(1, Ordering::Relaxed);
-            return entry.pass_result;
-        }
-
-        // 2) Far-collimator short cooldown (>10m behind walls cannot teleport to face in <80ms)
-        if entry.renderer == renderer as usize
-            && entry.is_far
-            && (now - entry.far_qpc) < 80 * qpc_ticks_per_ms()
-        {
-            entry.pass_epoch = epoch;
-            entry.pass_result = 0;
-            STAT_P303_SCOPE_CULLED.fetch_add(1, Ordering::Relaxed);
-            return 0;
+            return res;
         }
 
         // 3) Near-plane depth test using ScopeOverlayRenderer._frustumPlanes (+0x50)[4] (Unity Near Plane)
@@ -418,21 +539,27 @@ unsafe extern "C" fn detour_scope_is_in_frustum(this: *mut u8, renderer: *mut u8
                 + near.distance;
 
             if depth > 6.5 {
-                entry.renderer = renderer as usize;
-                entry.pass_epoch = epoch;
-                entry.pass_result = 0;
-                entry.is_far = depth > 10.0;
-                entry.far_qpc = now;
+                RENDER_CACHES.with_mut(|c| {
+                    let entry = &mut c.scope[slot];
+                    entry.renderer = renderer as usize;
+                    entry.pass_epoch = epoch;
+                    entry.pass_result = 0;
+                    entry.is_far = depth > 10.0;
+                    entry.far_qpc = now;
+                });
                 STAT_P303_SCOPE_CULLED.fetch_add(1, Ordering::Relaxed);
                 return 0;
             }
         }
 
         let res = orig(this, renderer, method);
-        entry.renderer = renderer as usize;
-        entry.pass_epoch = epoch;
-        entry.pass_result = res;
-        entry.is_far = false;
+        RENDER_CACHES.with_mut(|c| {
+            let entry = &mut c.scope[slot];
+            entry.renderer = renderer as usize;
+            entry.pass_epoch = epoch;
+            entry.pass_result = res;
+            entry.is_far = false;
+        });
         res
     }
 }
@@ -442,7 +569,7 @@ unsafe extern "C" fn detour_scope_is_in_frustum(this: *mut u8, renderer: *mut u8
 type FbbikUpdateFn = unsafe extern "C" fn(*mut u8, f32, *const u8);
 
 unsafe extern "C" fn detour_fbbik_update(player: *mut u8, distance: f32, method: *const u8) {
-    let orig: FbbikUpdateFn = unsafe { core::mem::transmute(HOOK_FBBIK_UPDATE.trampoline) };
+    let orig: FbbikUpdateFn = unsafe { core::mem::transmute(TRAMP_FBBIK_UPDATE.load(Ordering::Acquire)) };
     if !ENABLE_P401_FBBIK_FAR_SKIP.load(Ordering::Relaxed) || player.is_null() {
         unsafe { orig(player, distance, method) };
         return;
@@ -470,7 +597,7 @@ unsafe extern "C" fn detour_fbbik_update(player: *mut u8, distance: f32, method:
 // ==================== V2 P1-04: GA!0x1FD8570 MuzzleManager.UpdateMuzzleEffectsValues ====================
 
 unsafe extern "C" fn detour_muzzle_update_effects(mm: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_MUZZLE_UPD.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_MUZZLE_UPD.load(Ordering::Acquire)) };
     if !ENABLE_P104_MUZZLE_COOL.load(Ordering::Relaxed) || mm.is_null() {
         unsafe { orig(mm, method) };
         return;
@@ -479,26 +606,24 @@ unsafe extern "C" fn detour_muzzle_update_effects(mm: *mut u8, method: *const u8
     unsafe {
         let t_after_end = *mm.add(0xC4);
         let slot = ptr_slot(mm as usize, MUZZLE_SLOTS - 1);
-        let entry = &mut MUZZLE_CACHE[slot];
-
-        if t_after_end == 0 {
-            if entry.ptr == mm as usize {
-                entry.cool_since_qpc = 0;
-            }
-            orig(mm, method);
-            return;
-        }
-
         let now = now_qpc();
-        if entry.ptr != mm as usize || entry.cool_since_qpc == 0 {
-            entry.ptr = mm as usize;
-            entry.cool_since_qpc = now;
-            orig(mm, method);
-            return;
-        }
-
-        // Keep updating smoke trails for 3.0 seconds after shot ends, then skip cold gun Transform reads!
-        if (now - entry.cool_since_qpc) >= 3000 * qpc_ticks_per_ms() {
+        let should_skip = RENDER_CACHES.with_mut(|c| {
+            let entry = &mut c.muzzle[slot];
+            if t_after_end == 0 {
+                if entry.ptr == mm as usize {
+                    entry.cool_since_qpc = 0;
+                }
+                return false;
+            }
+            if entry.ptr != mm as usize || entry.cool_since_qpc == 0 {
+                entry.ptr = mm as usize;
+                entry.cool_since_qpc = now;
+                return false;
+            }
+            // Keep updating smoke trails for 3.0 seconds after shot ends, then skip cold gun Transform reads!
+            (now - entry.cool_since_qpc) >= 3000 * qpc_ticks_per_ms()
+        });
+        if should_skip {
             STAT_P104_MUZZLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -511,7 +636,7 @@ unsafe extern "C" fn detour_muzzle_update_effects(mm: *mut u8, method: *const u8
 type OverheatLateFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8);
 
 unsafe extern "C" fn detour_weapon_overheat_late(sys: *mut u8, wp: *mut u8, method: *const u8) {
-    let orig: OverheatLateFn = unsafe { core::mem::transmute(HOOK_OVERHEAT_LATE.trampoline) };
+    let orig: OverheatLateFn = unsafe { core::mem::transmute(TRAMP_OVERHEAT_LATE.load(Ordering::Acquire)) };
     if !ENABLE_P107_OVERHEAT_COLD.load(Ordering::Relaxed) || wp.is_null() {
         unsafe { orig(sys, wp, method) };
         return;
@@ -556,7 +681,7 @@ unsafe extern "C" fn detour_weapon_overheat_late(sys: *mut u8, wp: *mut u8, meth
 type IsArrayBlittableFn = unsafe extern "C" fn(*const u8, *const u8) -> u8;
 
 unsafe extern "C" fn detour_is_array_blittable(arr: *const u8, method: *const u8) -> u8 {
-    let orig: IsArrayBlittableFn = unsafe { core::mem::transmute(HOOK_IS_BLITTABLE.trampoline) };
+    let orig: IsArrayBlittableFn = unsafe { core::mem::transmute(TRAMP_IS_BLITTABLE.load(Ordering::Acquire)) };
     if !ENABLE_P305_BLITTABLE_CACHE.load(Ordering::Relaxed) {
         return unsafe { orig(arr, method) };
     }
@@ -585,7 +710,7 @@ unsafe extern "C" fn detour_is_array_blittable(arr: *const u8, method: *const u8
 // ==================== V2 P3-09: GA!0x0E182C0 WeatherControllerRs.ControlComponents ====================
 
 unsafe extern "C" fn detour_weather_control(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_WEATHER_CTRL.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_WEATHER_CTRL.load(Ordering::Acquire)) };
     if !ENABLE_P309_WEATHER_10HZ.load(Ordering::Relaxed) || !IN_RAID.load(Ordering::Relaxed) || this.is_null() {
         unsafe { orig(this, method) };
         return;
@@ -606,7 +731,7 @@ unsafe extern "C" fn detour_weather_control(this: *mut u8, method: *const u8) {
 // ==================== V2 P3-06a: GA!0x26E2EA0 CanvasViewChangeTrigger.CheckViewProjectionMatrix ====================
 
 unsafe extern "C" fn detour_softmask_check(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_SOFTMASK_CHK.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_SOFTMASK_CHK.load(Ordering::Acquire)) };
     if !ENABLE_P306A_SOFTMASK_5HZ.load(Ordering::Relaxed) || !IN_RAID.load(Ordering::Relaxed) || this.is_null() {
         unsafe { orig(this, method) };
         return;
@@ -615,13 +740,19 @@ unsafe extern "C" fn detour_softmask_check(this: *mut u8, method: *const u8) {
     unsafe {
         let now = now_qpc();
         let slot = ptr_slot(this as usize, SOFTMASK_SLOTS - 1);
-        let entry = &mut SOFTMASK_CACHE[slot];
-        if entry.ptr == this as usize && (now - entry.last_qpc) < 200 * qpc_ticks_per_ms() {
+        let should_skip = RENDER_CACHES.with_mut(|c| {
+            let entry = &mut c.softmask[slot];
+            if entry.ptr == this as usize && (now - entry.last_qpc) < 200 * qpc_ticks_per_ms() {
+                return true;
+            }
+            entry.ptr = this as usize;
+            entry.last_qpc = now;
+            false
+        });
+        if should_skip {
             STAT_P306A_SOFTMASK_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        entry.ptr = this as usize;
-        entry.last_qpc = now;
         orig(this, method);
     }
 }
@@ -631,36 +762,48 @@ unsafe extern "C" fn detour_softmask_check(this: *mut u8, method: *const u8) {
 type HideoutUpdateFn = unsafe extern "C" fn(*mut u8, f32, *const u8);
 
 unsafe extern "C" fn detour_hideout_update(this: *mut u8, dt: f32, method: *const u8) {
-    let orig: HideoutUpdateFn = unsafe { core::mem::transmute(HOOK_HIDEOUT_UPD.trampoline) };
+    let orig: HideoutUpdateFn = unsafe { core::mem::transmute(TRAMP_HIDEOUT_UPD.load(Ordering::Acquire)) };
     if !ENABLE_P108_HIDEOUT_1HZ.load(Ordering::Relaxed) || this.is_null() {
-        unsafe {
-            let acc = HIDEOUT_ACCUM_DT;
-            HIDEOUT_ACCUM_DT = 0.0;
-            orig(this, dt + acc, method);
-        }
+        let acc = unsafe {
+            RENDER_CACHES.with_mut(|c| {
+                let a = c.hideout_accum_dt;
+                c.hideout_accum_dt = 0.0;
+                a
+            })
+        };
+        unsafe { orig(this, dt + acc, method) };
         return;
     }
 
     unsafe {
         if !IN_RAID.load(Ordering::Relaxed) {
-            let acc = HIDEOUT_ACCUM_DT;
-            HIDEOUT_ACCUM_DT = 0.0;
-            HIDEOUT_LAST_QPC = 0;
+            let acc = RENDER_CACHES.with_mut(|c| {
+                let a = c.hideout_accum_dt;
+                c.hideout_accum_dt = 0.0;
+                c.hideout_last_qpc = 0;
+                a
+            });
             orig(this, dt + acc, method);
             return;
         }
 
         let now = now_qpc();
-        if HIDEOUT_LAST_QPC != 0 && (now - HIDEOUT_LAST_QPC) < 1000 * qpc_ticks_per_ms() {
-            HIDEOUT_ACCUM_DT += dt;
-            STAT_P108_HIDEOUT_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return;
+        let total_dt_opt = RENDER_CACHES.with_mut(|c| {
+            if c.hideout_last_qpc != 0 && (now - c.hideout_last_qpc) < 1000 * qpc_ticks_per_ms() {
+                c.hideout_accum_dt += dt;
+                return None;
+            }
+            let total = dt + c.hideout_accum_dt;
+            c.hideout_accum_dt = 0.0;
+            c.hideout_last_qpc = now;
+            Some(total)
+        });
+        match total_dt_opt {
+            Some(total_dt) => orig(this, total_dt, method),
+            None => {
+                STAT_P108_HIDEOUT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
         }
-
-        let total_dt = dt + HIDEOUT_ACCUM_DT;
-        HIDEOUT_ACCUM_DT = 0.0;
-        HIDEOUT_LAST_QPC = now;
-        orig(this, total_dt, method);
     }
 }
 
@@ -682,7 +825,7 @@ type FlareScheduleFn = unsafe extern "C" fn(*mut u8, *const JobHandle16, *const 
 type FlareCleanupFn = unsafe extern "C" fn(*mut u8, *const u8);
 
 unsafe extern "C" fn detour_flares_calc_instant(this: *mut u8, method: *const u8) {
-    let orig: VoidThisFn = unsafe { core::mem::transmute(HOOK_FLARES_CALC.trampoline) };
+    let orig: VoidThisFn = unsafe { core::mem::transmute(TRAMP_FLARES_CALC.load(Ordering::Acquire)) };
     let ga = GA_BASE.load(Ordering::Relaxed);
     if !ENABLE_P402_FLARES_BATCH.load(Ordering::Relaxed) || this.is_null() || ga == 0 {
         unsafe { orig(this, method) };
@@ -803,7 +946,7 @@ unsafe fn apply_local_pos_offset(
 }
 
 unsafe extern "C" fn detour_fbbik_apply_results(method: *const u8) {
-    let orig: StaticVoidFn = unsafe { core::mem::transmute(HOOK_FBBIK_APPLY.trampoline) };
+    let orig: StaticVoidFn = unsafe { core::mem::transmute(TRAMP_FBBIK_APPLY.load(Ordering::Acquire)) };
     let ga = GA_BASE.load(Ordering::Relaxed);
     if !ENABLE_V25_SCENEIK_DIRECT.load(Ordering::Relaxed) || ga == 0 {
         unsafe { orig(method) };
@@ -906,7 +1049,7 @@ unsafe extern "C" fn detour_limb_apply_rotations(
     entry_count: i32,
     method: *const u8,
 ) {
-    let orig: LimbApplyFn = unsafe { core::mem::transmute(HOOK_LIMB_APPLY.trampoline) };
+    let orig: LimbApplyFn = unsafe { core::mem::transmute(TRAMP_LIMB_APPLY.load(Ordering::Acquire)) };
     let ga = GA_BASE.load(Ordering::Relaxed);
     if !ENABLE_V25_SCENEIK_DIRECT.load(Ordering::Relaxed) || data.is_null() || ga == 0 {
         unsafe { orig(data, entry_count, method) };

@@ -1,9 +1,15 @@
 use core::arch::x86_64::*;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::bsg_common::{FRAME_INDEX, IN_RAID, QPC_TICKS_PER_US, now_qpc, qpc_ticks_per_ms};
-use crate::hook::{AtomicCodePatch, InlineHook, MidStubHook, RelaySlab, StubBuilder, patch_code_bytes_atomic};
+use crate::hook::{
+    AtomicCodePatch, HookError, HookGroup, HookTransaction, RelaySlab, StubBuilder,
+    patch_code_bytes_atomic,
+};
+use crate::il2cpp_ptr::{AnimatorTag, TypedPtr, UntrustedNativePtr};
+use crate::sync_primitives::{DoubleBuffer, MainThreadCell};
 use crate::win32::{get_module_image_size, safe_read_val};
 
 // ==================== Verified UnityPlayer.dll RVAs (Unity 6000.5.7f1 / EFT 1.3.5.1.48982) ====================
@@ -135,28 +141,37 @@ pub static STAT_V31_MAIN_LOD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V31_MAIN_LOD_MISS_MOVE: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V31_MAIN_LOD_MISS_FADE: AtomicU64 = AtomicU64::new(0);
 
-// ==================== Hook State ====================
-static mut UP_BASE: usize = 0;
+// ==================== Hook State (RAII HookGroup, ZERO static mut!) ====================
+static UP_BASE: AtomicUsize = AtomicUsize::new(0);
 static UP_RANGE_START: AtomicUsize = AtomicUsize::new(0);
 static UP_RANGE_END: AtomicUsize = AtomicUsize::new(0);
 // Dynamically learned C++ vtable of live `UnityEngine::Animator` instances seen inside Unity's own
 // `Animator::UpdateAvatars` array (lives inside UnityPlayer.dll .rdata). Rejects freed/reused heap UAF!
 static ANIMATOR_VTABLE_PRIMARY: AtomicUsize = AtomicUsize::new(0);
 static ANIMATOR_VTABLE_MULTI: AtomicBool = AtomicBool::new(false);
-static mut HOOK_UPDATE_AVATARS: InlineHook = InlineHook::empty();
-static mut HOOK_PREPARE_FRAME_JOB: InlineHook = InlineHook::empty();
-static mut HOOK_CALC_LODS_JOB: InlineHook = InlineHook::empty();
-static mut HOOK_CAMERA_CULL: InlineHook = InlineHook::empty();
-static mut HOOK_CALC_LODS_ENTRY: InlineHook = InlineHook::empty();
-static mut HOOK_SYNC_IF_AUTO: InlineHook = InlineHook::empty();
-static mut HOOK_CULL_FLAGS_MID: MidStubHook = MidStubHook::empty();
-static mut HOOK_LIGHT_CULL_MID: MidStubHook = MidStubHook::empty();
-static mut PATCH_JOBQUEUE_SPIN: AtomicCodePatch = AtomicCodePatch::empty();
-static mut PATCH_JOBQUEUE_WAIT_CALL: AtomicCodePatch = AtomicCodePatch::empty();
-static mut FN_CALC_LOD_MASK: usize = 0;
-static mut FN_SYNC_TRANSFORMS: usize = 0;
-static mut FN_WAIT_ON_ADDRESS_THUNK: usize = 0;
-static mut FN_LIGHT_RENDER_LAYER_MASK: usize = 0;
+
+static INSTALLED_HOOKS: Mutex<Vec<HookGroup>> = Mutex::new(Vec::new());
+
+struct JobQueueSpinPatches {
+    spin: AtomicCodePatch,
+    wait_call: AtomicCodePatch,
+}
+
+static JOBQUEUE_SPIN_PATCHES: Mutex<JobQueueSpinPatches> = Mutex::new(JobQueueSpinPatches {
+    spin: AtomicCodePatch::empty(),
+    wait_call: AtomicCodePatch::empty(),
+});
+
+static TRAMP_UPDATE_AVATARS: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_PREPARE_FRAME_JOB: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_CALC_LODS_JOB: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_CAMERA_CULL: AtomicUsize = AtomicUsize::new(0);
+static TRAMP_CALC_LODS_ENTRY: AtomicUsize = AtomicUsize::new(0);
+
+static FN_CALC_LOD_MASK: AtomicUsize = AtomicUsize::new(0);
+static FN_SYNC_TRANSFORMS: AtomicUsize = AtomicUsize::new(0);
+static FN_WAIT_ON_ADDRESS_THUNK: AtomicUsize = AtomicUsize::new(0);
+static FN_LIGHT_RENDER_LAYER_MASK: AtomicUsize = AtomicUsize::new(0);
 
 // ==================== Double-Buffered Lock-Free T3 Animator Throttle Table (M4-U1) ====================
 pub const MAX_ANIM_ENTRIES: usize = 256;
@@ -195,22 +210,8 @@ impl AnimThrottleEntry {
     }
 }
 
-struct AnimTableBuf {
-    count: usize,
-    entries: [AnimThrottleEntry; MAX_ANIM_ENTRIES],
-}
-
-impl AnimTableBuf {
-    const fn new() -> Self {
-        Self {
-            count: 0,
-            entries: [AnimThrottleEntry::empty(); MAX_ANIM_ENTRIES],
-        }
-    }
-}
-
-static mut ANIM_BUFS: [AnimTableBuf; 2] = [AnimTableBuf::new(), AnimTableBuf::new()];
-static ACTIVE_ANIM_BUF: AtomicUsize = AtomicUsize::new(0);
+static ANIM_TABLE: DoubleBuffer<AnimThrottleEntry, MAX_ANIM_ENTRIES> =
+    DoubleBuffer::new(AnimThrottleEntry::empty());
 
 #[inline(always)]
 pub fn force_next_implicit_sync() {
@@ -271,33 +272,35 @@ fn observe_live_animator_vtable(anim_ptr: usize) {
 }
 
 /// Validates that `animator_ptr` points to a readable, live `UnityEngine::Animator` (via kernel-SEH
-/// `ReadProcessMemory` + UnityPlayer vtable verification) and extracts its `PlayableGraph*`.
+/// `ReadProcessMemory` + UnityPlayer vtable type-state verification) and extracts its `PlayableGraph*`.
 /// Returns `None` if `animator_ptr` is freed/unmapped/reused (caller must reject entry),
 /// `Some(0)` if the Animator is live but currently has no valid PlayableGraph,
 /// or `Some(graph_ptr)` when bound.
 fn validate_and_read_animator_graph(animator_ptr: usize) -> Option<usize> {
-    if animator_ptr < 0x10000 || (animator_ptr & 7) != 0 {
+    if (animator_ptr & 7) != 0 {
         return None;
     }
 
-    // 1) Safe-read C++ vtable at +0x00 (never faults even on unmapped/freed pages!)
-    let vtable: usize = safe_read_val(animator_ptr)?;
+    // 1) Safe-read C++ vtable at +0x00 via UntrustedNativePtr type-state verification
     let up_start = UP_RANGE_START.load(Ordering::Acquire);
     let up_end = UP_RANGE_END.load(Ordering::Acquire);
-    if up_start != 0 && up_end > up_start {
-        if vtable < up_start || vtable >= up_end {
-            return None;
-        }
-        if !ANIMATOR_VTABLE_MULTI.load(Ordering::Acquire) {
-            let primary = ANIMATOR_VTABLE_PRIMARY.load(Ordering::Acquire);
-            if primary != 0 && vtable != primary {
-                return None;
-            }
-        }
-    }
+    let verified_anim: TypedPtr<AnimatorTag> = if up_start != 0 && up_end > up_start {
+        let expected_vt = if ANIMATOR_VTABLE_MULTI.load(Ordering::Acquire) {
+            0
+        } else {
+            ANIMATOR_VTABLE_PRIMARY.load(Ordering::Acquire)
+        };
+        UntrustedNativePtr::<AnimatorTag>::new(animator_ptr)
+            .verify_vtable(up_start, up_end - up_start, expected_vt)?
+            .as_typed()
+    } else {
+        let ptr = TypedPtr::<AnimatorTag>::from_addr(animator_ptr)?;
+        let _vtable: usize = ptr.safe_read_field(0)?;
+        ptr
+    };
 
     // 2) Safe-read slot pointer (+0x638) & generation (+0x640)
-    let hdr: AnimSlotHeader = safe_read_val(animator_ptr.wrapping_add(0x638))?;
+    let hdr: AnimSlotHeader = verified_anim.safe_read_field(0x638)?;
     if hdr.slot < 0x10000 || (hdr.slot & 7) != 0 {
         return Some(0);
     }
@@ -318,41 +321,33 @@ fn validate_and_read_animator_graph(animator_ptr: usize) -> Option<usize> {
 }
 
 pub unsafe fn sync_anim_table(inputs: *const AnimThrottleInput, count: usize) {
-    let next_idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_ANIM_ENTRIES);
-    unsafe {
-        let buf = &mut ANIM_BUFS[next_idx];
-        let mut out_n = 0usize;
-        if !inputs.is_null() {
-            for i in 0..clamped {
-                let inp = *inputs.add(i);
-                let graph_ptr = match validate_and_read_animator_graph(inp.animator_ptr) {
-                    Some(g) => g,
-                    None => continue, // Freed/reused/invalid Animator*: reject cleanly without faulting!
-                };
-                let scale = if inp.speed_scale.is_finite() {
-                    inp.speed_scale.clamp(1.0, 8.0)
-                } else {
-                    1.0
-                };
-                buf.entries[out_n] = AnimThrottleEntry {
-                    animator_ptr: inp.animator_ptr,
-                    player_ptr: inp.player_ptr,
-                    graph_ptr,
-                    speed_scale: scale,
-                    should_run: inp.should_run,
-                    is_body: inp.is_body,
-                };
-                out_n += 1;
-            }
-        }
-        buf.count = out_n;
+    if inputs.is_null() || count == 0 {
+        ANIM_TABLE.clear();
+        return;
     }
-    ACTIVE_ANIM_BUF.store(next_idx, Ordering::Release);
+    let clamped = count.min(MAX_ANIM_ENTRIES);
+    let slice = unsafe { core::slice::from_raw_parts(inputs, clamped) };
+    ANIM_TABLE.publish(slice.iter().filter_map(|inp| {
+        // Freed/reused/invalid Animator*: reject cleanly without faulting!
+        let graph_ptr = validate_and_read_animator_graph(inp.animator_ptr)?;
+        let scale = if inp.speed_scale.is_finite() {
+            inp.speed_scale.clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        Some(AnimThrottleEntry {
+            animator_ptr: inp.animator_ptr,
+            player_ptr: inp.player_ptr,
+            graph_ptr,
+            speed_scale: scale,
+            should_run: inp.should_run,
+            is_body: inp.is_body,
+        })
+    }));
 }
 
 pub unsafe fn clear_anim_table() {
-    unsafe { sync_anim_table(core::ptr::null(), 0) };
+    ANIM_TABLE.clear();
 }
 
 /// 0-frame death/hit wakeup cleanup: publishes a filtered back-buffer copy excluding `player_ptr`
@@ -361,31 +356,22 @@ pub fn clear_player_anim_entry(player_ptr: usize) {
     if player_ptr < 0x10000 {
         return;
     }
-    let cur_idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
-    unsafe {
-        let src = &ANIM_BUFS[cur_idx];
-        let mut found = false;
-        for i in 0..src.count {
-            if src.entries[i].player_ptr == player_ptr {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return;
-        }
-        let next_idx = cur_idx ^ 1;
-        let dst = &mut ANIM_BUFS[next_idx];
-        let mut out_n = 0usize;
-        for i in 0..src.count {
-            let e = src.entries[i];
-            if e.player_ptr != player_ptr {
-                dst.entries[out_n] = e;
+    let mut kept = [AnimThrottleEntry::empty(); MAX_ANIM_ENTRIES];
+    let mut out_n = 0usize;
+    let found = ANIM_TABLE.read(|src| {
+        let mut any = false;
+        for &e in src {
+            if e.player_ptr == player_ptr {
+                any = true;
+            } else if out_n < MAX_ANIM_ENTRIES {
+                kept[out_n] = e;
                 out_n += 1;
             }
         }
-        dst.count = out_n;
-        ACTIVE_ANIM_BUF.store(next_idx, Ordering::Release);
+        any
+    });
+    if found {
+        ANIM_TABLE.publish(kept[..out_n].iter().copied());
     }
 }
 
@@ -445,42 +431,44 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
     UP_RANGE_END.store(up_base.saturating_add(up_img_size), Ordering::Release);
     ANIMATOR_VTABLE_PRIMARY.store(0, Ordering::Release);
     ANIMATOR_VTABLE_MULTI.store(false, Ordering::Release);
-    unsafe {
-        UP_BASE = up_base;
-        FN_CALC_LOD_MASK = up_base + RVA_CALC_LOD_MASK;
-        FN_SYNC_TRANSFORMS = up_base + RVA_SYNC_TRANSFORMS;
-        FN_WAIT_ON_ADDRESS_THUNK = up_base + RVA_WAIT_ON_ADDRESS_THUNK;
-        FN_LIGHT_RENDER_LAYER_MASK = up_base + RVA_LIGHT_RENDER_LAYER_MASK;
-    }
+    UP_BASE.store(up_base, Ordering::Release);
+    FN_CALC_LOD_MASK.store(up_base + RVA_CALC_LOD_MASK, Ordering::Release);
+    FN_SYNC_TRANSFORMS.store(up_base + RVA_SYNC_TRANSFORMS, Ordering::Release);
+    FN_WAIT_ON_ADDRESS_THUNK.store(up_base + RVA_WAIT_ON_ADDRESS_THUNK, Ordering::Release);
+    FN_LIGHT_RENDER_LAYER_MASK.store(up_base + RVA_LIGHT_RENDER_LAYER_MASK, Ordering::Release);
+
+    let mut groups: Vec<HookGroup> = Vec::new();
     let mut mask: u64 = 0;
 
-    // M4-U1a + M4-U1b -> bit 0 (only set bit 0 when BOTH are installed)
-    let mut u1a = false;
-    let mut u1b = false;
-    if let Ok(h) = unsafe {
-        InlineHook::install(
-            slab,
-            up_base + RVA_UPDATE_AVATARS,
-            detour_update_avatars as *const () as usize,
-            &SIG_UPDATE_AVATARS,
-        )
-    } {
-        unsafe { HOOK_UPDATE_AVATARS = h };
-        u1a = true;
-    }
-    if let Ok(h) = unsafe {
-        InlineHook::install(
-            slab,
-            up_base + RVA_PREPARE_FRAME_JOB,
-            detour_prepare_frame_job as *const () as usize,
-            &SIG_PREPARE_FRAME_JOB,
-        )
-    } {
-        unsafe { HOOK_PREPARE_FRAME_JOB = h };
-        u1b = true;
-    }
-    if u1a && u1b {
+    // M4-U1a + M4-U1b -> bit 0 (transactional: rolls back U1a automatically if U1b fails!)
+    let u1_res: Result<HookGroup, HookError> = (|| {
+        let mut tx = HookTransaction::new();
+        let t1 = unsafe {
+            tx.install_inline(
+                slab,
+                up_base + RVA_UPDATE_AVATARS,
+                detour_update_avatars as *const () as usize,
+                &SIG_UPDATE_AVATARS,
+            )?
+        };
+        TRAMP_UPDATE_AVATARS.store(t1, Ordering::Release);
+        let t2 = unsafe {
+            tx.install_inline(
+                slab,
+                up_base + RVA_PREPARE_FRAME_JOB,
+                detour_prepare_frame_job as *const () as usize,
+                &SIG_PREPARE_FRAME_JOB,
+            )?
+        };
+        TRAMP_PREPARE_FRAME_JOB.store(t2, Ordering::Release);
+        Ok(tx.commit())
+    })();
+    if let Ok(g) = u1_res {
+        groups.push(g);
         mask |= 1u64 << 0;
+    } else {
+        TRAMP_UPDATE_AVATARS.store(0, Ordering::Release);
+        TRAMP_PREPARE_FRAME_JOB.store(0, Ordering::Release);
     }
 
     // M4-U2 signature -> bit 1
@@ -499,119 +487,130 @@ pub unsafe fn install_all(up_base: usize, slab: &RelaySlab) -> u64 {
 
     // M4-U4 AVX2 LOD -> bit 3
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        if let Ok(h) = unsafe {
-            InlineHook::install(
+        let mut tx = HookTransaction::new();
+        if let Ok(t) = unsafe {
+            tx.install_inline(
                 slab,
                 up_base + RVA_CALC_LODS_JOB,
                 detour_calc_lods_job as *const () as usize,
                 &SIG_CALC_LODS_JOB,
             )
         } {
-            unsafe { HOOK_CALC_LODS_JOB = h };
+            TRAMP_CALC_LODS_JOB.store(t, Ordering::Release);
+            groups.push(tx.commit());
             mask |= 1u64 << 3;
         }
     }
 
     // V2 P1-01: UP!0x0CE6ED0 SyncTransformsIfAutoSyncEnabled -> bit 13
-    if let Ok(h) = unsafe {
-        InlineHook::install_replace(
-            slab,
-            up_base + RVA_SYNC_IF_AUTO,
-            detour_sync_if_auto as *const () as usize,
-            &SIG_SYNC_IF_AUTO,
-        )
-    } {
-        unsafe { HOOK_SYNC_IF_AUTO = h };
-        mask |= 1u64 << 13;
+    {
+        let mut tx = HookTransaction::new();
+        if unsafe {
+            tx.install_replace(
+                slab,
+                up_base + RVA_SYNC_IF_AUTO,
+                detour_sync_if_auto as *const () as usize,
+                &SIG_SYNC_IF_AUTO,
+            )
+        }
+        .is_ok()
+        {
+            groups.push(tx.commit());
+            mask |= 1u64 << 13;
+        }
     }
 
     // V2.6 split of V2.2-U1 JobQueue two-stage Spin-before-Sleep:
     //   bit 38: Unity JobQueue::Steal spin limit patch (UP!0x14DCAB2: cmp eax, 0x0A -> 0x7F)
     //   bit 31: Rust WaitOnAddress user-mode spin detour (UP!0x14DCB36)
-    if let Ok(p) = unsafe {
-        AtomicCodePatch::verify(
-            up_base + RVA_JOBQUEUE_SPIN_CMP,
-            &SIG_JOBQUEUE_SPIN_CMP,
-            &PATCH_JOBQUEUE_SPIN_127,
-        )
-    } {
-        unsafe { PATCH_JOBQUEUE_SPIN = p };
-        mask |= 1u64 << 38;
-    }
-    if let Ok(thunk) = slab.alloc_chunk(16) {
-        let mut sb = StubBuilder::new();
-        sb.emit_abs_jmp(detour_jobqueue_wait_on_address as *const () as u64);
-        unsafe { core::ptr::copy_nonoverlapping(sb.as_slice().as_ptr(), thunk, sb.as_slice().len()) };
-        let call_site = up_base + RVA_JOBQUEUE_WAIT_CALL;
-        let rel = (thunk as isize) - ((call_site + 5) as isize);
-        if rel >= i32::MIN as isize && rel <= i32::MAX as isize {
-            let mut call_bytes = [0u8; 5];
-            call_bytes[0] = 0xE8;
-            call_bytes[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
-            if let Ok(p) = unsafe {
-                AtomicCodePatch::verify(call_site, &SIG_JOBQUEUE_WAIT_CALL, &call_bytes)
-            } {
-                unsafe { PATCH_JOBQUEUE_WAIT_CALL = p };
-                mask |= 1u64 << 31;
+    if let Ok(mut patches) = JOBQUEUE_SPIN_PATCHES.lock() {
+        if let Ok(p) = unsafe {
+            AtomicCodePatch::verify(
+                up_base + RVA_JOBQUEUE_SPIN_CMP,
+                &SIG_JOBQUEUE_SPIN_CMP,
+                &PATCH_JOBQUEUE_SPIN_127,
+            )
+        } {
+            patches.spin = p;
+            mask |= 1u64 << 38;
+        }
+        if let Ok(thunk) = slab.alloc_chunk(16) {
+            let mut sb = StubBuilder::new();
+            sb.emit_abs_jmp(detour_jobqueue_wait_on_address as *const () as u64);
+            unsafe { core::ptr::copy_nonoverlapping(sb.as_slice().as_ptr(), thunk, sb.as_slice().len()) };
+            let call_site = up_base + RVA_JOBQUEUE_WAIT_CALL;
+            let rel = (thunk as isize) - ((call_site + 5) as isize);
+            if rel >= i32::MIN as isize && rel <= i32::MAX as isize {
+                let mut call_bytes = [0u8; 5];
+                call_bytes[0] = 0xE8;
+                call_bytes[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
+                if let Ok(p) = unsafe {
+                    AtomicCodePatch::verify(call_site, &SIG_JOBQUEUE_WAIT_CALL, &call_bytes)
+                } {
+                    patches.wait_call = p;
+                    mask |= 1u64 << 31;
+                }
             }
         }
     }
 
     // V2.2-U2: Camera.Cull 90k-renderer flag byte-scan 32-wide AVX2 -> bit 32
     if is_x86_feature_detected!("avx2") {
-        if let Ok(h) = unsafe { install_cull_flags_avx2_mid_stub(up_base, slab) } {
-            unsafe { HOOK_CULL_FLAGS_MID = h };
+        if let Ok(g) = unsafe { install_cull_flags_avx2_mid_stub(up_base, slab) } {
+            groups.push(g);
             mask |= 1u64 << 32;
         }
     }
 
     // V2.5-LightCull: LightManager::CullLights stateless cache-line-0 filter + 2-stage prefetch -> bit 35
-    if let Ok(h) = unsafe { install_light_cull_mid_stub(up_base, slab) } {
-        unsafe { HOOK_LIGHT_CULL_MID = h };
+    if let Ok(g) = unsafe { install_light_cull_mid_stub(up_base, slab) } {
+        groups.push(g);
         mask |= 1u64 << 35;
     }
 
-    // V2.5-OpticLOD: Camera::Cull exact native Camera* TLS guard + private-snapshot 20Hz cache -> bit 36
-    // Only advertise bit 36 when BOTH hooks install cleanly.
-    let mut lod_cam_ok = false;
-    let mut lod_entry_ok = false;
-    if let Ok(h) = unsafe {
-        InlineHook::install(
-            slab,
-            up_base + RVA_CAMERA_CULL,
-            detour_camera_cull as *const () as usize,
-            &SIG_CAMERA_CULL,
-        )
-    } {
-        unsafe { HOOK_CAMERA_CULL = h };
-        lod_cam_ok = true;
-    }
-    if lod_cam_ok {
-        if let Ok(h) = unsafe {
-            InlineHook::install(
+    // V2.5-OpticLOD + V3.1-MainLOD: Camera::Cull TLS guard + CalculateLODs private-snapshot cache -> bits 36 & 42
+    // Transactional: if CalculateLODs fails, Camera::Cull rolls back automatically on Drop!
+    let lod_res: Result<HookGroup, HookError> = (|| {
+        let mut tx = HookTransaction::new();
+        let t_cam = unsafe {
+            tx.install_inline(
+                slab,
+                up_base + RVA_CAMERA_CULL,
+                detour_camera_cull as *const () as usize,
+                &SIG_CAMERA_CULL,
+            )?
+        };
+        TRAMP_CAMERA_CULL.store(t_cam, Ordering::Release);
+        let t_entry = unsafe {
+            tx.install_inline(
                 slab,
                 up_base + RVA_CALC_LODS_ENTRY,
                 detour_calc_lods_entry as *const () as usize,
                 &SIG_CALC_LODS_ENTRY,
-            )
-        } {
-            unsafe { HOOK_CALC_LODS_ENTRY = h };
-            lod_entry_ok = true;
-        } else {
-            unsafe { HOOK_CAMERA_CULL.uninstall() };
-        }
-    }
-    if lod_cam_ok && lod_entry_ok {
+            )?
+        };
+        TRAMP_CALC_LODS_ENTRY.store(t_entry, Ordering::Release);
+        Ok(tx.commit())
+    })();
+    if let Ok(g) = lod_res {
+        groups.push(g);
         // Bit 36 (V2.5-OpticLOD) & Bit 42 (V3.1-MainLOD) share the exact same Camera::Cull + CalculateLODs hooks.
         mask |= (1u64 << 36) | (1u64 << 42);
+    } else {
+        TRAMP_CAMERA_CULL.store(0, Ordering::Release);
+        TRAMP_CALC_LODS_ENTRY.store(0, Ordering::Release);
+    }
+
+    if let Ok(mut installed) = INSTALLED_HOOKS.lock() {
+        installed.extend(groups);
     }
 
     mask
 }
 
 /// Synchronizes the hardware code patches for JobQueue two-layer spin (V26-P0-1 split):
-/// - `PATCH_JOBQUEUE_SPIN` (bit 38): Unity `JobQueue::Steal` 0x0A -> 0x7F limit patch
-/// - `PATCH_JOBQUEUE_WAIT_CALL` (bit 31): Rust `WaitOnAddress` user-mode spin detour (auto-bypassed when SpinUs == 0)
+/// - `spin` (bit 38): Unity `JobQueue::Steal` 0x0A -> 0x7F limit patch
+/// - `wait_call` (bit 31): Rust `WaitOnAddress` user-mode spin detour (auto-bypassed when SpinUs == 0)
 /// Both only stay active IN-RAID (zero idle menu power/CPU tax!).
 pub unsafe fn sync_v22_jobqueue_spin_patches() {
     let in_raid = IN_RAID.load(Ordering::SeqCst);
@@ -619,14 +618,16 @@ pub unsafe fn sync_v22_jobqueue_spin_patches() {
     let want_wait = ENABLE_V22_JOBQUEUE_SPIN.load(Ordering::SeqCst)
         && in_raid
         && V25_SPIN_BUDGET_US.load(Ordering::Relaxed) > 0;
-    unsafe {
-        let _ = PATCH_JOBQUEUE_SPIN.set_active(want_steal);
-        let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(want_wait);
+    if let Ok(mut patches) = JOBQUEUE_SPIN_PATCHES.lock() {
+        unsafe {
+            let _ = patches.spin.set_active(want_steal);
+            let _ = patches.wait_call.set_active(want_wait);
+        }
     }
 }
 
 pub unsafe fn set_u2_jobqueue_tso(enable: bool) -> bool {
-    let base = unsafe { UP_BASE };
+    let base = UP_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
@@ -660,7 +661,7 @@ pub unsafe fn set_u2_jobqueue_tso(enable: bool) -> bool {
 }
 
 pub unsafe fn probe_and_set_u3_light_o1(enable: bool) -> i32 {
-    let base = unsafe { UP_BASE };
+    let base = UP_BASE.load(Ordering::Acquire);
     if base == 0 {
         return 0;
     }
@@ -744,19 +745,27 @@ pub unsafe fn uninstall_all() {
     ANIMATOR_VTABLE_MULTI.store(false, Ordering::SeqCst);
     UP_RANGE_START.store(0, Ordering::SeqCst);
     UP_RANGE_END.store(0, Ordering::SeqCst);
+    if let Ok(mut patches) = JOBQUEUE_SPIN_PATCHES.lock() {
+        unsafe {
+            let _ = patches.spin.set_active(false);
+            let _ = patches.wait_call.set_active(false);
+        }
+    }
     unsafe {
-        let _ = PATCH_JOBQUEUE_SPIN.set_active(false);
-        let _ = PATCH_JOBQUEUE_WAIT_CALL.set_active(false);
         let _ = set_u2_jobqueue_tso(false);
         let _ = probe_and_set_u3_light_o1(false);
-        HOOK_UPDATE_AVATARS.uninstall();
-        HOOK_PREPARE_FRAME_JOB.uninstall();
-        HOOK_CALC_LODS_JOB.uninstall();
-        HOOK_CAMERA_CULL.uninstall();
-        HOOK_CALC_LODS_ENTRY.uninstall();
-        HOOK_SYNC_IF_AUTO.uninstall();
-        HOOK_CULL_FLAGS_MID.uninstall();
-        HOOK_LIGHT_CULL_MID.uninstall();
+    }
+    if let Ok(mut hooks) = INSTALLED_HOOKS.lock() {
+        while let Some(group) = hooks.pop() {
+            drop(group);
+        }
+    }
+    TRAMP_UPDATE_AVATARS.store(0, Ordering::SeqCst);
+    TRAMP_PREPARE_FRAME_JOB.store(0, Ordering::SeqCst);
+    TRAMP_CALC_LODS_JOB.store(0, Ordering::SeqCst);
+    TRAMP_CAMERA_CULL.store(0, Ordering::SeqCst);
+    TRAMP_CALC_LODS_ENTRY.store(0, Ordering::SeqCst);
+    unsafe {
         reset_optic_lod_cache();
         reset_main_lod_cache();
     }
@@ -795,11 +804,15 @@ unsafe extern "C" fn detour_sync_if_auto(mgr: *mut u8) {
     if mgr.is_null() {
         return;
     }
+    let sync_addr = FN_SYNC_TRANSFORMS.load(Ordering::Acquire);
+    if sync_addr == 0 {
+        return;
+    }
     unsafe {
         if *mgr.add(0x106) == 0 {
             return;
         }
-        let sync_fn: SyncTransformsFn = core::mem::transmute(FN_SYNC_TRANSFORMS);
+        let sync_fn: SyncTransformsFn = core::mem::transmute(sync_addr);
         if !ENABLE_P101_SYNC_COALESCE.load(Ordering::Relaxed) || !IN_RAID.load(Ordering::Relaxed) {
             sync_fn();
             return;
@@ -844,7 +857,11 @@ unsafe extern "C" fn detour_update_avatars(
     arg_r8: u8,
     arg_r9: u8,
 ) {
-    let orig: UpdateAvatarsFn = unsafe { core::mem::transmute(HOOK_UPDATE_AVATARS.trampoline) };
+    let tramp = TRAMP_UPDATE_AVATARS.load(Ordering::Acquire);
+    if tramp == 0 {
+        return;
+    }
+    let orig: UpdateAvatarsFn = unsafe { core::mem::transmute(tramp) };
 
     if !ENABLE_U1_ANIM_PARALLEL.load(Ordering::Relaxed) || arr.is_null() {
         unsafe { orig(arr, arg_dl, arg_r8, arg_r9) };
@@ -853,14 +870,6 @@ unsafe extern "C" fn detour_update_avatars(
 
     let hdr = unsafe { *arr };
     if hdr.size <= 1 || hdr.size > 512 || hdr.data.is_null() {
-        unsafe { orig(arr, arg_dl, arg_r8, arg_r9) };
-        return;
-    }
-
-    let buf_idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
-    let table = unsafe { &ANIM_BUFS[buf_idx] };
-    let tcount = table.count;
-    if tcount == 0 {
         unsafe { orig(arr, arg_dl, arg_r8, arg_r9) };
         return;
     }
@@ -876,72 +885,78 @@ unsafe extern "C" fn detour_update_avatars(
     let mut skipped_local = 0u64;
     let mut stepped_local = 0u64;
 
-    unsafe {
-        for i in 0..hdr.size {
-            let elem = *hdr.data.add(i);
-            if elem < 0x10000 {
+    let has_table = ANIM_TABLE.read(|entries| {
+        if entries.is_empty() {
+            return false;
+        }
+        unsafe {
+            for i in 0..hdr.size {
+                let elem = *hdr.data.add(i);
+                if elem < 0x10000 {
+                    filtered[filtered_len] = elem;
+                    filtered_len += 1;
+                    continue;
+                }
+                let anim_ptr = *((elem + 0xC0) as *const usize);
+                let matched = if anim_ptr >= 0x10000 {
+                    observe_live_animator_vtable(anim_ptr);
+                    entries.iter().find(|e| e.animator_ptr == anim_ptr)
+                } else {
+                    None
+                };
+
+                if let Some(e) = matched {
+                    if e.should_run == 0 {
+                        skipped_local += 1;
+                        if e.is_body != 0 && e.player_ptr >= 0x10000 {
+                            crate::mc_engine::apply_kinematic_for_skipped_player(e.player_ptr, e.is_body);
+                        }
+                        continue;
+                    }
+                    stepped_local += 1;
+                    if e.speed_scale > 1.01 && saved_count < MAX_ANIM_ENTRIES {
+                        let speed_ptr = (anim_ptr + 0x4A8) as *mut f32;
+                        let orig_spd = *speed_ptr;
+                        if orig_spd.is_finite() && orig_spd > 0.02 && orig_spd < 4.0 {
+                            let mut pslot: usize = 0;
+                            let mut pval: f32 = 0.0;
+                            let p628 = *((anim_ptr + 0x628) as *const usize);
+                            if p628 >= 0x10000 {
+                                let s = *((p628 + 0x128) as *const usize);
+                                if s >= 0x10000 {
+                                    pslot = s;
+                                    pval = *(s as *const f32);
+                                }
+                            }
+                            saved_speeds[saved_count] = (anim_ptr, orig_spd, pslot, pval);
+                            saved_count += 1;
+                            *speed_ptr = orig_spd * e.speed_scale;
+                        }
+                    }
+                    if stepped_tail_len < MAX_ANIM_ENTRIES {
+                        stepped_tail[stepped_tail_len] = elem;
+                        stepped_tail_len += 1;
+                        continue;
+                    }
+                }
+
                 filtered[filtered_len] = elem;
                 filtered_len += 1;
-                continue;
-            }
-            let anim_ptr = *((elem + 0xC0) as *const usize);
-            let mut matched: Option<&AnimThrottleEntry> = None;
-            if anim_ptr >= 0x10000 {
-                observe_live_animator_vtable(anim_ptr);
-                for j in 0..tcount {
-                    let e = &table.entries[j];
-                    if e.animator_ptr == anim_ptr {
-                        matched = Some(e);
-                        break;
-                    }
-                }
             }
 
-            if let Some(e) = matched {
-                if e.should_run == 0 {
-                    skipped_local += 1;
-                    if e.is_body != 0 && e.player_ptr >= 0x10000 {
-                        crate::mc_engine::apply_kinematic_for_skipped_player(e.player_ptr, e.is_body);
-                    }
-                    continue;
+            for k in 0..stepped_tail_len {
+                if filtered_len < 512 {
+                    filtered[filtered_len] = stepped_tail[k];
+                    filtered_len += 1;
                 }
-                stepped_local += 1;
-                if e.speed_scale > 1.01 && saved_count < MAX_ANIM_ENTRIES {
-                    let speed_ptr = (anim_ptr + 0x4A8) as *mut f32;
-                    let orig_spd = *speed_ptr;
-                    if orig_spd.is_finite() && orig_spd > 0.02 && orig_spd < 4.0 {
-                        let mut pslot: usize = 0;
-                        let mut pval: f32 = 0.0;
-                        let p628 = *((anim_ptr + 0x628) as *const usize);
-                        if p628 >= 0x10000 {
-                            let s = *((p628 + 0x128) as *const usize);
-                            if s >= 0x10000 {
-                                pslot = s;
-                                pval = *(s as *const f32);
-                            }
-                        }
-                        saved_speeds[saved_count] = (anim_ptr, orig_spd, pslot, pval);
-                        saved_count += 1;
-                        *speed_ptr = orig_spd * e.speed_scale;
-                    }
-                }
-                if stepped_tail_len < MAX_ANIM_ENTRIES {
-                    stepped_tail[stepped_tail_len] = elem;
-                    stepped_tail_len += 1;
-                    continue;
-                }
-            }
-
-            filtered[filtered_len] = elem;
-            filtered_len += 1;
-        }
-
-        for k in 0..stepped_tail_len {
-            if filtered_len < 512 {
-                filtered[filtered_len] = stepped_tail[k];
-                filtered_len += 1;
             }
         }
+        true
+    });
+
+    if !has_table {
+        unsafe { orig(arr, arg_dl, arg_r8, arg_r9) };
+        return;
     }
 
     if skipped_local > 0 {
@@ -988,18 +1003,13 @@ unsafe extern "C" fn detour_update_avatars(
 type PrepareFrameJobFn = unsafe extern "C" fn(*const u8, u32);
 
 unsafe extern "C" fn detour_prepare_frame_job(job_array: *const u8, index: u32) {
-    let orig: PrepareFrameJobFn =
-        unsafe { core::mem::transmute(HOOK_PREPARE_FRAME_JOB.trampoline) };
-
-    if !ENABLE_U1_ANIM_PARALLEL.load(Ordering::Relaxed) || job_array.is_null() {
-        unsafe { orig(job_array, index) };
+    let tramp = TRAMP_PREPARE_FRAME_JOB.load(Ordering::Acquire);
+    if tramp == 0 {
         return;
     }
+    let orig: PrepareFrameJobFn = unsafe { core::mem::transmute(tramp) };
 
-    let buf_idx = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
-    let table = unsafe { &ANIM_BUFS[buf_idx] };
-    let tcount = table.count;
-    if tcount == 0 {
+    if !ENABLE_U1_ANIM_PARALLEL.load(Ordering::Relaxed) || job_array.is_null() {
         unsafe { orig(job_array, index) };
         return;
     }
@@ -1007,29 +1017,28 @@ unsafe extern "C" fn detour_prepare_frame_job(job_array: *const u8, index: u32) 
     unsafe {
         let entry_ptr = job_array.add((index as usize) * 0x50);
         let graph_ptr = *(entry_ptr.add(0x48) as *const usize);
-        if graph_ptr >= 0x10000 {
-            for j in 0..tcount {
-                let e = &table.entries[j];
-                if e.graph_ptr == graph_ptr {
-                    if e.should_run == 0 {
-                        STAT_U1_GRAPH_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    STAT_U1_GRAPH_STEPPED.fetch_add(1, Ordering::Relaxed);
-                    if e.speed_scale > 1.01 {
-                        let mut local_copy = [0u8; 0x50];
-                        core::ptr::copy_nonoverlapping(entry_ptr, local_copy.as_mut_ptr(), 0x50);
-                        let dt0 = *(local_copy.as_ptr() as *const f32);
-                        let dt1 = *(local_copy.as_ptr().add(4) as *const f32);
-                        let dt2 = *(local_copy.as_ptr().add(8) as *const f32);
-                        *(local_copy.as_mut_ptr() as *mut f32) = (dt0 * e.speed_scale).min(0.25);
-                        *(local_copy.as_mut_ptr().add(4) as *mut f32) = (dt1 * e.speed_scale).min(0.25);
-                        *(local_copy.as_mut_ptr().add(8) as *mut f32) = (dt2 * e.speed_scale).min(0.25);
-                        orig(local_copy.as_ptr(), 0);
-                        return;
-                    }
-                    break;
-                }
+        let matched = if graph_ptr >= 0x10000 {
+            ANIM_TABLE.read(|entries| entries.iter().copied().find(|e| e.graph_ptr == graph_ptr))
+        } else {
+            None
+        };
+        if let Some(e) = matched {
+            if e.should_run == 0 {
+                STAT_U1_GRAPH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            STAT_U1_GRAPH_STEPPED.fetch_add(1, Ordering::Relaxed);
+            if e.speed_scale > 1.01 {
+                let mut local_copy = [0u8; 0x50];
+                core::ptr::copy_nonoverlapping(entry_ptr, local_copy.as_mut_ptr(), 0x50);
+                let dt0 = *(local_copy.as_ptr() as *const f32);
+                let dt1 = *(local_copy.as_ptr().add(4) as *const f32);
+                let dt2 = *(local_copy.as_ptr().add(8) as *const f32);
+                *(local_copy.as_mut_ptr() as *mut f32) = (dt0 * e.speed_scale).min(0.25);
+                *(local_copy.as_mut_ptr().add(4) as *mut f32) = (dt1 * e.speed_scale).min(0.25);
+                *(local_copy.as_mut_ptr().add(8) as *mut f32) = (dt2 * e.speed_scale).min(0.25);
+                orig(local_copy.as_ptr(), 0);
+                return;
             }
         }
         orig(job_array, index);
@@ -1052,8 +1061,11 @@ type CalcLodMaskFn = unsafe extern "C" fn(
 
 unsafe extern "C" fn detour_calc_lods_job(job_data: *mut u8, batch_idx: u32) {
     if !ENABLE_U4_LOD_AVX2.load(Ordering::Relaxed) || job_data.is_null() {
-        let orig: CalcLodsJobFn = unsafe { core::mem::transmute(HOOK_CALC_LODS_JOB.trampoline) };
-        unsafe { orig(job_data, batch_idx) };
+        let tramp = TRAMP_CALC_LODS_JOB.load(Ordering::Acquire);
+        if tramp != 0 {
+            let orig: CalcLodsJobFn = unsafe { core::mem::transmute(tramp) };
+            unsafe { orig(job_data, batch_idx) };
+        }
         return;
     }
 
@@ -1074,8 +1086,12 @@ unsafe fn invoke_calc_lod_mask_cold(
     of: *mut f32,
 ) {
     let mut scratch: u32 = 0;
+    let calc_addr = FN_CALC_LOD_MASK.load(Ordering::Acquire);
+    if calc_addr == 0 {
+        return;
+    }
     unsafe {
-        let calc_mask_orig: CalcLodMaskFn = core::mem::transmute(FN_CALC_LOD_MASK);
+        let calc_mask_orig: CalcLodMaskFn = core::mem::transmute(calc_addr);
         calc_mask_orig(
             lod,
             scaled_dist,
@@ -1333,7 +1349,11 @@ unsafe extern "C" fn detour_jobqueue_wait_on_address(
         }
     }
 
-    let orig_wait: WaitOnAddressFn = unsafe { core::mem::transmute(FN_WAIT_ON_ADDRESS_THUNK) };
+    let wait_addr = FN_WAIT_ON_ADDRESS_THUNK.load(Ordering::Acquire);
+    if wait_addr == 0 {
+        return 0;
+    }
+    let orig_wait: WaitOnAddressFn = unsafe { core::mem::transmute(wait_addr) };
     unsafe { orig_wait(addr, cmp, size, timeout) }
 }
 
@@ -1342,7 +1362,7 @@ unsafe extern "C" fn detour_jobqueue_wait_on_address(
 unsafe fn install_cull_flags_avx2_mid_stub(
     up_base: usize,
     slab: &RelaySlab,
-) -> Result<MidStubHook, &'static str> {
+) -> Result<HookGroup, HookError> {
     let target = up_base + RVA_CULL_FLAGS_LOOP;
     let resume_orig = (target + SIG_CULL_FLAGS_LOOP.len()) as u64; // 0x1470397
     let done_lbl = (up_base + RVA_CULL_FLAGS_DONE) as u64;         // 0x14703CF
@@ -1371,7 +1391,9 @@ unsafe fn install_cull_flags_avx2_mid_stub(
     sb.push(&SIG_CULL_FLAGS_LOOP);
     sb.emit_abs_jmp(resume_orig);
 
-    unsafe { MidStubHook::install(slab, target, &SIG_CULL_FLAGS_LOOP, sb.as_slice()) }
+    let mut tx = HookTransaction::new();
+    unsafe { tx.install_mid_stub(slab, target, &SIG_CULL_FLAGS_LOOP, sb.as_slice())? };
+    Ok(tx.commit())
 }
 
 unsafe extern "C" fn cull_renderer_flags_avx2_entry(cull_ctx: *mut u8, count: usize) {
@@ -1516,10 +1538,12 @@ fn build_light_cull_stub(up_base: usize) -> StubBuilder {
 unsafe fn install_light_cull_mid_stub(
     up_base: usize,
     slab: &RelaySlab,
-) -> Result<MidStubHook, &'static str> {
+) -> Result<HookGroup, HookError> {
     let target = up_base + RVA_LIGHT_CULL_LOOP;
     let sb = build_light_cull_stub(up_base);
-    unsafe { MidStubHook::install(slab, target, &SIG_LIGHT_CULL_LOOP, sb.as_slice()) }
+    let mut tx = HookTransaction::new();
+    unsafe { tx.install_mid_stub(slab, target, &SIG_LIGHT_CULL_LOOP, sb.as_slice())? };
+    Ok(tx.commit())
 }
 
 type GetRenderLayerMaskFn = unsafe extern "C" fn(usize) -> u64;
@@ -1588,7 +1612,11 @@ unsafe extern "C" fn light_cull_find_next(
         } else {
             u64::MAX
         };
-        let get_layer_mask: GetRenderLayerMaskFn = core::mem::transmute(FN_LIGHT_RENDER_LAYER_MASK);
+        let layer_fn_addr = FN_LIGHT_RENDER_LAYER_MASK.load(Ordering::Acquire);
+        if layer_fn_addr == 0 {
+            return 0;
+        }
+        let get_layer_mask: GetRenderLayerMaskFn = core::mem::transmute(layer_fn_addr);
 
         let mut slot = cur_rbx;
         while slot < end_r12 {
@@ -1733,8 +1761,21 @@ impl CameraLodSnapshot {
     }
 }
 
-static mut OPTIC_LOD_SNAP: CameraLodSnapshot = CameraLodSnapshot::empty();
-static mut MAIN_LOD_SNAP: CameraLodSnapshot = CameraLodSnapshot::empty();
+struct LodSnapshots {
+    optic: CameraLodSnapshot,
+    main: CameraLodSnapshot,
+}
+
+impl LodSnapshots {
+    const fn empty() -> Self {
+        Self {
+            optic: CameraLodSnapshot::empty(),
+            main: CameraLodSnapshot::empty(),
+        }
+    }
+}
+
+static LOD_SNAPSHOTS: MainThreadCell<LodSnapshots> = MainThreadCell::new(LodSnapshots::empty());
 
 thread_local! {
     static TLS_CULLING_CAM_KIND: Cell<u8> = const { Cell::new(CAM_KIND_OTHER) };
@@ -1742,17 +1783,21 @@ thread_local! {
 
 unsafe fn reset_optic_lod_cache() {
     unsafe {
-        OPTIC_LOD_SNAP.invalidate();
-        OPTIC_LOD_SNAP.masks.clear();
-        OPTIC_LOD_SNAP.fades.clear();
+        LOD_SNAPSHOTS.with_mut(|snaps| {
+            snaps.optic.invalidate();
+            snaps.optic.masks.clear();
+            snaps.optic.fades.clear();
+        });
     }
 }
 
 unsafe fn reset_main_lod_cache() {
     unsafe {
-        MAIN_LOD_SNAP.invalidate();
-        MAIN_LOD_SNAP.masks.clear();
-        MAIN_LOD_SNAP.fades.clear();
+        LOD_SNAPSHOTS.with_mut(|snaps| {
+            snaps.main.invalidate();
+            snaps.main.masks.clear();
+            snaps.main.fades.clear();
+        });
     }
 }
 
@@ -1764,7 +1809,11 @@ unsafe extern "C" fn detour_camera_cull(
     results: *mut u8,
     fire_pre_cull: u8,
 ) {
-    let orig: CameraCullFn = unsafe { core::mem::transmute(HOOK_CAMERA_CULL.trampoline) };
+    let tramp = TRAMP_CAMERA_CULL.load(Ordering::Acquire);
+    if tramp == 0 {
+        return;
+    }
+    let orig: CameraCullFn = unsafe { core::mem::transmute(tramp) };
     let cam_ptr = cam as usize;
     let kind = if IN_RAID.load(Ordering::Relaxed) && cam_ptr >= 0x10000 {
         let optic_ptr = OPTIC_NATIVE_CAM_PTR.load(Ordering::Relaxed);
@@ -1922,7 +1971,11 @@ unsafe extern "C" fn detour_calc_lods_entry(
     out_masks: *mut u8,
     out_fades: *mut f32,
 ) -> u8 {
-    let orig: CalcLodsEntryFn = unsafe { core::mem::transmute(HOOK_CALC_LODS_ENTRY.trampoline) };
+    let tramp = TRAMP_CALC_LODS_ENTRY.load(Ordering::Acquire);
+    if tramp == 0 {
+        return 0;
+    }
+    let orig: CalcLodsEntryFn = unsafe { core::mem::transmute(tramp) };
     if !IN_RAID.load(Ordering::Relaxed) || params.is_null() || out_masks.is_null() || out_fades.is_null() {
         return unsafe { orig(lod_mgr, params, fade_dt, out_masks, out_fades) };
     }
@@ -1937,12 +1990,20 @@ unsafe extern "C" fn detour_calc_lods_entry(
                 let p = *params;
                 let now = now_qpc();
                 let epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
-                if try_restore_lod_snapshot(&OPTIC_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, 0.25, 50) {
+                let hit = LOD_SNAPSHOTS.with_ref(|snaps| {
+                    try_restore_lod_snapshot(
+                        &snaps.optic, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, 0.25, 50,
+                    )
+                });
+                if hit {
                     STAT_V25_OPTIC_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return 0;
                 }
+                // Borrow released before orig() so any nested camera call cannot alias LOD_SNAPSHOTS
                 let ret = orig(lod_mgr, params, fade_dt, out_masks, out_fades);
-                capture_lod_snapshot(&mut OPTIC_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, ret);
+                LOD_SNAPSHOTS.with_mut(|snaps| {
+                    capture_lod_snapshot(&mut snaps.optic, lod_mgr, &p, out_masks, out_fades, optic_ptr, epoch, now, ret);
+                });
                 ret
             }
         }
@@ -1957,18 +2018,21 @@ unsafe extern "C" fn detour_calc_lods_entry(
                 let epoch = MAIN_LOD_EPOCH.load(Ordering::Acquire);
                 let max_dist_sq = f32::from_bits(V31_MAIN_LOD_MOVE_SQ_BITS.load(Ordering::Relaxed));
                 let max_age_ms = V31_MAIN_LOD_MAX_AGE_MS.load(Ordering::Relaxed) as i64;
-                if try_restore_lod_snapshot(
-                    &MAIN_LOD_SNAP,
-                    lod_mgr,
-                    &p,
-                    out_masks,
-                    out_fades,
-                    main_ptr,
-                    epoch,
-                    now,
-                    max_dist_sq,
-                    max_age_ms,
-                ) {
+                let hit = LOD_SNAPSHOTS.with_ref(|snaps| {
+                    try_restore_lod_snapshot(
+                        &snaps.main,
+                        lod_mgr,
+                        &p,
+                        out_masks,
+                        out_fades,
+                        main_ptr,
+                        epoch,
+                        now,
+                        max_dist_sq,
+                        max_age_ms,
+                    )
+                });
+                if hit {
                     STAT_V31_MAIN_LOD_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return 0;
                 }
@@ -1978,7 +2042,9 @@ unsafe extern "C" fn detour_calc_lods_entry(
                 } else {
                     STAT_V31_MAIN_LOD_MISS_MOVE.fetch_add(1, Ordering::Relaxed);
                 }
-                capture_lod_snapshot(&mut MAIN_LOD_SNAP, lod_mgr, &p, out_masks, out_fades, main_ptr, epoch, now, ret);
+                LOD_SNAPSHOTS.with_mut(|snaps| {
+                    capture_lod_snapshot(&mut snaps.main, lod_mgr, &p, out_masks, out_fades, main_ptr, epoch, now, ret);
+                });
                 ret
             }
         }
@@ -2043,7 +2109,7 @@ mod tests {
             *lods.as_mut_ptr().add(7 * 0x68 + 0x60) = 0x04;
             *(lods.as_mut_ptr().add(2 * 0x68 + 0x38 + 4) as *mut u32) = 0x3F00_0000;
 
-            FN_CALC_LOD_MASK = dummy_calc_mask as *const () as usize;
+            FN_CALC_LOD_MASK.store(dummy_calc_mask as *const () as usize, Ordering::Release);
             calc_lods_job_avx2(job_data.as_mut_ptr(), 0);
         }
 
@@ -2185,7 +2251,7 @@ mod tests {
             *(cull_params.as_mut_ptr().add(0x240) as *mut u32) = 1;
             *(cull_params.as_mut_ptr().add(0xA40) as *mut usize) = cam_ctx.as_ptr() as usize;
 
-            FN_LIGHT_RENDER_LAYER_MASK = dummy_render_layer_mask as *const () as usize;
+            FN_LIGHT_RENDER_LAYER_MASK.store(dummy_render_layer_mask as *const () as usize, Ordering::Release);
             STAT_V25_LIGHT_FAST_PASSES.store(0, Ordering::SeqCst);
 
             let base = slots.as_ptr() as usize;
@@ -2254,25 +2320,25 @@ mod tests {
             let optic_p = LodParameters { is_ortho: 0, pos_x: 10.0, pos_y: 1.5, pos_z: 20.0, fov: 12.0, ortho_size: 0.0 };
 
             // Frame 1 (OpticCamera): cache miss -> orig writes OpticCamera's 12-deg LOD masks, snapshot captured.
-            assert!(!try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0, 0.25, 50
-            ));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0, 0.25, 50
+            )));
             for i in 0..LOD_N {
                 shared_masks[i] = (i as u8) | 0x40;
                 shared_fades[i] = i as f32 * 0.25;
             }
-            capture_lod_snapshot(
-                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0, 0
-            );
+            LOD_SNAPSHOTS.with_mut(|s| capture_lod_snapshot(
+                &mut s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0, 0
+            ));
 
             // Simulate MainCamera overwriting the EXACT SAME SceneHandle=0 shared buffer with 1x masks!
             shared_masks.fill(0x01);
             shared_fades.fill(0.0);
 
             // Frame 2 (+16ms, OpticCamera): MUST hit snapshot AND restore OpticCamera's exact masks/fades!
-            assert!(try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 16 * tick_ms, 0.25, 50
-            ));
+            assert!(LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 16 * tick_ms, 0.25, 50
+            )));
             for i in 0..LOD_N {
                 assert_eq!(shared_masks[i], (i as u8) | 0x40);
                 assert_eq!(shared_fades[i], i as f32 * 0.25);
@@ -2280,33 +2346,33 @@ mod tests {
 
             // Zoom change (FOV 12 -> 6): MUST miss in 0 frames!
             let zoomed_p = LodParameters { fov: 6.0, ..optic_p };
-            assert!(!try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &zoomed_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 20 * tick_ms, 0.25, 50
-            ));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &zoomed_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 20 * tick_ms, 0.25, 50
+            )));
 
             // 55ms expiry: MUST miss!
-            assert!(!try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 55 * tick_ms, 0.25, 50
-            ));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 55 * tick_ms, 0.25, 50
+            )));
 
             // Active cross-fade (orig_ret == 1): MUST invalidate snapshot so fades never freeze!
-            capture_lod_snapshot(
-                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 60 * tick_ms, 1
-            );
-            assert!(!try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 65 * tick_ms, 0.25, 50
+            LOD_SNAPSHOTS.with_mut(|s| capture_lod_snapshot(
+                &mut s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 60 * tick_ms, 1
             ));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), optic_ptr, epoch, t0 + 65 * tick_ms, 0.25, 50
+            )));
 
             // Optic camera pointer change bumps epoch & invalidates!
-            capture_lod_snapshot(
-                &mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 70 * tick_ms, 0
-            );
+            LOD_SNAPSHOTS.with_mut(|s| capture_lod_snapshot(
+                &mut s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, epoch, t0 + 70 * tick_ms, 0
+            ));
             set_optic_camera_ptr(0xDEAD_BFF0);
             let new_epoch = OPTIC_LOD_EPOCH.load(Ordering::Acquire);
             assert_ne!(new_epoch, epoch);
-            assert!(!try_restore_lod_snapshot(
-                &OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), 0xDEAD_BFF0, new_epoch, t0 + 75 * tick_ms, 0.25, 50
-            ));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(
+                &s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), 0xDEAD_BFF0, new_epoch, t0 + 75 * tick_ms, 0.25, 50
+            )));
 
             set_optic_camera_ptr(0);
             reset_optic_lod_cache();
@@ -2348,31 +2414,31 @@ mod tests {
                 shared_masks[i] = 0x01;
                 shared_fades[i] = 0.0;
             }
-            capture_lod_snapshot(&mut MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_p, shared_masks.as_ptr(), shared_fades.as_ptr(), main_ptr, m_epoch, t0, 0);
+            LOD_SNAPSHOTS.with_mut(|s| capture_lod_snapshot(&mut s.main, fake_mgr.as_ptr(), &main_p, shared_masks.as_ptr(), shared_fades.as_ptr(), main_ptr, m_epoch, t0, 0));
 
             // OpticCamera overwrites shared buffer AND captures its own snapshot
             for i in 0..LOD_N {
                 shared_masks[i] = 0x04;
                 shared_fades[i] = 0.5;
             }
-            capture_lod_snapshot(&mut OPTIC_LOD_SNAP, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, o_epoch, t0, 0);
+            LOD_SNAPSHOTS.with_mut(|s| capture_lod_snapshot(&mut s.optic, fake_mgr.as_ptr(), &optic_p, shared_masks.as_ptr(), shared_fades.as_ptr(), optic_ptr, o_epoch, t0, 0));
 
             // MainCamera micro-move 0.20m (< 0.35m) @ +16ms: MUST hit & restore MainCamera's 0x01 masks (never Optic's 0x04)!
             let main_small_move = LodParameters { pos_x: 100.20, ..main_p };
-            assert!(try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+            assert!(LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(&s.main, fake_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age)));
             assert!(shared_masks.iter().all(|&m| m == 0x01));
 
             // MainCamera move 0.40m (>= 0.35m): MUST miss!
             let main_big_move = LodParameters { pos_x: 100.40, ..main_p };
-            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_big_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(&s.main, fake_mgr.as_ptr(), &main_big_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age)));
 
             // NaN position: MUST miss safely!
             let main_nan = LodParameters { pos_x: f32::NAN, ..main_p };
-            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, fake_mgr.as_ptr(), &main_nan, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(&s.main, fake_mgr.as_ptr(), &main_nan, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age)));
 
             // Different lod_mgr pointer with identical lod_count: MUST miss safely!
             let other_mgr = fake_mgr;
-            assert!(!try_restore_lod_snapshot(&MAIN_LOD_SNAP, other_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age));
+            assert!(!LOD_SNAPSHOTS.with_ref(|s| try_restore_lod_snapshot(&s.main, other_mgr.as_ptr(), &main_small_move, shared_masks.as_mut_ptr(), shared_fades.as_mut_ptr(), main_ptr, m_epoch, t0 + 16 * tick_ms, max_d2, max_age)));
 
             // Turning off P1-01 calls reset_p101_sync_state(): MUST NOT wipe Main/Optic camera pointers!
             reset_p101_sync_state();
@@ -2486,10 +2552,13 @@ mod tests {
                 AnimThrottleInput { animator_ptr: anim_ptr, player_ptr: 0x200000, speed_scale: 2.0, should_run: 1, is_body: 1, _pad: [0; 2] },
             ];
             sync_anim_table(inputs.as_ptr(), inputs.len());
-            let active = ACTIVE_ANIM_BUF.load(Ordering::Acquire);
-            assert_eq!(ANIM_BUFS[active].count, 1);
-            assert_eq!(ANIM_BUFS[active].entries[0].animator_ptr, anim_ptr);
-            assert_eq!(ANIM_BUFS[active].entries[0].graph_ptr, expected_graph);
+            ANIM_TABLE.read(|entries| {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].animator_ptr, anim_ptr);
+                assert_eq!(entries[0].graph_ptr, expected_graph);
+            });
+            clear_player_anim_entry(0x200000);
+            ANIM_TABLE.read(|entries| assert!(entries.is_empty()));
             clear_anim_table();
         }
 

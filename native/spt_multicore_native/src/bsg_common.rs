@@ -1,5 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::il2cpp_ptr::{MovementContextPtr, PlayerPtr, is_plausible_user_addr};
+use crate::sync_primitives::DoubleBuffer;
 use crate::win32::{qpc_freq, qpc_now};
 
 // ==================== Verified Common IL2CPP Field Offsets (EFT 1.3.5.1.48982) ====================
@@ -75,7 +77,7 @@ pub struct Plane {
 
 const _: () = assert!(core::mem::size_of::<Plane>() == 16);
 
-// ==================== Shared Runtime Context ====================
+// ==================== Shared Runtime Context (ZERO static mut!) ====================
 pub static MAIN_PLAYER_PTR: AtomicUsize = AtomicUsize::new(0);
 pub static MAIN_PLAYER_CC_PTR: AtomicUsize = AtomicUsize::new(0);
 pub static IN_RAID: AtomicBool = AtomicBool::new(false);
@@ -85,9 +87,7 @@ pub static QPC_TICKS_PER_US: AtomicI64 = AtomicI64::new(10);
 
 // Non-T0 AI player pointer table synced once per frame from BodyLodController (for zero-bridge WeaponOverlapping!)
 pub const MAX_NON_T0_PLAYERS: usize = 128;
-static mut NON_T0_BUFS: [[usize; MAX_NON_T0_PLAYERS]; 2] = [[0; MAX_NON_T0_PLAYERS]; 2];
-static mut NON_T0_COUNTS: [usize; 2] = [0, 0];
-static ACTIVE_NON_T0_BUF: AtomicUsize = AtomicUsize::new(0);
+static NON_T0_TABLE: DoubleBuffer<usize, MAX_NON_T0_PLAYERS> = DoubleBuffer::new(0);
 
 // Multi-human player exemption table (for Fika-Headless & Fika Coop teammates, up to 16 humans).
 // CRITICAL: Human players in EFT also have non-null `Player.AIData` (`IsAI == false`), so single-slot
@@ -102,10 +102,8 @@ pub struct HumanEntityInput {
 impl HumanEntityInput {
     pub const EMPTY: Self = Self { player_ptr: 0, cc_ptr: 0 };
 }
-static mut HUMAN_BUFS: [[HumanEntityInput; MAX_HUMAN_PLAYERS]; 2] =
-    [[HumanEntityInput::EMPTY; MAX_HUMAN_PLAYERS]; 2];
-static mut HUMAN_COUNTS: [usize; 2] = [0, 0];
-static ACTIVE_HUMAN_BUF: AtomicUsize = AtomicUsize::new(0);
+static HUMAN_TABLE: DoubleBuffer<HumanEntityInput, MAX_HUMAN_PLAYERS> =
+    DoubleBuffer::new(HumanEntityInput::EMPTY);
 
 // v2.1: T2/T3 far/offscreen non-combat AI entity table (Player*, SimpleCC*, Physical*) synced once/frame
 #[repr(C)]
@@ -118,10 +116,8 @@ pub struct T23EntityInput {
 impl T23EntityInput {
     pub const EMPTY: Self = Self { player_ptr: 0, cc_ptr: 0, physical_ptr: 0 };
 }
-static mut T23_BUFS: [[T23EntityInput; MAX_NON_T0_PLAYERS]; 2] =
-    [[T23EntityInput::EMPTY; MAX_NON_T0_PLAYERS]; 2];
-static mut T23_COUNTS: [usize; 2] = [0, 0];
-static ACTIVE_T23_BUF: AtomicUsize = AtomicUsize::new(0);
+static T23_TABLE: DoubleBuffer<T23EntityInput, MAX_NON_T0_PLAYERS> =
+    DoubleBuffer::new(T23EntityInput::EMPTY);
 
 // v2.5.1: Zero-bridge per-frame VisualPass / PropUpdate skip table (eliminates C# Harmony ReversePInvoke!)
 pub const SKIP_FLAG_VISUAL: u8 = 1 << 0;
@@ -137,10 +133,8 @@ pub struct VisualPropSkipInput {
 impl VisualPropSkipInput {
     pub const EMPTY: Self = Self { player_ptr: 0, skip_flags: 0, _pad: [0; 7] };
 }
-static mut VISUAL_PROP_BUFS: [[VisualPropSkipInput; MAX_NON_T0_PLAYERS]; 2] =
-    [[VisualPropSkipInput::EMPTY; MAX_NON_T0_PLAYERS]; 2];
-static mut VISUAL_PROP_COUNTS: [usize; 2] = [0, 0];
-static ACTIVE_VISUAL_PROP_BUF: AtomicUsize = AtomicUsize::new(0);
+static VISUAL_PROP_TABLE: DoubleBuffer<VisualPropSkipInput, MAX_NON_T0_PLAYERS> =
+    DoubleBuffer::new(VisualPropSkipInput::EMPTY);
 
 // Persistent managed NavMeshPath* provided by C# (for zero-allocation BotPathFinderCorePoints.FindPath)
 pub static SHARED_NAVMESH_PATH_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -184,267 +178,184 @@ pub fn ptr_slot(p: usize, mask: usize) -> usize {
 /// `IsYourPlayer`, AND the synced multi-human table before accepting `Player.AIData != null`.
 #[inline(always)]
 pub unsafe fn is_ai_player(player: usize) -> bool {
-    if player < 0x10000 || player == MAIN_PLAYER_PTR.load(Ordering::Relaxed) || is_human_player(player) {
+    let Some(p) = PlayerPtr::from_addr(player) else {
+        return false;
+    };
+    if player == MAIN_PLAYER_PTR.load(Ordering::Relaxed) || is_human_player(player) {
         return false;
     }
     unsafe {
-        if *((player + PLAYER_OFF_IS_YOUR_PLAYER) as *const u8) != 0 {
+        if p.is_your_player() {
             return false;
         }
-        *((player + PLAYER_OFF_AI_DATA) as *const usize) >= 0x10000
+        is_plausible_user_addr(p.ai_data_addr())
     }
 }
 
 pub unsafe fn sync_human_players(entries: *const HumanEntityInput, count: usize) {
-    let next = ACTIVE_HUMAN_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_HUMAN_PLAYERS);
-    unsafe {
-        let dst = &mut HUMAN_BUFS[next];
-        let mut n = 0usize;
-        if !entries.is_null() {
-            for i in 0..clamped {
-                let e = *entries.add(i);
-                if e.player_ptr >= 0x10000 || e.cc_ptr >= 0x10000 {
-                    dst[n] = e;
-                    n += 1;
-                }
-            }
-        }
-        HUMAN_COUNTS[next] = n;
+    if entries.is_null() || count == 0 {
+        HUMAN_TABLE.clear();
+        return;
     }
-    ACTIVE_HUMAN_BUF.store(next, Ordering::Release);
+    let clamped = count.min(MAX_HUMAN_PLAYERS);
+    let slice = unsafe { core::slice::from_raw_parts(entries, clamped) };
+    HUMAN_TABLE.publish(
+        slice
+            .iter()
+            .copied()
+            .filter(|e| is_plausible_user_addr(e.player_ptr) || is_plausible_user_addr(e.cc_ptr)),
+    );
 }
 
 pub fn clear_human_players() {
-    unsafe { sync_human_players(core::ptr::null(), 0) };
+    HUMAN_TABLE.clear();
 }
 
 #[inline(always)]
 pub fn is_human_player(player: usize) -> bool {
-    if player < 0x10000 {
+    if !is_plausible_user_addr(player) {
         return false;
     }
-    let idx = ACTIVE_HUMAN_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = HUMAN_COUNTS[idx];
-        let buf = &HUMAN_BUFS[idx];
-        for i in 0..count {
-            if buf[i].player_ptr == player {
-                return true;
-            }
-        }
-    }
-    false
+    HUMAN_TABLE.read(|slice| slice.iter().any(|e| e.player_ptr == player))
 }
 
 #[inline(always)]
 pub fn is_human_cc(cc: usize) -> bool {
-    if cc < 0x10000 {
+    if !is_plausible_user_addr(cc) {
         return false;
     }
-    let idx = ACTIVE_HUMAN_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = HUMAN_COUNTS[idx];
-        let buf = &HUMAN_BUFS[idx];
-        for i in 0..count {
-            if buf[i].cc_ptr == cc {
-                return true;
-            }
-        }
-    }
-    false
+    HUMAN_TABLE.read(|slice| slice.iter().any(|e| e.cc_ptr == cc))
 }
 
 /// Triple-verified SPT AI MovementContext guard.
 #[inline(always)]
 pub unsafe fn is_ai_mc(mc: *const u8) -> bool {
-    if (mc as usize) < 0x10000 {
+    let Some(mc_ptr) = MovementContextPtr::from_addr(mc as usize) else {
         return false;
-    }
+    };
     unsafe {
-        let player = *(mc.add(MC_OFF_PLAYER) as *const usize);
-        is_ai_player(player)
+        match mc_ptr.player() {
+            Some(p) => is_ai_player(p.addr()),
+            None => false,
+        }
     }
 }
 
 pub unsafe fn sync_non_t0_players(ptrs: *const usize, count: usize) {
-    let next = ACTIVE_NON_T0_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_NON_T0_PLAYERS);
-    unsafe {
-        let dst = &mut NON_T0_BUFS[next];
-        let mut n = 0usize;
-        if !ptrs.is_null() {
-            for i in 0..clamped {
-                let p = *ptrs.add(i);
-                if p >= 0x10000 {
-                    dst[n] = p;
-                    n += 1;
-                }
-            }
-        }
-        NON_T0_COUNTS[next] = n;
+    if ptrs.is_null() || count == 0 {
+        NON_T0_TABLE.clear();
+        return;
     }
-    ACTIVE_NON_T0_BUF.store(next, Ordering::Release);
+    let clamped = count.min(MAX_NON_T0_PLAYERS);
+    let slice = unsafe { core::slice::from_raw_parts(ptrs, clamped) };
+    NON_T0_TABLE.publish(slice.iter().copied().filter(|&p| is_plausible_user_addr(p)));
 }
 
 #[inline(always)]
 pub fn is_player_non_t0(player: usize) -> bool {
-    if player < 0x10000 || is_human_player(player) {
+    if !is_plausible_user_addr(player) || is_human_player(player) {
         return false;
     }
-    let idx = ACTIVE_NON_T0_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = NON_T0_COUNTS[idx];
-        let buf = &NON_T0_BUFS[idx];
-        for i in 0..count {
-            if buf[i] == player {
-                return true;
-            }
-        }
-    }
-    false
+    NON_T0_TABLE.read(|slice| slice.iter().any(|&p| p == player))
 }
 
 pub fn clear_non_t0_players() {
-    unsafe { sync_non_t0_players(core::ptr::null(), 0) };
+    NON_T0_TABLE.clear();
 }
 
 pub unsafe fn sync_t23_entities(entries: *const T23EntityInput, count: usize) {
-    let next = ACTIVE_T23_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_NON_T0_PLAYERS);
-    unsafe {
-        let dst = &mut T23_BUFS[next];
-        let mut n = 0usize;
-        if !entries.is_null() {
-            for i in 0..clamped {
-                let e = *entries.add(i);
-                if e.player_ptr >= 0x10000 {
-                    dst[n] = e;
-                    n += 1;
-                }
-            }
-        }
-        T23_COUNTS[next] = n;
+    if entries.is_null() || count == 0 {
+        T23_TABLE.clear();
+        return;
     }
-    ACTIVE_T23_BUF.store(next, Ordering::Release);
+    let clamped = count.min(MAX_NON_T0_PLAYERS);
+    let slice = unsafe { core::slice::from_raw_parts(entries, clamped) };
+    T23_TABLE.publish(
+        slice
+            .iter()
+            .copied()
+            .filter(|e| is_plausible_user_addr(e.player_ptr)),
+    );
 }
 
 pub fn clear_t23_entities() {
-    unsafe { sync_t23_entities(core::ptr::null(), 0) };
+    T23_TABLE.clear();
 }
 
 #[inline(always)]
 pub fn is_player_t23(player: usize) -> bool {
-    if player < 0x10000 || is_human_player(player) {
+    if !is_plausible_user_addr(player) || is_human_player(player) {
         return false;
     }
-    let idx = ACTIVE_T23_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = T23_COUNTS[idx];
-        let buf = &T23_BUFS[idx];
-        for i in 0..count {
-            if buf[i].player_ptr == player {
-                return true;
-            }
-        }
-    }
-    false
+    T23_TABLE.read(|slice| slice.iter().any(|e| e.player_ptr == player))
 }
 
 #[inline(always)]
 pub fn is_cc_t23(cc: usize) -> bool {
-    if cc < 0x10000 || cc == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) || is_human_cc(cc) {
+    if !is_plausible_user_addr(cc) || cc == MAIN_PLAYER_CC_PTR.load(Ordering::Relaxed) || is_human_cc(cc) {
         return false;
     }
-    let idx = ACTIVE_T23_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = T23_COUNTS[idx];
-        let buf = &T23_BUFS[idx];
-        for i in 0..count {
-            if buf[i].cc_ptr == cc {
-                return true;
-            }
-        }
-    }
-    false
+    T23_TABLE.read(|slice| slice.iter().any(|e| e.cc_ptr == cc))
 }
 
 #[inline(always)]
 pub fn is_physical_t23(phys: usize) -> bool {
-    if phys < 0x10000 {
+    if !is_plausible_user_addr(phys) {
         return false;
     }
-    let idx = ACTIVE_T23_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = T23_COUNTS[idx];
-        let buf = &T23_BUFS[idx];
-        for i in 0..count {
-            if buf[i].physical_ptr == phys {
-                return true;
-            }
-        }
-    }
-    false
+    T23_TABLE.read(|slice| slice.iter().any(|e| e.physical_ptr == phys))
 }
 
 pub unsafe fn sync_visual_prop_skips(entries: *const VisualPropSkipInput, count: usize) {
-    let next = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_NON_T0_PLAYERS);
-    unsafe {
-        let dst = &mut VISUAL_PROP_BUFS[next];
-        let mut n = 0usize;
-        if !entries.is_null() {
-            for i in 0..clamped {
-                let e = *entries.add(i);
-                if e.player_ptr >= 0x10000 && e.skip_flags != 0 {
-                    dst[n] = e;
-                    n += 1;
-                }
-            }
-        }
-        VISUAL_PROP_COUNTS[next] = n;
+    if entries.is_null() || count == 0 {
+        VISUAL_PROP_TABLE.clear();
+        return;
     }
-    ACTIVE_VISUAL_PROP_BUF.store(next, Ordering::Release);
+    let clamped = count.min(MAX_NON_T0_PLAYERS);
+    let slice = unsafe { core::slice::from_raw_parts(entries, clamped) };
+    VISUAL_PROP_TABLE.publish(
+        slice
+            .iter()
+            .copied()
+            .filter(|e| is_plausible_user_addr(e.player_ptr) && e.skip_flags != 0),
+    );
 }
 
 pub fn clear_visual_prop_skips() {
-    unsafe { sync_visual_prop_skips(core::ptr::null(), 0) };
+    VISUAL_PROP_TABLE.clear();
 }
 
 /// 0-frame hit/death wakeup: clears a player's skip flags in-place on Main Thread before LateUpdate runs.
 pub fn clear_player_visual_prop_skip(player: usize) {
-    if player < 0x10000 {
+    if !is_plausible_user_addr(player) {
         return;
     }
-    let idx = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire);
+    // SAFETY: Called exclusively from Main Thread wakeup path.
     unsafe {
-        let count = VISUAL_PROP_COUNTS[idx];
-        let buf = &mut VISUAL_PROP_BUFS[idx];
-        for i in 0..count {
-            if buf[i].player_ptr == player {
-                buf[i].skip_flags = 0;
-                break;
+        VISUAL_PROP_TABLE.mutate_active_in_place(|slice| {
+            for e in slice.iter_mut() {
+                if e.player_ptr == player {
+                    e.skip_flags = 0;
+                    break;
+                }
             }
-        }
+        });
     }
 }
 
 #[inline(always)]
 pub fn get_player_visual_prop_skip_flags(player: usize) -> u8 {
-    if player < 0x10000 || is_human_player(player) {
+    if !is_plausible_user_addr(player) || is_human_player(player) {
         return 0;
     }
-    let idx = ACTIVE_VISUAL_PROP_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = VISUAL_PROP_COUNTS[idx];
-        let buf = &VISUAL_PROP_BUFS[idx];
-        for i in 0..count {
-            if buf[i].player_ptr == player {
-                return buf[i].skip_flags;
+    VISUAL_PROP_TABLE.read(|slice| {
+        for e in slice {
+            if e.player_ptr == player {
+                return e.skip_flags;
             }
         }
-    }
-    0
+        0
+    })
 }
 
 #[cfg(test)]

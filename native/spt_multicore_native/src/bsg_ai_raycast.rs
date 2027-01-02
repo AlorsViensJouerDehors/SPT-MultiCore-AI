@@ -1,7 +1,9 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::bsg_common::{FRAME_INDEX, IN_RAID, Ray, RaycastHit, Vec3};
 use crate::hook::{AtomicCodePatch, RelaySlab, StubBuilder};
+use crate::sync_primitives::MainThreadCell;
 
 // ==================== Verified GameAssembly.dll AI Raycast Call-Sites (EFT 1.3.5.1.48982) ====================
 // All 5 call sites are exact 5-byte `E8 rel32` direct calls verified byte-for-byte from GameAssembly.dll:
@@ -31,7 +33,7 @@ const SIG_SITE_CHECKSHOT_HIDE: [u8; 5] = [0xE8, 0xFD, 0xDE, 0xA7, 0x03];
 const SIG_SITE_VISION_DOCAST: [u8; 5] = [0xE8, 0x17, 0xE1, 0xB1, 0x03];
 const SIG_SITE_VISION_CANSHOOT: [u8; 5] = [0xE8, 0xD1, 0xBE, 0xB1, 0x03];
 
-// ==================== Feature Gate & Telemetry ====================
+// ==================== Feature Gate & Telemetry (ZERO static mut!) ====================
 pub static ENABLE_V32_RAY_CACHE: AtomicBool = AtomicBool::new(false);
 pub static STAT_V32_RAY_VISION_HITS: AtomicU64 = AtomicU64::new(0);
 pub static STAT_V32_RAY_COVER_HITS: AtomicU64 = AtomicU64::new(0);
@@ -75,7 +77,7 @@ const _: () = assert!(core::mem::size_of::<BatchRayResult>() == 88);
 // ==================== Main-Thread-Owned Spatial Ray Cache & Pending Batch Queue ====================
 // All 5 hooked call sites, `drain_pending_rays`, and `publish_batch_results` execute exclusively on
 // the Unity Main Thread (JobWorkers only read/write Unity NativeArrays while jobs are in flight),
-// so the cache requires ZERO locks and ZERO per-probe atomics!
+// so MainThreadCell gives zero-lock, zero-overhead access with zero `static mut`.
 
 const RAY_CACHE_SLOTS: usize = 2048; // Power of 2; 2-way set-associative (~180 KB, L2-resident)
 const RAY_CACHE_MASK: usize = RAY_CACHE_SLOTS - 1;
@@ -126,21 +128,141 @@ impl RayCacheEntry {
     };
 }
 
-static mut RAY_CACHE: [RayCacheEntry; RAY_CACHE_SLOTS] = [RayCacheEntry::EMPTY; RAY_CACHE_SLOTS];
-static mut PENDING_RAYS: [PendingRay; MAX_PENDING_RAYS] = [PendingRay::EMPTY; MAX_PENDING_RAYS];
-static mut PENDING_HASHES: [u64; MAX_PENDING_RAYS] = [0u64; MAX_PENDING_RAYS];
-static mut PENDING_COUNT: usize = 0;
+struct RayCacheState {
+    cache: [RayCacheEntry; RAY_CACHE_SLOTS],
+    pending_rays: [PendingRay; MAX_PENDING_RAYS],
+    pending_hashes: [u64; MAX_PENDING_RAYS],
+    pending_count: usize,
+}
 
-// ==================== Hook State ====================
-static mut FN_PHYSICS_RAYCAST4: usize = 0;
-static mut FN_PHYSICS_LINECAST5: usize = 0;
-static mut FN_RAYCAST_HIT_GET_COLLIDER: usize = 0;
+impl RayCacheState {
+    const fn new() -> Self {
+        Self {
+            cache: [RayCacheEntry::EMPTY; RAY_CACHE_SLOTS],
+            pending_rays: [PendingRay::EMPTY; MAX_PENDING_RAYS],
+            pending_hashes: [0u64; MAX_PENDING_RAYS],
+            pending_count: 0,
+        }
+    }
 
-static mut PATCH_CANSHOOT_FWD: AtomicCodePatch = AtomicCodePatch::empty();
-static mut PATCH_CANSHOOT_REV: AtomicCodePatch = AtomicCodePatch::empty();
-static mut PATCH_CHECKSHOT_HIDE: AtomicCodePatch = AtomicCodePatch::empty();
-static mut PATCH_VISION_DOCAST: AtomicCodePatch = AtomicCodePatch::empty();
-static mut PATCH_VISION_CANSHOOT: AtomicCodePatch = AtomicCodePatch::empty();
+    #[inline]
+    fn probe(
+        &self,
+        hash: u64,
+        from: Vec3,
+        to: Vec3,
+        layer_mask: i32,
+        query_trigger: i32,
+        cur_frame: u64,
+        max_age: u64,
+        tol_from_sq: f32,
+        tol_to_sq: f32,
+    ) -> Option<(RayCacheEntry, u64)> {
+        let s0 = (hash as usize) & RAY_CACHE_MASK;
+        let s1 = s0 ^ 1;
+        for &idx in &[s0, s1] {
+            let e = self.cache[idx];
+            if e.key_hash == hash
+                && e.layer_mask == layer_mask
+                && e.query_trigger == query_trigger
+                && cur_frame >= e.frame_id
+            {
+                let age = cur_frame - e.frame_id;
+                if age <= max_age
+                    && from.dist_sq(e.from) <= tol_from_sq
+                    && to.dist_sq(e.to) <= tol_to_sq
+                {
+                    return Some((e, age));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        hash: u64,
+        from: Vec3,
+        to: Vec3,
+        layer_mask: i32,
+        query_trigger: i32,
+        cur_frame: u64,
+        has_hit: u8,
+        hit: RaycastHit,
+    ) {
+        let s0 = (hash as usize) & RAY_CACHE_MASK;
+        let s1 = s0 ^ 1;
+        let e0 = &self.cache[s0];
+        let e1 = &self.cache[s1];
+        let dst = if e0.key_hash == hash || e0.key_hash == 0 {
+            s0
+        } else if e1.key_hash == hash || e1.key_hash == 0 {
+            s1
+        } else if e0.frame_id <= e1.frame_id {
+            s0
+        } else {
+            s1
+        };
+
+        self.cache[dst] = RayCacheEntry {
+            key_hash: hash,
+            frame_id: cur_frame,
+            from,
+            to,
+            layer_mask,
+            query_trigger,
+            has_hit,
+            _pad: [0; 3],
+            hit,
+        };
+    }
+
+    #[inline]
+    fn enqueue_pending(&mut self, from: Vec3, to: Vec3, layer_mask: i32, query_trigger: i32, hash: u64) {
+        let n = self.pending_count;
+        if n >= MAX_PENDING_RAYS {
+            return;
+        }
+        let scan_start = n.saturating_sub(32);
+        for i in scan_start..n {
+            if self.pending_hashes[i] == hash {
+                return;
+            }
+        }
+        self.pending_hashes[n] = hash;
+        self.pending_rays[n] = PendingRay {
+            from,
+            to,
+            layer_mask,
+            query_trigger,
+        };
+        self.pending_count = n + 1;
+    }
+
+    fn reset(&mut self) {
+        for e in &mut self.cache {
+            e.key_hash = 0;
+            e.frame_id = 0;
+        }
+        self.pending_count = 0;
+    }
+}
+
+static RAY_STATE: MainThreadCell<RayCacheState> = MainThreadCell::new(RayCacheState::new());
+
+// ==================== Hook State (ZERO static mut!) ====================
+static FN_PHYSICS_RAYCAST4: AtomicUsize = AtomicUsize::new(0);
+static FN_PHYSICS_LINECAST5: AtomicUsize = AtomicUsize::new(0);
+static FN_RAYCAST_HIT_GET_COLLIDER: AtomicUsize = AtomicUsize::new(0);
+
+static CALL_SITE_PATCHES: Mutex<[AtomicCodePatch; 5]> = Mutex::new([
+    AtomicCodePatch::empty(),
+    AtomicCodePatch::empty(),
+    AtomicCodePatch::empty(),
+    AtomicCodePatch::empty(),
+    AtomicCodePatch::empty(),
+]);
 
 type PhysicsRaycast4Fn = unsafe extern "C" fn(
     ray: *const Ray,
@@ -161,7 +283,7 @@ type PhysicsLinecast5Fn = unsafe extern "C" fn(
 
 type RaycastHitGetColliderFn = unsafe extern "C" fn(hit: *const RaycastHit, method: *const u8) -> *mut u8;
 
-// ==================== Spatial Hash & Cache Operations ====================
+// ==================== Spatial Hash ====================
 
 #[inline(always)]
 fn quantize_half_m(v: f32) -> i32 {
@@ -193,118 +315,22 @@ fn compute_segment_hash(from: Vec3, to: Vec3, layer_mask: i32, query_trigger: i3
     if h == 0 { 1 } else { h }
 }
 
-#[inline]
-unsafe fn probe_cache(
-    hash: u64,
-    from: Vec3,
-    to: Vec3,
-    layer_mask: i32,
-    query_trigger: i32,
-    cur_frame: u64,
-    max_age: u64,
-    tol_from_sq: f32,
-    tol_to_sq: f32,
-) -> Option<(RayCacheEntry, u64)> {
-    let s0 = (hash as usize) & RAY_CACHE_MASK;
-    let s1 = s0 ^ 1;
-    for &idx in &[s0, s1] {
-        let e = unsafe { RAY_CACHE[idx] };
-        if e.key_hash == hash
-            && e.layer_mask == layer_mask
-            && e.query_trigger == query_trigger
-            && cur_frame >= e.frame_id
-        {
-            let age = cur_frame - e.frame_id;
-            if age <= max_age
-                && from.dist_sq(e.from) <= tol_from_sq
-                && to.dist_sq(e.to) <= tol_to_sq
-            {
-                return Some((e, age));
-            }
-        }
-    }
-    None
-}
-
-#[inline]
-unsafe fn insert_cache(
-    hash: u64,
-    from: Vec3,
-    to: Vec3,
-    layer_mask: i32,
-    query_trigger: i32,
-    cur_frame: u64,
-    has_hit: u8,
-    hit: RaycastHit,
-) {
-    let s0 = (hash as usize) & RAY_CACHE_MASK;
-    let s1 = s0 ^ 1;
-    unsafe {
-        let e0 = &RAY_CACHE[s0];
-        let e1 = &RAY_CACHE[s1];
-        let dst = if e0.key_hash == hash || e0.key_hash == 0 {
-            s0
-        } else if e1.key_hash == hash || e1.key_hash == 0 {
-            s1
-        } else if e0.frame_id <= e1.frame_id {
-            s0
-        } else {
-            s1
-        };
-
-        RAY_CACHE[dst] = RayCacheEntry {
-            key_hash: hash,
-            frame_id: cur_frame,
-            from,
-            to,
-            layer_mask,
-            query_trigger,
-            has_hit,
-            _pad: [0; 3],
-            hit,
-        };
-    }
-}
-
-#[inline]
-unsafe fn enqueue_pending_ray(from: Vec3, to: Vec3, layer_mask: i32, query_trigger: i32, hash: u64) {
-    unsafe {
-        let n = PENDING_COUNT;
-        if n >= MAX_PENDING_RAYS {
-            return;
-        }
-        // Lightweight dedup so multiple checks on the same segment don't duplicate 8-core JobWorker slots
-        let scan_start = n.saturating_sub(32);
-        for i in scan_start..n {
-            if PENDING_HASHES[i] == hash {
-                return;
-            }
-        }
-        PENDING_HASHES[n] = hash;
-        PENDING_RAYS[n] = PendingRay {
-            from,
-            to,
-            layer_mask,
-            query_trigger,
-        };
-        PENDING_COUNT = n + 1;
-    }
-}
-
 // ==================== Public FFI Bridge for C# 8-Core AsyncBatchRaycastPool ====================
 
 pub unsafe fn drain_pending_rays(out: *mut PendingRay, max_count: usize) -> usize {
-    if out.is_null() || max_count == 0 {
-        unsafe { PENDING_COUNT = 0 };
-        return 0;
-    }
     unsafe {
-        let n = PENDING_COUNT.min(max_count);
-        if n > 0 {
-            core::ptr::copy_nonoverlapping(PENDING_RAYS.as_ptr(), out, n);
-        }
-        PENDING_COUNT = 0;
-        n
+        RAY_STATE.with_mut(|st| {
+            if out.is_null() || max_count == 0 {
+                st.pending_count = 0;
+                return 0;
+            }
+            let n = st.pending_count.min(max_count);
+            if n > 0 {
+                core::ptr::copy_nonoverlapping(st.pending_rays.as_ptr(), out, n);
+            }
+            st.pending_count = 0;
+            n
+        })
     }
 }
 
@@ -314,32 +340,34 @@ pub unsafe fn publish_batch_results(results: *const BatchRayResult, count: usize
     }
     let cur_frame = FRAME_INDEX.load(Ordering::Relaxed);
     let clamped = count.min(MAX_PENDING_RAYS * 2);
+    let slice = unsafe { core::slice::from_raw_parts(results, clamped) };
     let mut published = 0u64;
     unsafe {
-        for i in 0..clamped {
-            let r = *results.add(i);
-            if !r.from.x.is_finite()
-                || !r.from.y.is_finite()
-                || !r.from.z.is_finite()
-                || !r.to.x.is_finite()
-                || !r.to.y.is_finite()
-                || !r.to.z.is_finite()
-            {
-                continue;
+        RAY_STATE.with_mut(|st| {
+            for r in slice {
+                if !r.from.x.is_finite()
+                    || !r.from.y.is_finite()
+                    || !r.from.z.is_finite()
+                    || !r.to.x.is_finite()
+                    || !r.to.y.is_finite()
+                    || !r.to.z.is_finite()
+                {
+                    continue;
+                }
+                let hash = compute_segment_hash(r.from, r.to, r.layer_mask, r.query_trigger);
+                st.insert(
+                    hash,
+                    r.from,
+                    r.to,
+                    r.layer_mask,
+                    r.query_trigger,
+                    cur_frame,
+                    r.has_hit,
+                    r.hit,
+                );
+                published += 1;
             }
-            let hash = compute_segment_hash(r.from, r.to, r.layer_mask, r.query_trigger);
-            insert_cache(
-                hash,
-                r.from,
-                r.to,
-                r.layer_mask,
-                r.query_trigger,
-                cur_frame,
-                r.has_hit,
-                r.hit,
-            );
-            published += 1;
-        }
+        });
     }
     if published > 0 {
         STAT_V32_RAY_BATCH_PUBLISHED.fetch_add(published, Ordering::Relaxed);
@@ -348,11 +376,7 @@ pub unsafe fn publish_batch_results(results: *const BatchRayResult, count: usize
 
 pub fn reset_caches() {
     unsafe {
-        for e in &mut RAY_CACHE {
-            e.key_hash = 0;
-            e.frame_id = 0;
-        }
-        PENDING_COUNT = 0;
+        RAY_STATE.with_mut(|st| st.reset());
     }
 }
 
@@ -365,7 +389,8 @@ unsafe extern "C" fn detour_cover_raycast4(
     layer_mask: i32,
     method: *const u8,
 ) -> u8 {
-    let orig: PhysicsRaycast4Fn = unsafe { core::mem::transmute(FN_PHYSICS_RAYCAST4) };
+    let orig: PhysicsRaycast4Fn =
+        unsafe { core::mem::transmute(FN_PHYSICS_RAYCAST4.load(Ordering::Acquire)) };
 
     if !ENABLE_V32_RAY_CACHE.load(Ordering::Relaxed)
         || !IN_RAID.load(Ordering::Relaxed)
@@ -405,44 +430,58 @@ unsafe extern "C" fn detour_cover_raycast4(
     let cur_frame = FRAME_INDEX.load(Ordering::Relaxed);
     let hash = compute_segment_hash(from, to, layer_mask, 0);
 
-    unsafe {
-        if let Some((entry, age)) = probe_cache(
-            hash,
-            from,
-            to,
-            layer_mask,
-            0,
-            cur_frame,
-            COVER_MAX_AGE_FRAMES,
-            COVER_TOL_SQ,
-            COVER_TOL_SQ,
-        ) {
-            if !out_hit.is_null() {
+    let hit_opt = unsafe {
+        RAY_STATE.with_mut(|st| {
+            if let Some((entry, age)) = st.probe(
+                hash,
+                from,
+                to,
+                layer_mask,
+                0,
+                cur_frame,
+                COVER_MAX_AGE_FRAMES,
+                COVER_TOL_SQ,
+                COVER_TOL_SQ,
+            ) {
+                if age >= 2 {
+                    st.enqueue_pending(from, to, layer_mask, 0, hash);
+                }
+                Some(entry)
+            } else {
+                st.enqueue_pending(from, to, layer_mask, 0, hash);
+                None
+            }
+        })
+    };
+
+    if let Some(entry) = hit_opt {
+        if !out_hit.is_null() {
+            unsafe {
                 *out_hit = if entry.has_hit != 0 {
                     entry.hit
                 } else {
                     RayCacheEntry::EMPTY.hit
                 };
             }
-            if age >= 2 {
-                enqueue_pending_ray(from, to, layer_mask, 0, hash);
-            }
-            STAT_V32_RAY_COVER_HITS.fetch_add(1, Ordering::Relaxed);
-            return entry.has_hit;
         }
-
-        // Miss: enqueue for 8-core async pre-warm, execute sync immediately for 0-frame accuracy, and seed cache
-        STAT_V32_RAY_MISSES.fetch_add(1, Ordering::Relaxed);
-        enqueue_pending_ray(from, to, layer_mask, 0, hash);
-        let res = orig(ray, out_hit, max_distance, layer_mask, method);
-        let hit_val = if !out_hit.is_null() {
-            *out_hit
-        } else {
-            RayCacheEntry::EMPTY.hit
-        };
-        insert_cache(hash, from, to, layer_mask, 0, cur_frame, res, hit_val);
-        res
+        STAT_V32_RAY_COVER_HITS.fetch_add(1, Ordering::Relaxed);
+        return entry.has_hit;
     }
+
+    // Miss: run sync immediately for 0-frame accuracy, then seed cache
+    STAT_V32_RAY_MISSES.fetch_add(1, Ordering::Relaxed);
+    let res = unsafe { orig(ray, out_hit, max_distance, layer_mask, method) };
+    let hit_val = if !out_hit.is_null() {
+        unsafe { *out_hit }
+    } else {
+        RayCacheEntry::EMPTY.hit
+    };
+    unsafe {
+        RAY_STATE.with_mut(|st| {
+            st.insert(hash, from, to, layer_mask, 0, cur_frame, res, hit_val);
+        });
+    }
+    res
 }
 
 #[inline]
@@ -455,7 +494,8 @@ unsafe fn handle_vision_linecast5(
     method: *const u8,
     verify_collider_alive: bool,
 ) -> u8 {
-    let orig: PhysicsLinecast5Fn = unsafe { core::mem::transmute(FN_PHYSICS_LINECAST5) };
+    let orig: PhysicsLinecast5Fn =
+        unsafe { core::mem::transmute(FN_PHYSICS_LINECAST5.load(Ordering::Acquire)) };
 
     if !ENABLE_V32_RAY_CACHE.load(Ordering::Relaxed)
         || !IN_RAID.load(Ordering::Relaxed)
@@ -475,57 +515,74 @@ unsafe fn handle_vision_linecast5(
     let cur_frame = FRAME_INDEX.load(Ordering::Relaxed);
     let hash = compute_segment_hash(from, to, layer_mask, query_trigger);
 
-    unsafe {
-        if let Some((entry, age)) = probe_cache(
-            hash,
-            from,
-            to,
-            layer_mask,
-            query_trigger,
-            cur_frame,
-            VISION_MAX_AGE_FRAMES,
-            VISION_TOL_FROM_SQ,
-            VISION_TOL_TO_SQ,
-        ) {
-            let mut valid = true;
-            if !out_hit.is_null() {
-                if entry.has_hit != 0 {
-                    *out_hit = entry.hit;
-                    // For DoCastAndCacheObstacles: verify cached hit Collider still exists (prevents NRE
-                    // if a destructible window/door disappeared during the 1-frame async window!).
-                    if verify_collider_alive && FN_RAYCAST_HIT_GET_COLLIDER != 0 {
-                        let get_col: RaycastHitGetColliderFn =
-                            core::mem::transmute(FN_RAYCAST_HIT_GET_COLLIDER);
-                        if get_col(out_hit, core::ptr::null()).is_null() {
-                            valid = false;
-                        }
-                    }
-                } else {
-                    *out_hit = RayCacheEntry::EMPTY.hit;
-                }
-            }
+    let cached = unsafe {
+        RAY_STATE.with_ref(|st| {
+            st.probe(
+                hash,
+                from,
+                to,
+                layer_mask,
+                query_trigger,
+                cur_frame,
+                VISION_MAX_AGE_FRAMES,
+                VISION_TOL_FROM_SQ,
+                VISION_TOL_TO_SQ,
+            )
+        })
+    };
 
-            if valid {
-                if age >= 1 {
-                    enqueue_pending_ray(from, to, layer_mask, query_trigger, hash);
+    if let Some((entry, age)) = cached {
+        let mut valid = true;
+        if !out_hit.is_null() {
+            if entry.has_hit != 0 {
+                unsafe { *out_hit = entry.hit };
+                // For DoCastAndCacheObstacles: verify cached hit Collider still exists (prevents NRE
+                // if a destructible window/door disappeared during the 1-frame async window!).
+                let get_col_addr = FN_RAYCAST_HIT_GET_COLLIDER.load(Ordering::Acquire);
+                if verify_collider_alive && get_col_addr != 0 {
+                    let get_col: RaycastHitGetColliderFn =
+                        unsafe { core::mem::transmute(get_col_addr) };
+                    if unsafe { get_col(out_hit, core::ptr::null()) }.is_null() {
+                        valid = false;
+                    }
                 }
-                STAT_V32_RAY_VISION_HITS.fetch_add(1, Ordering::Relaxed);
-                return entry.has_hit;
+            } else {
+                unsafe { *out_hit = RayCacheEntry::EMPTY.hit };
             }
         }
 
-        // Miss (or stale destroyed collider): enqueue for 8-core async batch, run sync now, seed cache
-        STAT_V32_RAY_MISSES.fetch_add(1, Ordering::Relaxed);
-        enqueue_pending_ray(from, to, layer_mask, query_trigger, hash);
-        let res = orig(start, end, out_hit, layer_mask, query_trigger, method);
-        let hit_val = if !out_hit.is_null() {
-            *out_hit
-        } else {
-            RayCacheEntry::EMPTY.hit
-        };
-        insert_cache(hash, from, to, layer_mask, query_trigger, cur_frame, res, hit_val);
-        res
+        if valid {
+            if age >= 1 {
+                unsafe {
+                    RAY_STATE.with_mut(|st| {
+                        st.enqueue_pending(from, to, layer_mask, query_trigger, hash);
+                    });
+                }
+            }
+            STAT_V32_RAY_VISION_HITS.fetch_add(1, Ordering::Relaxed);
+            return entry.has_hit;
+        }
     }
+
+    // Miss (or stale destroyed collider): enqueue for 8-core async batch, run sync now, seed cache
+    STAT_V32_RAY_MISSES.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        RAY_STATE.with_mut(|st| {
+            st.enqueue_pending(from, to, layer_mask, query_trigger, hash);
+        });
+    }
+    let res = unsafe { orig(start, end, out_hit, layer_mask, query_trigger, method) };
+    let hit_val = if !out_hit.is_null() {
+        unsafe { *out_hit }
+    } else {
+        RayCacheEntry::EMPTY.hit
+    };
+    unsafe {
+        RAY_STATE.with_mut(|st| {
+            st.insert(hash, from, to, layer_mask, query_trigger, cur_frame, res, hit_val);
+        });
+    }
+    res
 }
 
 unsafe extern "C" fn detour_vision_linecast5(
@@ -600,61 +657,46 @@ unsafe fn alloc_relay_thunk(slab: &RelaySlab, detour_addr: usize) -> Option<usiz
 /// Installs signature-verified call-site patches for bit 43 (`V3.2-RAY`).
 /// Patches start INACTIVE (vanilla bytes untouched) until `sync_ray_patches()` activates them in-raid.
 pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
-    unsafe {
-        FN_PHYSICS_RAYCAST4 = ga_base + RVA_PHYSICS_RAYCAST4;
-        FN_PHYSICS_LINECAST5 = ga_base + RVA_PHYSICS_LINECAST5;
-        FN_RAYCAST_HIT_GET_COLLIDER = ga_base + RVA_RAYCAST_HIT_GET_COLLIDER;
+    FN_PHYSICS_RAYCAST4.store(ga_base + RVA_PHYSICS_RAYCAST4, Ordering::Release);
+    FN_PHYSICS_LINECAST5.store(ga_base + RVA_PHYSICS_LINECAST5, Ordering::Release);
+    FN_RAYCAST_HIT_GET_COLLIDER.store(ga_base + RVA_RAYCAST_HIT_GET_COLLIDER, Ordering::Release);
+
+    let Some(relay_cover) =
+        (unsafe { alloc_relay_thunk(slab, detour_cover_raycast4 as *const () as usize) })
+    else {
+        return 0;
+    };
+    let Some(relay_vision) =
+        (unsafe { alloc_relay_thunk(slab, detour_vision_linecast5 as *const () as usize) })
+    else {
+        return 0;
+    };
+    let Some(relay_shoot) =
+        (unsafe { alloc_relay_thunk(slab, detour_shoot_linecast5 as *const () as usize) })
+    else {
+        return 0;
+    };
+
+    let sites: [(usize, &[u8; 5], usize); 5] = [
+        (ga_base + RVA_SITE_CANSHOOT_FWD, &SIG_SITE_CANSHOOT_FWD, relay_cover),
+        (ga_base + RVA_SITE_CANSHOOT_REV, &SIG_SITE_CANSHOOT_REV, relay_cover),
+        (ga_base + RVA_SITE_CHECKSHOT_HIDE, &SIG_SITE_CHECKSHOT_HIDE, relay_cover),
+        (ga_base + RVA_SITE_VISION_DOCAST, &SIG_SITE_VISION_DOCAST, relay_vision),
+        (ga_base + RVA_SITE_VISION_CANSHOOT, &SIG_SITE_VISION_CANSHOOT, relay_shoot),
+    ];
+
+    let mut verified = [AtomicCodePatch::empty(); 5];
+    for (i, &(addr, sig, relay)) in sites.iter().enumerate() {
+        let Some(p) = (unsafe { make_call_site_patch(addr, sig, relay) }) else {
+            return 0;
+        };
+        verified[i] = p;
     }
 
-    let relay_cover = match unsafe { alloc_relay_thunk(slab, detour_cover_raycast4 as *const () as usize) } {
-        Some(a) => a,
-        None => return 0,
-    };
-    let relay_vision = match unsafe { alloc_relay_thunk(slab, detour_vision_linecast5 as *const () as usize) } {
-        Some(a) => a,
-        None => return 0,
-    };
-    let relay_shoot = match unsafe { alloc_relay_thunk(slab, detour_shoot_linecast5 as *const () as usize) } {
-        Some(a) => a,
-        None => return 0,
-    };
-
-    let mut installed_any = 0u32;
-    unsafe {
-        if let Some(p) = make_call_site_patch(ga_base + RVA_SITE_CANSHOOT_FWD, &SIG_SITE_CANSHOOT_FWD, relay_cover) {
-            PATCH_CANSHOOT_FWD = p;
-            installed_any |= 1 << 0;
-        }
-        if let Some(p) = make_call_site_patch(ga_base + RVA_SITE_CANSHOOT_REV, &SIG_SITE_CANSHOOT_REV, relay_cover) {
-            PATCH_CANSHOOT_REV = p;
-            installed_any |= 1 << 1;
-        }
-        if let Some(p) = make_call_site_patch(ga_base + RVA_SITE_CHECKSHOT_HIDE, &SIG_SITE_CHECKSHOT_HIDE, relay_cover) {
-            PATCH_CHECKSHOT_HIDE = p;
-            installed_any |= 1 << 2;
-        }
-        if let Some(p) = make_call_site_patch(ga_base + RVA_SITE_VISION_DOCAST, &SIG_SITE_VISION_DOCAST, relay_vision) {
-            PATCH_VISION_DOCAST = p;
-            installed_any |= 1 << 3;
-        }
-        if let Some(p) = make_call_site_patch(ga_base + RVA_SITE_VISION_CANSHOOT, &SIG_SITE_VISION_CANSHOOT, relay_shoot) {
-            PATCH_VISION_CANSHOOT = p;
-            installed_any |= 1 << 4;
-        }
-    }
-
-    // Require all 5 call sites verified so telemetry & behavior stay 100% consistent;
-    // if partial verification occurred, clear all patch descriptors so sync_ray_patches() never activates a subset.
-    if installed_any == 0x1F {
+    if let Ok(mut guard) = CALL_SITE_PATCHES.lock() {
+        *guard = verified;
         1u64 << 43
     } else {
-        unsafe {
-            PATCH_CANSHOOT_FWD = AtomicCodePatch::empty();
-            PATCH_CANSHOOT_REV = AtomicCodePatch::empty();
-            PATCH_CHECKSHOT_HIDE = AtomicCodePatch::empty();
-            PATCH_VISION_DOCAST = AtomicCodePatch::empty();
-            PATCH_VISION_CANSHOOT = AtomicCodePatch::empty();
-        }
         0
     }
 }
@@ -663,12 +705,10 @@ pub unsafe fn install_all(ga_base: usize, slab: &RelaySlab) -> u64 {
 /// Outside raid or when toggled off in F12, original `E8 rel32` bytes are cleanly restored.
 pub unsafe fn sync_ray_patches() {
     let want = ENABLE_V32_RAY_CACHE.load(Ordering::SeqCst) && IN_RAID.load(Ordering::SeqCst);
-    unsafe {
-        let _ = PATCH_CANSHOOT_FWD.set_active(want);
-        let _ = PATCH_CANSHOOT_REV.set_active(want);
-        let _ = PATCH_CHECKSHOT_HIDE.set_active(want);
-        let _ = PATCH_VISION_DOCAST.set_active(want);
-        let _ = PATCH_VISION_CANSHOOT.set_active(want);
+    if let Ok(mut guard) = CALL_SITE_PATCHES.lock() {
+        for p in guard.iter_mut() {
+            let _ = unsafe { p.set_active(want) };
+        }
     }
 }
 
@@ -715,17 +755,19 @@ mod tests {
         let to_near = Vec3 { x: 45.40, y: 1.55, z: 20.10 };
         let h = compute_segment_hash(from_near, to_near, mask, trig);
         let found = unsafe {
-            probe_cache(
-                h,
-                from_near,
-                to_near,
-                mask,
-                trig,
-                101,
-                VISION_MAX_AGE_FRAMES,
-                VISION_TOL_FROM_SQ,
-                VISION_TOL_TO_SQ,
-            )
+            RAY_STATE.with_ref(|st| {
+                st.probe(
+                    h,
+                    from_near,
+                    to_near,
+                    mask,
+                    trig,
+                    101,
+                    VISION_MAX_AGE_FRAMES,
+                    VISION_TOL_FROM_SQ,
+                    VISION_TOL_TO_SQ,
+                )
+            })
         };
         assert!(found.is_some());
         let (entry, age) = found.unwrap();
@@ -737,39 +779,45 @@ mod tests {
         let to_far = Vec3 { x: 45.49, y: 1.55, z: 20.45 };
         let h_far = compute_segment_hash(from, to_far, mask, trig);
         assert!(unsafe {
-            probe_cache(
-                h_far,
-                from,
-                to_far,
-                mask,
-                trig,
-                101,
-                VISION_MAX_AGE_FRAMES,
-                VISION_TOL_FROM_SQ,
-                VISION_TOL_TO_SQ,
-            )
+            RAY_STATE.with_ref(|st| {
+                st.probe(
+                    h_far,
+                    from,
+                    to_far,
+                    mask,
+                    trig,
+                    101,
+                    VISION_MAX_AGE_FRAMES,
+                    VISION_TOL_FROM_SQ,
+                    VISION_TOL_TO_SQ,
+                )
+            })
         }.is_none());
 
         // 4) Stale frame (+3 > VISION_MAX_AGE_FRAMES=2) MUST miss!
         assert!(unsafe {
-            probe_cache(
-                h,
-                from,
-                to,
-                mask,
-                trig,
-                103,
-                VISION_MAX_AGE_FRAMES,
-                VISION_TOL_FROM_SQ,
-                VISION_TOL_TO_SQ,
-            )
+            RAY_STATE.with_ref(|st| {
+                st.probe(
+                    h,
+                    from,
+                    to,
+                    mask,
+                    trig,
+                    103,
+                    VISION_MAX_AGE_FRAMES,
+                    VISION_TOL_FROM_SQ,
+                    VISION_TOL_TO_SQ,
+                )
+            })
         }.is_none());
 
         // 5) Pending queue dedup + drain roundtrip
         let hp = compute_segment_hash(from, to, mask, trig);
         unsafe {
-            enqueue_pending_ray(from, to, mask, trig, hp);
-            enqueue_pending_ray(from, to, mask, trig, hp); // duplicate -> ignored
+            RAY_STATE.with_mut(|st| {
+                st.enqueue_pending(from, to, mask, trig, hp);
+                st.enqueue_pending(from, to, mask, trig, hp); // duplicate -> ignored
+            });
             let mut drained = [PendingRay::EMPTY; 8];
             let n = drain_pending_rays(drained.as_mut_ptr(), 8);
             assert_eq!(n, 1);

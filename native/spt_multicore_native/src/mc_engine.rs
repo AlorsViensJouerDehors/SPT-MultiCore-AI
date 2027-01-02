@@ -1,5 +1,6 @@
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crate::bsg_common::{
@@ -8,6 +9,7 @@ use crate::bsg_common::{
     is_human_player, now_qpc, qpc_ticks_per_us,
 };
 use crate::hook::RelaySlab;
+use crate::sync_primitives::{DoubleBuffer, MainThreadCell, SpscRing};
 
 // Note: `EFT.MovementContext.AnimatorStatesLateUpdate` (GA!0x0880320, 76B) is inlined into
 // `EFT.Player.LateUpdate` (GA!0x25B86E0 +0xB3: `cmp byte ptr [rcx+0x360], 0`).
@@ -102,7 +104,7 @@ pub struct StaticCoverPoint {
     pub conn_group: i32,
 }
 
-/// Hearing event pushed into lock-free ring (32B POD).
+/// Hearing event pushed into lock-free SPSC ring (32B POD).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct HearingEvent {
@@ -111,6 +113,16 @@ pub struct HearingEvent {
     pub time: f32,
     pub sound_type: u32,
     pub source_player_ptr: usize,
+}
+
+impl HearingEvent {
+    const EMPTY: Self = Self {
+        pos: Vec3::ZERO,
+        power: 0.0,
+        time: -100.0,
+        sound_type: 0,
+        source_player_ptr: 0,
+    };
 }
 
 /// Fixed 64B intent + precomputed spatial/kinematic output slot per bot (double-buffered, TTL-checked).
@@ -265,6 +277,8 @@ impl BotSnap {
     };
 }
 
+const MAX_ACTIVE_SOUNDS: usize = 16;
+
 struct WorldSnapBuf {
     frame_id: u64,
     epoch: u32,
@@ -272,8 +286,10 @@ struct WorldSnapBuf {
     dt: f32,
     entity_count: usize,
     bot_count: usize,
+    active_sound_count: usize,
     entities: [EntitySnap; MAX_MC_ENTITIES],
     bots: [BotSnap; MAX_MC_BOTS],
+    active_sounds: [HearingEvent; MAX_ACTIVE_SOUNDS],
 }
 
 impl WorldSnapBuf {
@@ -285,8 +301,10 @@ impl WorldSnapBuf {
             dt: 0.016,
             entity_count: 0,
             bot_count: 0,
+            active_sound_count: 0,
             entities: [EntitySnap::EMPTY; MAX_MC_ENTITIES],
             bots: [BotSnap::EMPTY; MAX_MC_BOTS],
+            active_sounds: [HearingEvent::EMPTY; MAX_ACTIVE_SOUNDS],
         }
     }
 }
@@ -311,13 +329,47 @@ impl IntentBuf {
     }
 }
 
-static mut SNAP_BUFS: [WorldSnapBuf; 2] = [WorldSnapBuf::new(), WorldSnapBuf::new()];
+/// Static BSS double-slot storage synchronized by `POOL_IN_FLIGHT` + `ACTIVE_*_BUF`.
+/// Eliminates `static mut` and allows disjoint raw-pointer worker writes without aliasing `&mut`.
+struct PoolBufferPair<T> {
+    slots: [UnsafeCell<T>; 2],
+}
+
+// SAFETY: Access is partitioned between Main Thread and workers via `POOL_IN_FLIGHT` and `ACTIVE_*_BUF`.
+unsafe impl<T: Send> Sync for PoolBufferPair<T> {}
+
+impl<T> PoolBufferPair<T> {
+    const fn new(a: T, b: T) -> Self {
+        Self {
+            slots: [UnsafeCell::new(a), UnsafeCell::new(b)],
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get(&self, idx: usize) -> &T {
+        unsafe { &*self.slots[idx & 1].get() }
+    }
+
+    #[inline(always)]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        unsafe { &mut *self.slots[idx & 1].get() }
+    }
+
+    #[inline(always)]
+    fn as_mut_ptr(&self, idx: usize) -> *mut T {
+        self.slots[idx & 1].get()
+    }
+}
+
+static SNAP_BUFS: PoolBufferPair<WorldSnapBuf> =
+    PoolBufferPair::new(WorldSnapBuf::new(), WorldSnapBuf::new());
 static ACTIVE_SNAP_BUF: AtomicUsize = AtomicUsize::new(0);
 
-static mut INTENT_BUFS: [IntentBuf; 2] = [IntentBuf::new(), IntentBuf::new()];
+static INTENT_BUFS: PoolBufferPair<IntentBuf> =
+    PoolBufferPair::new(IntentBuf::new(), IntentBuf::new());
 static ACTIVE_INTENT_BUF: AtomicUsize = AtomicUsize::new(0);
 
-// Static cover graph (written ONCE on raid enter, sorted into 40m 2D CSR spatial cells; read-only by workers!)
+// Static cover graph (written ONCE on raid enter, sorted into 40m 2D CSR spatial cells; RwLock-protected!)
 const COVER_CELL_SIZE: f32 = 40.0;
 const COVER_INV_CELL_SIZE: f32 = 1.0 / COVER_CELL_SIZE;
 
@@ -332,9 +384,91 @@ impl CoverCellBucket {
     const EMPTY: Self = Self { key: 0, start: 0, len: 0 };
 }
 
-static mut STATIC_COVERS: Vec<StaticCoverPoint> = Vec::new();
-static mut COVER_GRID_BUCKETS: Vec<CoverCellBucket> = Vec::new();
-static STATIC_COVER_COUNT: AtomicUsize = AtomicUsize::new(0);
+struct StaticCoverIndex {
+    covers: Vec<StaticCoverPoint>,
+    grid: Vec<CoverCellBucket>,
+}
+
+impl StaticCoverIndex {
+    const fn new() -> Self {
+        Self {
+            covers: Vec::new(),
+            grid: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.covers.clear();
+        self.grid.clear();
+    }
+
+    fn rebuild_from(&mut self, raw: &[StaticCoverPoint]) {
+        self.covers.clear();
+        self.grid.clear();
+        self.covers.reserve(raw.len());
+        for &c in raw {
+            if c.pos.x.is_finite() && c.pos.y.is_finite() && c.pos.z.is_finite() {
+                self.covers.push(c);
+            }
+        }
+        let n = self.covers.len();
+        if n == 0 {
+            return;
+        }
+        // Sort covers contiguously by 2D 40m cell key so each cell is a single cache-friendly slice.
+        self.covers.sort_unstable_by_key(|c| {
+            let (cx, cz) = cover_cell_coords(c.pos.x, c.pos.z);
+            cover_cell_key(cx, cz)
+        });
+
+        // Count unique cells
+        let mut unique_cells = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let (cx, cz) = cover_cell_coords(self.covers[i].pos.x, self.covers[i].pos.z);
+            let k = cover_cell_key(cx, cz);
+            unique_cells += 1;
+            i += 1;
+            while i < n {
+                let (nx, nz) = cover_cell_coords(self.covers[i].pos.x, self.covers[i].pos.z);
+                if cover_cell_key(nx, nz) != k {
+                    break;
+                }
+                i += 1;
+            }
+        }
+
+        let table_len = (unique_cells * 2).max(64).next_power_of_two();
+        let mask = table_len - 1;
+        self.grid.resize(table_len, CoverCellBucket::EMPTY);
+
+        let mut start = 0usize;
+        while start < n {
+            let (cx, cz) = cover_cell_coords(self.covers[start].pos.x, self.covers[start].pos.z);
+            let k = cover_cell_key(cx, cz);
+            let mut end = start + 1;
+            while end < n {
+                let (nx, nz) = cover_cell_coords(self.covers[end].pos.x, self.covers[end].pos.z);
+                if cover_cell_key(nx, nz) != k {
+                    break;
+                }
+                end += 1;
+            }
+            let mut slot = cover_cell_hash(k, mask);
+            while self.grid[slot].len != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.grid[slot] = CoverCellBucket {
+                key: k,
+                start: start as u32,
+                len: (end - start) as u32,
+            };
+            start = end;
+        }
+    }
+}
+
+static COVER_INDEX: RwLock<StaticCoverIndex> = RwLock::new(StaticCoverIndex::new());
 
 #[inline(always)]
 fn cover_cell_coords(x: f32, z: f32) -> (i32, i32) {
@@ -352,65 +486,7 @@ fn cover_cell_hash(key: u64, mask: usize) -> usize {
     ((h ^ (h >> 32)) as usize) & mask
 }
 
-unsafe fn rebuild_cover_spatial_grid() {
-    unsafe {
-        COVER_GRID_BUCKETS.clear();
-        let n = STATIC_COVERS.len();
-        if n == 0 {
-            return;
-        }
-        // Sort covers contiguously by 2D 40m cell key so each cell is a single cache-friendly slice.
-        STATIC_COVERS.sort_unstable_by_key(|c| {
-            let (cx, cz) = cover_cell_coords(c.pos.x, c.pos.z);
-            cover_cell_key(cx, cz)
-        });
 
-        // Count unique cells
-        let mut unique_cells = 0usize;
-        let mut i = 0usize;
-        while i < n {
-            let (cx, cz) = cover_cell_coords(STATIC_COVERS[i].pos.x, STATIC_COVERS[i].pos.z);
-            let k = cover_cell_key(cx, cz);
-            unique_cells += 1;
-            i += 1;
-            while i < n {
-                let (nx, nz) = cover_cell_coords(STATIC_COVERS[i].pos.x, STATIC_COVERS[i].pos.z);
-                if cover_cell_key(nx, nz) != k {
-                    break;
-                }
-                i += 1;
-            }
-        }
-
-        let table_len = (unique_cells * 2).max(64).next_power_of_two();
-        let mask = table_len - 1;
-        COVER_GRID_BUCKETS.resize(table_len, CoverCellBucket::EMPTY);
-
-        let mut start = 0usize;
-        while start < n {
-            let (cx, cz) = cover_cell_coords(STATIC_COVERS[start].pos.x, STATIC_COVERS[start].pos.z);
-            let k = cover_cell_key(cx, cz);
-            let mut end = start + 1;
-            while end < n {
-                let (nx, nz) = cover_cell_coords(STATIC_COVERS[end].pos.x, STATIC_COVERS[end].pos.z);
-                if cover_cell_key(nx, nz) != k {
-                    break;
-                }
-                end += 1;
-            }
-            let mut slot = cover_cell_hash(k, mask);
-            while COVER_GRID_BUCKETS[slot].len != 0 {
-                slot = (slot + 1) & mask;
-            }
-            COVER_GRID_BUCKETS[slot] = CoverCellBucket {
-                key: k,
-                start: start as u32,
-                len: (end - start) as u32,
-            };
-            start = end;
-        }
-    }
-}
 
 #[inline]
 fn score_top4_covers_spatial(
@@ -495,21 +571,67 @@ fn score_top4_covers_spatial(
     (best_ids, best_scores)
 }
 
-// Hearing event ring (main thread pushes, workers read snapshot)
-static mut HEARING_RING: [HearingEvent; MAX_HEARING_EVENTS] = [HearingEvent {
-    pos: Vec3::ZERO,
-    power: 0.0,
-    time: -100.0,
-    sound_type: 0,
-    source_player_ptr: 0,
-}; MAX_HEARING_EVENTS];
-static HEARING_WRITE_HEAD: AtomicUsize = AtomicUsize::new(0);
+// ==================== Lock-Free Hearing Queue + Main-Thread Sliding Window ====================
+// Replaces the old racy `HEARING_RING`: producers push into `HEARING_QUEUE` (SpscRing),
+// `dispatch_frame` drains into `HEARING_WINDOW` on Main Thread, filters active sounds (<= 2.0s),
+// and embeds the immutable slice directly into `WorldSnapBuf` for zero-race worker reads!
+static HEARING_QUEUE: SpscRing<HearingEvent, MAX_HEARING_EVENTS> = SpscRing::new();
+
+struct HearingWindow {
+    events: [HearingEvent; MAX_ACTIVE_SOUNDS],
+    len: usize,
+}
+
+impl HearingWindow {
+    const fn new() -> Self {
+        Self {
+            events: [HearingEvent::EMPTY; MAX_ACTIVE_SOUNDS],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn ingest_and_snapshot(&mut self, game_time: f32, out: &mut [HearingEvent; MAX_ACTIVE_SOUNDS]) -> usize {
+        // 1. Prune expired sounds from previous frames
+        let mut kept = 0usize;
+        for i in 0..self.len {
+            let ev = self.events[i];
+            let age = game_time - ev.time;
+            if ev.power > 0.1 && age >= 0.0 && age <= 2.0 {
+                self.events[kept] = ev;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+
+        // 2. Drain newly pushed events from lock-free SPSC queue
+        while let Some(ev) = HEARING_QUEUE.try_pop() {
+            let age = game_time - ev.time;
+            if ev.power > 0.1 && age >= 0.0 && age <= 2.0 {
+                if self.len < MAX_ACTIVE_SOUNDS {
+                    self.events[self.len] = ev;
+                    self.len += 1;
+                } else {
+                    // Evict oldest slot (index 0) to keep newest sounds
+                    self.events.copy_within(1..MAX_ACTIVE_SOUNDS, 0);
+                    self.events[MAX_ACTIVE_SOUNDS - 1] = ev;
+                }
+            }
+        }
+
+        out[..self.len].copy_from_slice(&self.events[..self.len]);
+        self.len
+    }
+}
+
+static HEARING_WINDOW: MainThreadCell<HearingWindow> = MainThreadCell::new(HearingWindow::new());
 
 // ==================== T3 Offscreen Non-Combat Player Table (for bit 40 V3-ARMS) ====================
 const MAX_T3_ARMS_PLAYERS: usize = 128;
-static mut T3_ARMS_BUFS: [[usize; MAX_T3_ARMS_PLAYERS]; 2] = [[0; MAX_T3_ARMS_PLAYERS]; 2];
-static mut T3_ARMS_COUNTS: [usize; 2] = [0, 0];
-static ACTIVE_T3_ARMS_BUF: AtomicUsize = AtomicUsize::new(0);
+static T3_ARMS: DoubleBuffer<usize, MAX_T3_ARMS_PLAYERS> = DoubleBuffer::new(0);
 
 // ==================== T3 Offscreen Staggered V3-KIN Accumulator Table ====================
 // Defers (stride - 1) out of `stride` frames on completely invisible T3 bots with exact accumulated dt
@@ -532,16 +654,28 @@ impl KinAccumEntry {
         last_frame: KIN_NO_FRAME,
     };
 }
-static mut KIN_ACCUM_TABLE: [KinAccumEntry; KIN_ACCUM_SLOTS] =
-    [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
 
-#[inline]
-unsafe fn find_kin_slot_existing(player_ptr: usize) -> Option<usize> {
-    let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
-    unsafe {
+struct KinAccumTable {
+    entries: [KinAccumEntry; KIN_ACCUM_SLOTS],
+}
+
+impl KinAccumTable {
+    const fn new() -> Self {
+        Self {
+            entries: [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.entries = [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
+    }
+
+    #[inline]
+    fn find_existing(&self, player_ptr: usize) -> Option<usize> {
+        let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
         for step in 0..KIN_ACCUM_SLOTS {
             let idx = (start + step) & (KIN_ACCUM_SLOTS - 1);
-            let p = KIN_ACCUM_TABLE[idx].player_ptr;
+            let p = self.entries[idx].player_ptr;
             if p == player_ptr {
                 return Some(idx);
             }
@@ -549,25 +683,23 @@ unsafe fn find_kin_slot_existing(player_ptr: usize) -> Option<usize> {
                 return None;
             }
         }
+        None
     }
-    None
-}
 
-#[inline]
-unsafe fn find_or_alloc_kin_slot(player_ptr: usize, frame: u64) -> usize {
-    let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
-    let mut first_reusable: Option<usize> = None;
-    unsafe {
+    #[inline]
+    fn find_or_alloc(&mut self, player_ptr: usize, frame: u64) -> usize {
+        let start = ((player_ptr >> 4) ^ (player_ptr >> 12)) & (KIN_ACCUM_SLOTS - 1);
+        let mut first_reusable: Option<usize> = None;
         for step in 0..KIN_ACCUM_SLOTS {
             let idx = (start + step) & (KIN_ACCUM_SLOTS - 1);
-            let e = &KIN_ACCUM_TABLE[idx];
+            let e = &self.entries[idx];
             if e.player_ptr == player_ptr {
                 return idx;
             }
             if e.player_ptr == 0 {
                 let target = first_reusable.unwrap_or(idx);
-                if target != idx || KIN_ACCUM_TABLE[target].player_ptr != player_ptr {
-                    KIN_ACCUM_TABLE[target] = KinAccumEntry {
+                if target != idx || self.entries[target].player_ptr != player_ptr {
+                    self.entries[target] = KinAccumEntry {
                         player_ptr,
                         accum_dt: 0.0,
                         last_frame: KIN_NO_FRAME,
@@ -584,31 +716,18 @@ unsafe fn find_or_alloc_kin_slot(player_ptr: usize, frame: u64) -> usize {
             }
         }
         let target = first_reusable.unwrap_or(start);
-        KIN_ACCUM_TABLE[target] = KinAccumEntry {
+        self.entries[target] = KinAccumEntry {
             player_ptr,
             accum_dt: 0.0,
             last_frame: KIN_NO_FRAME,
         };
         target
     }
-}
 
-/// 0-frame death/hit wakeup cleanup: removes player from T3 Arms table and clears its KIN accumulator.
-pub fn clear_player_t3_arms_and_kin(player: usize) {
-    if player < 0x10000 {
-        return;
-    }
-    let idx = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = T3_ARMS_COUNTS[idx];
-        let buf = &mut T3_ARMS_BUFS[idx];
-        for i in 0..count {
-            if buf[i] == player {
-                buf[i] = 0;
-            }
-        }
-        if let Some(slot) = find_kin_slot_existing(player) {
-            KIN_ACCUM_TABLE[slot] = KinAccumEntry {
+    #[inline]
+    fn clear_player(&mut self, player_ptr: usize) {
+        if let Some(slot) = self.find_existing(player_ptr) {
+            self.entries[slot] = KinAccumEntry {
                 player_ptr: KIN_TOMBSTONE,
                 accum_dt: 0.0,
                 last_frame: KIN_NO_FRAME,
@@ -617,28 +736,37 @@ pub fn clear_player_t3_arms_and_kin(player: usize) {
     }
 }
 
-pub unsafe fn sync_t3_arms_players(ptrs: *const usize, count: usize) {
-    let next = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire) ^ 1;
-    let clamped = count.min(MAX_T3_ARMS_PLAYERS);
+static KIN_ACCUM: MainThreadCell<KinAccumTable> = MainThreadCell::new(KinAccumTable::new());
+
+/// 0-frame death/hit wakeup cleanup: removes player from T3 Arms table and clears its KIN accumulator.
+pub fn clear_player_t3_arms_and_kin(player: usize) {
+    if player < 0x10000 {
+        return;
+    }
     unsafe {
-        let dst = &mut T3_ARMS_BUFS[next];
-        let mut n = 0usize;
-        if !ptrs.is_null() {
-            for i in 0..clamped {
-                let p = *ptrs.add(i);
-                if p >= 0x10000 {
-                    dst[n] = p;
-                    n += 1;
+        T3_ARMS.mutate_active_in_place(|slice| {
+            for p in slice.iter_mut() {
+                if *p == player {
+                    *p = 0;
                 }
             }
-        }
-        T3_ARMS_COUNTS[next] = n;
+        });
+        KIN_ACCUM.with_mut(|tbl| tbl.clear_player(player));
     }
-    ACTIVE_T3_ARMS_BUF.store(next, Ordering::Release);
+}
+
+pub unsafe fn sync_t3_arms_players(ptrs: *const usize, count: usize) {
+    if ptrs.is_null() || count == 0 {
+        T3_ARMS.clear();
+        return;
+    }
+    let clamped = count.min(MAX_T3_ARMS_PLAYERS);
+    let slice = unsafe { core::slice::from_raw_parts(ptrs, clamped) };
+    T3_ARMS.publish(slice.iter().copied().filter(|&p| p >= 0x10000));
 }
 
 pub fn clear_t3_arms_players() {
-    unsafe { sync_t3_arms_players(core::ptr::null(), 0) };
+    T3_ARMS.clear();
 }
 
 #[inline(always)]
@@ -646,17 +774,7 @@ pub fn is_player_t3_arms_eligible(player: usize) -> bool {
     if player < 0x10000 || player == MAIN_PLAYER_PTR.load(Ordering::Relaxed) || is_human_player(player) {
         return false;
     }
-    let idx = ACTIVE_T3_ARMS_BUF.load(Ordering::Acquire);
-    unsafe {
-        let count = T3_ARMS_COUNTS[idx];
-        let buf = &T3_ARMS_BUFS[idx];
-        for i in 0..count {
-            if buf[i] == player {
-                return true;
-            }
-        }
-    }
-    false
+    T3_ARMS.read(|slice| slice.contains(&player))
 }
 
 // ==================== Persistent Zero-Dependency Rust Worker Thread Pool ====================
@@ -679,55 +797,10 @@ struct PersistentPool {
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
-static POOL: once_cell_lite::OnceLock<PersistentPool> = once_cell_lite::OnceLock::new();
+static POOL: OnceLock<PersistentPool> = OnceLock::new();
 static LAST_DISPATCH_QPC: AtomicU64 = AtomicU64::new(0);
 static POOL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static WORKER_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-mod once_cell_lite {
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    pub struct OnceLock<T> {
-        state: AtomicU8, // 0=empty, 1=initializing, 2=ready
-        val: UnsafeCell<Option<T>>,
-    }
-    unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
-    impl<T> OnceLock<T> {
-        pub const fn new() -> Self {
-            Self {
-                state: AtomicU8::new(0),
-                val: UnsafeCell::new(None),
-            }
-        }
-        pub fn get(&self) -> Option<&T> {
-            if self.state.load(Ordering::Acquire) == 2 {
-                unsafe { (*self.val.get()).as_ref() }
-            } else {
-                None
-            }
-        }
-        pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
-            if self.state.load(Ordering::Acquire) == 2 {
-                return unsafe { (*self.val.get()).as_ref().unwrap() };
-            }
-            while self
-                .state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                if self.state.load(Ordering::Acquire) == 2 {
-                    return unsafe { (*self.val.get()).as_ref().unwrap() };
-                }
-                std::thread::yield_now();
-            }
-            let v = f();
-            unsafe { *self.val.get() = Some(v) };
-            self.state.store(2, Ordering::Release);
-            unsafe { (*self.val.get()).as_ref().unwrap() }
-        }
-    }
-}
 
 fn ensure_pool_started(desired_workers: usize) -> &'static PersistentPool {
     let n = desired_workers.clamp(1, 6);
@@ -1008,26 +1081,21 @@ fn compute_kinematic_motion(b: &BotSnap, game_time: f32, override_dt: f32) -> (V
 }
 
 fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) {
-    let (snap, out) = unsafe { (&SNAP_BUFS[snap_idx], &mut INTENT_BUFS[out_idx]) };
+    // SAFETY: `snap_idx` is immutable for the duration of the pool dispatch;
+    // each worker writes only its disjoint `[start..end)` indices of `out_ptr` without forming aliasing `&mut`.
+    let snap = unsafe { SNAP_BUFS.get(snap_idx) };
+    let out_ptr = INTENT_BUFS.as_mut_ptr(out_idx);
     let ent_count = snap.entity_count;
-    let covers_n = STATIC_COVER_COUNT.load(Ordering::Acquire);
-    let covers = unsafe { &STATIC_COVERS[..covers_n.min(STATIC_COVERS.len())] };
-    let cover_grid = unsafe { &COVER_GRID_BUCKETS[..] };
+    let cover_guard = COVER_INDEX.read().ok();
+    let (covers, cover_grid): (&[StaticCoverPoint], &[CoverCellBucket]) = match cover_guard.as_ref() {
+        Some(idx) => (&idx.covers[..], &idx.grid[..]),
+        None => (&[], &[]),
+    };
     let mut covers_scored_local = 0u64;
 
-    // Copy recent hearing events (within last 2.0s) onto stack for fast inner loop
-    let mut active_sounds = [HearingEvent::default(); 16];
-    let mut sound_n = 0usize;
-    unsafe {
-        for ev in &HEARING_RING {
-            if ev.power > 0.1 && (snap.game_time - ev.time) >= 0.0 && (snap.game_time - ev.time) <= 2.0 {
-                if sound_n < 16 {
-                    active_sounds[sound_n] = *ev;
-                    sound_n += 1;
-                }
-            }
-        }
-    }
+    // Immutable hearing snapshot pre-filtered on Main Thread (zero data race, zero redundant scan!)
+    let sound_n = snap.active_sound_count.min(MAX_ACTIVE_SOUNDS);
+    let active_sounds = &snap.active_sounds[..sound_n];
 
     for i in start..end {
         let b = &snap.bots[i];
@@ -1042,8 +1110,10 @@ fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) 
         topk.frame_id = snap.frame_id;
 
         if b.player_ptr < 0x10000 || b.is_alive == 0 {
-            out.slots[i] = intent;
-            out.cover_topk[i] = topk;
+            unsafe {
+                (*out_ptr).slots.as_mut_ptr().add(i).write(intent);
+                (*out_ptr).cover_topk.as_mut_ptr().add(i).write(topk);
+            }
             continue;
         }
 
@@ -1126,8 +1196,10 @@ fn process_bot_slice(snap_idx: usize, out_idx: usize, start: usize, end: usize) 
             }
         }
 
-        out.slots[i] = intent;
-        out.cover_topk[i] = topk;
+        unsafe {
+            (*out_ptr).slots.as_mut_ptr().add(i).write(intent);
+            (*out_ptr).cover_topk.as_mut_ptr().add(i).write(topk);
+        }
     }
 
     if covers_scored_local > 0 {
@@ -1259,12 +1331,14 @@ pub unsafe fn dispatch_frame(
     let clamped_bots = bot_count.min(MAX_MC_BOTS);
     let clamped_humans = human_count.min(16);
 
-    unsafe {
-        let sb = &mut SNAP_BUFS[next_snap];
+    let packed_bots = unsafe {
+        let sb = SNAP_BUFS.get_mut(next_snap);
         sb.frame_id = frame;
         sb.epoch = epoch;
         sb.game_time = game_time;
         sb.dt = dt;
+        sb.active_sound_count =
+            HEARING_WINDOW.with_mut(|hw| hw.ingest_and_snapshot(game_time, &mut sb.active_sounds));
 
         let mut ec = 0usize;
         // Pack humans first (slot 0 = MainPlayer when present)
@@ -1318,17 +1392,17 @@ pub unsafe fn dispatch_frame(
         sb.entity_count = ec;
         sb.bot_count = bc;
 
-        let ob = &mut INTENT_BUFS[next_out];
+        let ob = INTENT_BUFS.get_mut(next_out);
         ob.frame_id = frame;
         ob.epoch = epoch;
         ob.count = bc;
-    }
+        bc
+    };
 
     ACTIVE_SNAP_BUF.store(next_snap, Ordering::Release);
     let pack_us = ((now_qpc() - t_pack0).max(0) / qpc_ticks_per_us().max(1)) as u64;
     STAT_V30_MC_PACK_US.store(pack_us, Ordering::Relaxed);
 
-    let packed_bots = unsafe { SNAP_BUFS[next_snap].bot_count };
     if packed_bots == 0 {
         return;
     }
@@ -1360,28 +1434,18 @@ pub unsafe fn dispatch_frame(
 pub unsafe fn upload_static_covers(covers: *const StaticCoverPoint, count: usize) {
     wait_pool_idle();
     let clamped = count.min(MAX_STATIC_COVERS);
-    unsafe {
-        STATIC_COVERS.clear();
-        COVER_GRID_BUCKETS.clear();
+    if let Ok(mut idx) = COVER_INDEX.write() {
         if !covers.is_null() && clamped > 0 {
-            STATIC_COVERS.reserve(clamped);
-            for i in 0..clamped {
-                let c = *covers.add(i);
-                if c.pos.x.is_finite() && c.pos.y.is_finite() && c.pos.z.is_finite() {
-                    STATIC_COVERS.push(c);
-                }
-            }
-            rebuild_cover_spatial_grid();
+            let slice = unsafe { core::slice::from_raw_parts(covers, clamped) };
+            idx.rebuild_from(slice);
+        } else {
+            idx.clear();
         }
-        STATIC_COVER_COUNT.store(STATIC_COVERS.len(), Ordering::Release);
     }
 }
 
 pub fn push_hearing_event(ev: HearingEvent) {
-    let idx = HEARING_WRITE_HEAD.fetch_add(1, Ordering::Relaxed) & (MAX_HEARING_EVENTS - 1);
-    unsafe {
-        HEARING_RING[idx] = ev;
-    }
+    let _ = HEARING_QUEUE.try_push(ev);
 }
 
 /// Reads TTL-verified latest intents produced by the persistent multi-core worker pool.
@@ -1394,7 +1458,7 @@ pub unsafe fn read_latest_intents(out: *mut BotIntentSlot, max_count: usize, max
     let cur_epoch = CURRENT_EPOCH.load(Ordering::Acquire) as u32;
 
     unsafe {
-        let ib = &INTENT_BUFS[idx];
+        let ib = INTENT_BUFS.get(idx);
         if ib.count == 0 || ib.epoch != cur_epoch {
             return 0;
         }
@@ -1418,7 +1482,7 @@ pub unsafe fn read_latest_cover_topk(out: *mut BotCoverTopK, max_count: usize, m
     let cur_epoch = CURRENT_EPOCH.load(Ordering::Acquire) as u32;
 
     unsafe {
-        let ib = &INTENT_BUFS[idx];
+        let ib = INTENT_BUFS.get(idx);
         if ib.count == 0 || ib.epoch != cur_epoch {
             return 0;
         }
@@ -1474,14 +1538,6 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
         }
 
         let frame = FRAME_INDEX.load(Ordering::Relaxed);
-        let slot = find_or_alloc_kin_slot(player_ptr, frame);
-        let acc = &mut KIN_ACCUM_TABLE[slot];
-        // Unity invokes Animator::UpdateAvatars twice per frame for the same animator:
-        // deduplicate per (player_ptr, frame) so deferred frames never double-count dt or idle stats!
-        if acc.last_frame == frame {
-            return;
-        }
-
         let game_time = f32::from_bits(CURRENT_GAME_TIME_BITS.load(Ordering::Relaxed));
         let fallback_dt = f32::from_bits(CURRENT_FRAME_DT_BITS.load(Ordering::Relaxed));
         let raw_last_dt = *(mc.add(MC_OFF_LAST_DT) as *const f32);
@@ -1512,48 +1568,60 @@ pub unsafe fn apply_kinematic_for_skipped_player(player_ptr: usize, body_kind: u
         let recent_move =
             game_time.is_finite() && last_move_time.is_finite() && last_move_time > 0.001 && (game_time - last_move_time) <= 0.22;
         let in_sq = input_x * input_x + input_y * input_y;
-
-        if !recent_move || !in_sq.is_finite() || !(in_sq >= 0.01) {
-            acc.accum_dt = 0.0;
-            acc.last_frame = frame;
-            STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        // T3 offscreen staggered dt-accumulation (default stride = 3 -> ~66% fewer DirectApplyMotion & SyncTransforms!)
-        // Accumulator ceiling scales with stride (<= 0.25s) so low-FPS (<46fps) & higher strides retain 100% real speed.
         let stride = (V30_T3_KIN_STRIDE.load(Ordering::Relaxed) as u64).clamp(1, 6);
         let max_accum_dt = (0.05 * (stride as f32)).clamp(0.065, 0.25);
-        let fresh_prev =
-            acc.last_frame != KIN_NO_FRAME && frame <= acc.last_frame.saturating_add(stride + 1);
-        let mut step_dt = frame_dt;
-        if body_kind == 2 {
-            if stride > 1 {
-                let phase = frame.wrapping_add((player_ptr >> 6) as u64) % stride;
-                if phase != 0 {
-                    let prev_accum = if fresh_prev { acc.accum_dt } else { 0.0 };
-                    acc.accum_dt = (prev_accum + frame_dt).min(max_accum_dt);
+
+        let step_dt_opt = KIN_ACCUM.with_mut(|tbl| {
+            let slot = tbl.find_or_alloc(player_ptr, frame);
+            let acc = &mut tbl.entries[slot];
+            // Unity invokes Animator::UpdateAvatars twice per frame for the same animator:
+            // deduplicate per (player_ptr, frame) so deferred frames never double-count dt or idle stats!
+            if acc.last_frame == frame {
+                return None;
+            }
+            if !recent_move || !in_sq.is_finite() || !(in_sq >= 0.01) {
+                acc.accum_dt = 0.0;
+                acc.last_frame = frame;
+                STAT_V30_KIN_SKIPPED_IDLE.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            // T3 offscreen staggered dt-accumulation (default stride = 3 -> ~66% fewer DirectApplyMotion & SyncTransforms!)
+            // Accumulator ceiling scales with stride (<= 0.25s) so low-FPS (<46fps) & higher strides retain 100% real speed.
+            let fresh_prev =
+                acc.last_frame != KIN_NO_FRAME && frame <= acc.last_frame.saturating_add(stride + 1);
+            let mut step_dt = frame_dt;
+            if body_kind == 2 {
+                if stride > 1 {
+                    let phase = frame.wrapping_add((player_ptr >> 6) as u64) % stride;
+                    if phase != 0 {
+                        let prev_accum = if fresh_prev { acc.accum_dt } else { 0.0 };
+                        acc.accum_dt = (prev_accum + frame_dt).min(max_accum_dt);
+                        acc.last_frame = frame;
+                        STAT_V30_KIN_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    if fresh_prev {
+                        step_dt = (acc.accum_dt + frame_dt).min(max_accum_dt);
+                    }
+                    acc.accum_dt = 0.0;
                     acc.last_frame = frame;
-                    STAT_V30_KIN_DEFERRED.fetch_add(1, Ordering::Relaxed);
-                    return;
+                } else {
+                    acc.accum_dt = 0.0;
+                    acc.last_frame = frame;
                 }
-                if fresh_prev {
+            } else {
+                // Bot promoted from T3 -> T2: flush pending accumulated dt only when fresh!
+                if acc.accum_dt > 0.0 && fresh_prev {
                     step_dt = (acc.accum_dt + frame_dt).min(max_accum_dt);
                 }
                 acc.accum_dt = 0.0;
                 acc.last_frame = frame;
-            } else {
-                acc.accum_dt = 0.0;
-                acc.last_frame = frame;
             }
-        } else {
-            // Bot promoted from T3 -> T2: flush pending accumulated dt only when fresh!
-            if acc.accum_dt > 0.0 && fresh_prev {
-                step_dt = (acc.accum_dt + frame_dt).min(max_accum_dt);
-            }
-            acc.accum_dt = 0.0;
-            acc.last_frame = frame;
-        }
+            Some(step_dt)
+        });
+        let Some(step_dt) = step_dt_opt else {
+            return;
+        };
 
         let mut b = BotSnap::EMPTY;
         b.player_ptr = player_ptr;
@@ -1612,19 +1680,19 @@ pub fn reset_raid_state() {
     POOL_IN_FLIGHT.store(false, Ordering::Release);
     LAST_DISPATCH_QPC.store(0, Ordering::Relaxed);
     clear_t3_arms_players();
+    HEARING_QUEUE.clear();
+    if let Ok(mut idx) = COVER_INDEX.write() {
+        idx.clear();
+    }
     unsafe {
-        KIN_ACCUM_TABLE = [KinAccumEntry::EMPTY; KIN_ACCUM_SLOTS];
-        INTENT_BUFS[0].count = 0;
-        INTENT_BUFS[1].count = 0;
-        SNAP_BUFS[0].bot_count = 0;
-        SNAP_BUFS[1].bot_count = 0;
-        STATIC_COVERS.clear();
-        COVER_GRID_BUCKETS.clear();
-        STATIC_COVER_COUNT.store(0, Ordering::Release);
-        for ev in &mut HEARING_RING {
-            ev.power = 0.0;
-            ev.time = -100.0;
-        }
+        KIN_ACCUM.with_mut(|tbl| tbl.reset());
+        HEARING_WINDOW.with_mut(|hw| hw.clear());
+        INTENT_BUFS.get_mut(0).count = 0;
+        INTENT_BUFS.get_mut(1).count = 0;
+        SNAP_BUFS.get_mut(0).bot_count = 0;
+        SNAP_BUFS.get_mut(0).active_sound_count = 0;
+        SNAP_BUFS.get_mut(1).bot_count = 0;
+        SNAP_BUFS.get_mut(1).active_sound_count = 0;
     }
 }
 
@@ -1719,12 +1787,15 @@ mod tests {
             ((p2 >> 4) ^ (p2 >> 12)) & (KIN_ACCUM_SLOTS - 1)
         );
         unsafe {
-            let s1 = find_or_alloc_kin_slot(p1, 10);
-            let s2 = find_or_alloc_kin_slot(p2, 10);
+            let (s1, s2) = KIN_ACCUM.with_mut(|tbl| {
+                (tbl.find_or_alloc(p1, 10), tbl.find_or_alloc(p2, 10))
+            });
             assert_ne!(s1, s2);
             clear_player_t3_arms_and_kin(p1);
-            assert_eq!(find_kin_slot_existing(p1), None);
-            assert_eq!(find_kin_slot_existing(p2), Some(s2));
+            KIN_ACCUM.with_ref(|tbl| {
+                assert_eq!(tbl.find_existing(p1), None);
+                assert_eq!(tbl.find_existing(p2), Some(s2));
+            });
         }
 
         // 2. End-to-end S3 double-call dedup + B2 30FPS full speed + C1 back-pointer + stale T3->T2 flush guard
@@ -1848,7 +1919,7 @@ mod tests {
         let epoch = CURRENT_EPOCH.load(Ordering::Acquire) as u32;
         FRAME_INDEX.store(100, Ordering::Relaxed);
         unsafe {
-            let sb = &mut SNAP_BUFS[0];
+            let sb = SNAP_BUFS.get_mut(0);
             sb.frame_id = 100;
             sb.epoch = epoch;
             sb.game_time = 20.0;
@@ -1872,7 +1943,7 @@ mod tests {
             b.goal_enemy_pos = Vec3 { x: 30.0, y: 0.0, z: 0.0 };
             sb.bots[0] = b;
 
-            let ob = &mut INTENT_BUFS[1];
+            let ob = INTENT_BUFS.get_mut(1);
             ob.frame_id = 100;
             ob.epoch = epoch;
             ob.count = 1;
@@ -1907,10 +1978,11 @@ mod tests {
         shutdown_pool();
         FRAME_INDEX.store(120, Ordering::Relaxed);
         unsafe {
-            SNAP_BUFS[0].frame_id = 120;
-            INTENT_BUFS[0].frame_id = 120;
-            INTENT_BUFS[0].epoch = epoch;
-            INTENT_BUFS[0].count = 1;
+            SNAP_BUFS.get_mut(0).frame_id = 120;
+            let ob0 = INTENT_BUFS.get_mut(0);
+            ob0.frame_id = 120;
+            ob0.epoch = epoch;
+            ob0.count = 1;
         }
         let pool2 = ensure_pool_started(2);
         assert_eq!(WORKER_ACTIVE_COUNT.load(Ordering::Acquire), 2);
@@ -2012,14 +2084,57 @@ mod tests {
                 }
             }
 
-            let (grid_ids, grid_scores) = unsafe {
-                score_top4_covers_spatial(&STATIC_COVERS[..], &COVER_GRID_BUCKETS[..], bot_pos, threat_pos)
-            };
+            let idx = COVER_INDEX.read().unwrap();
+            let (grid_ids, grid_scores) =
+                score_top4_covers_spatial(&idx.covers[..], &idx.grid[..], bot_pos, threat_pos);
             assert_eq!(grid_ids, ref_ids);
             for k in 0..4 {
                 assert!((grid_scores[k] - ref_scores[k]).abs() < 1e-5);
             }
         }
+        reset_raid_state();
+    }
+
+    #[test]
+    fn test_hearing_queue_snapshot_no_race_and_ttl() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap();
+        reset_raid_state();
+
+        // Push 1 expired (>2s), 1 too quiet (<=0.1), and 1 valid sound
+        push_hearing_event(HearingEvent {
+            pos: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            power: 1.0,
+            time: 5.0,
+            sound_type: 1,
+            source_player_ptr: 0x10000,
+        });
+        push_hearing_event(HearingEvent {
+            pos: Vec3 { x: 2.0, y: 0.0, z: 0.0 },
+            power: 0.05,
+            time: 9.5,
+            sound_type: 1,
+            source_player_ptr: 0x20000,
+        });
+        push_hearing_event(HearingEvent {
+            pos: Vec3 { x: 3.0, y: 0.0, z: 0.0 },
+            power: 0.8,
+            time: 9.5,
+            sound_type: 2,
+            source_player_ptr: 0x30000,
+        });
+
+        let mut out = [HearingEvent::EMPTY; MAX_ACTIVE_SOUNDS];
+        let n = unsafe {
+            HEARING_WINDOW.with_mut(|hw| hw.ingest_and_snapshot(10.0, &mut out))
+        };
+        assert_eq!(n, 1);
+        assert_eq!(out[0].source_player_ptr, 0x30000);
+
+        // Advance 3 seconds -> sound expires cleanly
+        let n2 = unsafe {
+            HEARING_WINDOW.with_mut(|hw| hw.ingest_and_snapshot(13.0, &mut out))
+        };
+        assert_eq!(n2, 0);
         reset_raid_state();
     }
 }
